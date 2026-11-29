@@ -1,0 +1,18 @@
+# 只留在本机的工作记录
+/AGENTS.md
+/docs/agents/
+/.scratch/
+
+# 游戏文件和编译产物不进仓库（ADR 0001），提交前检查另有一道
+*.dll
+*.exe
+*.pck
+*.pdb
+bin/
+obj/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/

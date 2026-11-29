@@ -1,0 +1,4 @@
+#!/bin/sh
+# 提交前检查：拦下程序集、资源包和超过大小阈值的文件，规则见 tools/check_public_boundary.py。
+# 启用：在仓库根目录执行 git config core.hooksPath .githooks
+exec python3 "$(dirname "$0")/../tools/check_public_boundary.py" --staged

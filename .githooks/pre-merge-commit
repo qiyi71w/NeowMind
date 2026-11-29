@@ -1,0 +1,3 @@
+#!/bin/sh
+# 自动合并不经过 pre-commit，这里对合并结果跑同一个检查，规则见 tools/check_public_boundary.py。
+exec python3 "$(dirname "$0")/../tools/check_public_boundary.py" --staged
