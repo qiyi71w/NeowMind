@@ -1,0 +1,11 @@
+{
+  "id": "NeowMindRecorder",
+  "name": "NeowMind 记录 mod",
+  "author": "NeowMind",
+  "description": "实机对拍用：只读，记下对局过程，不改游戏状态。",
+  "version": "0.1.0",
+  "has_pck": false,
+  "has_dll": true,
+  "affects_gameplay": false,
+  "min_game_version": "0.111.1"
+}

@@ -4,7 +4,7 @@
 
 NeowMind builds its own reinforcement learning agent for *Slay the Spire 2*: a headless host process loads the unmodified game installed on the user's machine, the training program trains with PyTorch, and the evaluation protocol and experiment design are published before formal training starts.
 
-The project is at an early stage. The repository currently holds the project vocabulary (`GLOSSARY.md`), design decisions (`docs/adr/`), the tooling that checks the public boundary, and the first segment of the headless host: a client drives the host over a protocol from the start of a run to the end of the first combat, and the game record it leaves can be replayed byte for byte in a fresh process. The host design is described in [`docs/host-design.md`](docs/host-design.md).
+The project is at an early stage. The repository currently holds the project vocabulary (`GLOSSARY.md`), design decisions (`docs/adr/`), the tooling that checks the public boundary, and the first segment of the headless host: a client drives the host over a protocol from the start of a run to the end of the first combat, and the game record it leaves can be replayed byte for byte in a fresh process. The host design is described in [`docs/host-design.md`](docs/host-design.md). The recording mod used for lockstep comparison against the real game is in the repository too: it is loaded into the real game, only reads and never writes, and records the course of a run and the rule state at each comparison point; see [`docs/recorder.md`](docs/recorder.md).
 
 ## Relationship to Mega Crit
 
