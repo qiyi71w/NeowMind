@@ -9,8 +9,8 @@ public static class Wire
     /// <summary>每条消息开头的四个字节："NWMH"。</summary>
     public const uint Magic = 0x484D574E;
 
-    /// <summary>格式版本。</summary>
-    public const ushort FormatVersion = 1;
+    /// <summary>格式版本。填进空位也加 1：同一局面的帧内容变了，旧的对局记录要用对应版本的宿主重走。</summary>
+    public const ushort FormatVersion = 2;
 
     /// <summary>消息头的字节数：魔数、格式版本、消息种类、载荷字节数、序号。</summary>
     public const int HeaderBytes = 16;
@@ -224,6 +224,17 @@ public static class GlobalField
     public const int CandidatesBeforeTruncation = 24;
     public const int AutoStepsSinceLastFrame = 25;
     public const int FactCount = 26;
+
+    // 格式版本 2 追加：游戏的战斗历史里，官方内容会读、而上面没有的量。只在战斗中有值。
+    public const int CardsPlayedThisTurn = 27;
+    public const int CardsExhaustedThisTurn = 28;
+    public const int EtherealPlaysThisCombat = 29;
+    public const int EnergySpentThisTurn = 30;
+    public const int StatusCardsDrawnThisTurn = 31;
+    public const int HpLossesThisTurn = 32;
+    public const int HpLossesThisCombat = 33;
+    public const int DoomAppliedThisTurn = 34;
+    public const int LastAttackPlayedThisTurn = 35;
 }
 
 /// <summary>实体记录里各字段的下标。前五个是公共字段，其后是数值。</summary>
@@ -252,8 +263,10 @@ public static class EntityValue
     public const int HandPreviewDamage = 7;
     public const int HandPreviewBlock = 8;
     public const int HandSelected = 9;
+    public const int HandPlayedThisTurn = 10;
 
     public const int PileCount = 6;
+    public const int PilePlayedThisTurn = 7;
     public const int PileSelectedCount = 9;
 
     public const int OptionAmount = 6;
@@ -279,6 +292,7 @@ public static class EntityValue
     public const int EnemyLastMove = 3;
     public const int EnemyMoveBeforeLast = 4;
     public const int EnemyMoveTwoBeforeLast = 5;
+    public const int EnemyAttackedThisTurn = 6;
 
     public const int IntentSingleDamage = 0;
     public const int IntentHits = 1;

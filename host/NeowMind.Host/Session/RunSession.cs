@@ -119,6 +119,7 @@ internal sealed class RunSession
         _runtime.ReloadProfile();
         RunManager manager = RunManager.Instance;
         CombatManager.Instance.CombatEnded += OnCombatEnded;
+        CombatManager.Instance.CombatSetUp += OnCombatSetUp;
         try
         {
             (_run, _me) = RunStarter.Start(_loop, header.Seed, header.Ascension, character);
@@ -132,6 +133,8 @@ internal sealed class RunSession
         {
             RewardsSet.testSelector = null;
             CombatManager.Instance.CombatEnded -= OnCombatEnded;
+            CombatManager.Instance.CombatSetUp -= OnCombatSetUp;
+            _encoder.StopWatching();
             if (manager.IsInProgress)
             {
                 manager.CleanUp();
@@ -427,6 +430,11 @@ internal sealed class RunSession
     private void OnCombatEnded(CombatRoom room)
     {
         _combatEnded = true;
+    }
+
+    private void OnCombatSetUp(CombatState state)
+    {
+        _encoder.WatchCombat(_me);
     }
 
     /// <summary>

@@ -22,7 +22,7 @@ CONTENT_TABLE = b"{}\n{}\n"
 
 def message(kind: int, sequence: int, payload: bytes) -> bytes:
     """一条消息：16 字节的头（魔数、格式版本、种类、载荷长度、序号）加载荷。"""
-    return struct.pack("<IHHII", 0x484D574E, 1, kind, len(payload), sequence) + payload
+    return struct.pack("<IHHII", 0x484D574E, protocol.FORMAT_VERSION, kind, len(payload), sequence) + payload
 
 
 def hello_payload(*, global_fields: int = 40, vocabulary: bytes = VOCABULARY) -> bytes:
@@ -45,7 +45,7 @@ def connect(hello: bytes) -> tuple[protocol.HostConnection, socket.socket]:
 
 def read_message(host: socket.socket) -> tuple[int, int, bytes]:
     magic, version, kind, length, sequence = struct.unpack("<IHHII", host.recv(16, socket.MSG_WAITALL))
-    assert (magic, version) == (0x484D574E, 1)
+    assert (magic, version) == (0x484D574E, protocol.FORMAT_VERSION)
     return kind, sequence, host.recv(length, socket.MSG_WAITALL)
 
 

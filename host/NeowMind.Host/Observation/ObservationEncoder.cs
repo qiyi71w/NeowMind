@@ -1,4 +1,5 @@
 using MegaCrit.Sts2.Core.Combat;
+using MegaCrit.Sts2.Core.Combat.History;
 using MegaCrit.Sts2.Core.Combat.History.Entries;
 using MegaCrit.Sts2.Core.Entities.CardRewardAlternatives;
 using MegaCrit.Sts2.Core.Entities.Cards;
@@ -9,9 +10,11 @@ using MegaCrit.Sts2.Core.Events;
 using MegaCrit.Sts2.Core.Localization.DynamicVars;
 using MegaCrit.Sts2.Core.Map;
 using MegaCrit.Sts2.Core.Models;
+using MegaCrit.Sts2.Core.Models.Powers;
 using MegaCrit.Sts2.Core.MonsterMoves.Intents;
 using MegaCrit.Sts2.Core.Rewards;
 using MegaCrit.Sts2.Core.Runs;
+using MegaCrit.Sts2.Core.ValueProps;
 using NeowMind.Host.Game;
 using NeowMind.Protocol;
 
@@ -31,8 +34,124 @@ internal sealed class ObservationEncoder(Vocabulary vocabulary)
     private readonly Dictionary<CardModel, int> _cardIndex = [];
     private readonly Dictionary<PotionModel, int> _potionIndex = [];
     private readonly Dictionary<MonsterModel, (int Last, int BeforeLast, int TwoBeforeLast)> _performedMoves = [];
+    // 本回合打出过的牌，值是它最后一次打出在战斗历史里的下标。
+    private readonly Dictionary<CardModel, int> _lastPlayThisTurn = [];
+    private readonly Dictionary<Creature, int> _attackedThisTurn = [];
     private readonly List<(CardKey Key, CardModel Card)> _pileScratch = [];
     private readonly Dictionary<MapPoint, int> _mapPointIndex = [];
+
+    // 跟踪从抽牌堆出来的牌（见 WatchCombat）。_ambiguous 是玩家分不清"本回合打出过没有"的牌，
+    // 值是标记时战斗历史的条数和玩家的回合数；之后再被打出就又分得清了。
+    private readonly HashSet<CardModel> _inDrawPile = [];
+    private readonly Dictionary<CardModel, (int Entries, int Turn)> _ambiguous = [];
+    private readonly List<CardModel> _leavingGroup = [];
+    private Player? _watched;
+    private int _turn;
+
+    /// <summary>
+    /// 一场战斗开始时调：看着玩家的五个战斗牌堆，记下哪些牌离开了抽牌堆。
+    /// 抽牌堆的顺序看不到，从里面出来的牌玩家只认得它的公开状态；堆里同样公开状态的牌打出与否不一样时，
+    /// 就分不清出来的是哪一张，留在堆里的也一样。
+    /// </summary>
+    public void WatchCombat(Player me)
+    {
+        StopWatching();
+        PlayerCombatState fight = me.PlayerCombatState!;
+        _watched = me;
+        _inDrawPile.UnionWith(fight.DrawPile.Cards);
+        fight.DrawPile.CardAdded += OnDrawPileCardAdded;
+        fight.Hand.CardAdded += OnOtherPileCardAdded;
+        fight.DiscardPile.CardAdded += OnOtherPileCardAdded;
+        fight.ExhaustPile.CardAdded += OnOtherPileCardAdded;
+        fight.PlayPile.CardAdded += OnOtherPileCardAdded;
+    }
+
+    /// <summary>不再看着上一场战斗的牌堆。</summary>
+    public void StopWatching()
+    {
+        if (_watched?.PlayerCombatState is { } fight)
+        {
+            fight.DrawPile.CardAdded -= OnDrawPileCardAdded;
+            fight.Hand.CardAdded -= OnOtherPileCardAdded;
+            fight.DiscardPile.CardAdded -= OnOtherPileCardAdded;
+            fight.ExhaustPile.CardAdded -= OnOtherPileCardAdded;
+            fight.PlayPile.CardAdded -= OnOtherPileCardAdded;
+        }
+        _watched = null;
+        _inDrawPile.Clear();
+        _ambiguous.Clear();
+    }
+
+    private void OnDrawPileCardAdded(CardModel card)
+    {
+        _inDrawPile.Add(card);
+    }
+
+    // 一张牌出现在别的牌堆里：要是它原来在抽牌堆里，就是刚从抽牌堆出来（抽到、被拿走、被消耗……）。
+    private void OnOtherPileCardAdded(CardModel card)
+    {
+        if (!_inDrawPile.Remove(card) || _watched?.PlayerCombatState is not { } fight || CombatManager.Instance.DebugOnlyGetState() is not { } combat)
+        {
+            return;
+        }
+        CardKey key = CardKey.Of(vocabulary, card, selectable: false, playedThisTurn: Wire.Absent);
+        _leavingGroup.Clear();
+        _leavingGroup.Add(card);
+        foreach (CardModel other in fight.DrawPile.Cards)
+        {
+            if (CardKey.Of(vocabulary, other, selectable: false, playedThisTurn: Wire.Absent) == key)
+            {
+                _leavingGroup.Add(other);
+            }
+        }
+        ReadPlaysThisTurn(combat, _watched);
+        int turn = fight.TurnNumber;
+        int? status = null;
+        bool mixed = false;
+        foreach (CardModel member in _leavingGroup)
+        {
+            int played = PlayedThisTurn(member, turn);
+            if (played == Wire.Absent || (status != null && status != played))
+            {
+                mixed = true;
+                break;
+            }
+            status = played;
+        }
+        if (mixed)
+        {
+            int entries = CombatManager.Instance.History.Entries.Count();
+            foreach (CardModel member in _leavingGroup)
+            {
+                _ambiguous[member] = (entries, turn);
+            }
+        }
+    }
+
+    private void ReadPlaysThisTurn(CombatState combat, Player me)
+    {
+        _lastPlayThisTurn.Clear();
+        int index = 0;
+        foreach (CombatHistoryEntry entry in CombatManager.Instance.History.Entries)
+        {
+            if (entry is CardPlayFinishedEntry play && play.CardPlay.Player == me && play.HappenedThisTurn(combat))
+            {
+                _lastPlayThisTurn[play.CardPlay.Card] = index;
+            }
+            index++;
+        }
+    }
+
+    // 这张牌本回合打出过没有：1、0，或者玩家分不清时没有值。
+    private int PlayedThisTurn(CardModel card, int turn)
+    {
+        bool played = _lastPlayThisTurn.TryGetValue(card, out int lastPlay);
+        if (_ambiguous.TryGetValue(card, out (int Entries, int Turn) mark) && mark.Turn == turn && !(played && lastPlay >= mark.Entries))
+        {
+            return Wire.Absent;
+        }
+        return played ? 1 : 0;
+    }
 
     /// <summary>战斗里轮到玩家出牌。</summary>
     public void EncodeCombat(DecisionPoint point, RunState run, Player me)
@@ -274,6 +393,8 @@ internal sealed class ObservationEncoder(Vocabulary vocabulary)
         _cardIndex.Clear();
         _potionIndex.Clear();
         _mapPointIndex.Clear();
+        _lastPlayThisTurn.Clear();
+        _attackedThisTurn.Clear();
 
         CombatState? combat = CombatManager.Instance.IsInProgress ? CombatManager.Instance.DebugOnlyGetState() : null;
         PlayerCombatState? fight = combat == null ? null : me.PlayerCombatState;
@@ -286,6 +407,13 @@ internal sealed class ObservationEncoder(Vocabulary vocabulary)
         globals[GlobalField.ActFloor] = run.ActFloor;
         globals[GlobalField.ActBoss] = vocabulary.Model(run.Act.BossEncounter.Id);
         globals[GlobalField.InCombat] = fight == null ? 0 : 1;
+        if (fight == null)
+        {
+            for (int field = GlobalField.CardsPlayedThisTurn; field <= GlobalField.DoomAppliedThisTurn; field++)
+            {
+                globals[field] = Wire.Absent;
+            }
+        }
 
         EntityDraft player = new(EntityKind.Player, vocabulary.Model(me.Character.Id));
         player.Values[EntityValue.PlayerHp] = me.Creature.CurrentHp;
@@ -324,7 +452,7 @@ internal sealed class ObservationEncoder(Vocabulary vocabulary)
 
         if (fight == null)
         {
-            AddPile(point, me.Deck.Cards, Zone.Deck, selection);
+            AddPile(point, me.Deck.Cards, Zone.Deck, selection, inCombat: false);
             AddMap(point, run);
         }
     }
@@ -333,37 +461,7 @@ internal sealed class ObservationEncoder(Vocabulary vocabulary)
     {
         int[] globals = point.Globals;
         globals[GlobalField.TurnNumber] = fight.TurnNumber;
-        foreach (CardPlayFinishedEntry play in CombatManager.Instance.History.CardPlaysFinished)
-        {
-            if (play.CardPlay.Player != me)
-            {
-                continue;
-            }
-            globals[GlobalField.CardsPlayedThisCombat]++;
-            if (play.HappenedThisTurn(combat))
-            {
-                switch (play.CardPlay.Card.Type)
-                {
-                    case CardType.Attack:
-                        globals[GlobalField.AttacksPlayedThisTurn]++;
-                        break;
-                    case CardType.Skill:
-                        globals[GlobalField.SkillsPlayedThisTurn]++;
-                        break;
-                    case CardType.Power:
-                        globals[GlobalField.PowersPlayedThisTurn]++;
-                        break;
-                }
-            }
-        }
-
-        // 每个敌人最近出过的三招。只取已经出过的；下一招的内部编号不给。
-        _performedMoves.Clear();
-        foreach (MonsterPerformedMoveEntry performed in CombatManager.Instance.History.Entries.OfType<MonsterPerformedMoveEntry>())
-        {
-            (int last, int beforeLast, _) = _performedMoves.GetValueOrDefault(performed.Monster);
-            _performedMoves[performed.Monster] = (vocabulary.MonsterMove(performed.Monster.Id, performed.Move.StateId), last, beforeLast);
-        }
+        ReadHistory(globals, combat, me);
 
         int firstEnemy = point.Entities.Count;
         foreach (Creature enemy in combat.Enemies)
@@ -381,6 +479,7 @@ internal sealed class ObservationEncoder(Vocabulary vocabulary)
             entity.Values[EntityValue.EnemyLastMove] = last;
             entity.Values[EntityValue.EnemyMoveBeforeLast] = beforeLast;
             entity.Values[EntityValue.EnemyMoveTwoBeforeLast] = twoBeforeLast;
+            entity.Values[EntityValue.EnemyAttackedThisTurn] = _attackedThisTurn.GetValueOrDefault(enemy);
             _creatures.Add((enemy, point.Entities.Count));
             point.Entities.Add(entity);
         }
@@ -435,25 +534,110 @@ internal sealed class ObservationEncoder(Vocabulary vocabulary)
             entity.Values[EntityValue.HandPreviewDamage] = PreviewDamage(card, null);
             entity.Values[EntityValue.HandPreviewBlock] = PreviewOf(card, "Block", "CalculatedBlock");
             entity.Values[EntityValue.HandSelected] = selection != null && selection.Picked.Contains(card) ? 1 : 0;
+            entity.Values[EntityValue.HandPlayedThisTurn] = PlayedThisTurn(card, _turn);
             _cardIndex[card] = point.Entities.Count;
             point.Entities.Add(entity);
         }
-        AddPile(point, fight.DrawPile.Cards, Zone.DrawPile, selection);
-        AddPile(point, fight.DiscardPile.Cards, Zone.DiscardPile, selection);
-        AddPile(point, fight.ExhaustPile.Cards, Zone.ExhaustPile, selection);
-        AddPile(point, fight.PlayPile.Cards, Zone.PlayPile, selection);
+        AddPile(point, fight.DrawPile.Cards, Zone.DrawPile, selection, inCombat: true);
+        AddPile(point, fight.DiscardPile.Cards, Zone.DiscardPile, selection, inCombat: true);
+        AddPile(point, fight.ExhaustPile.Cards, Zone.ExhaustPile, selection, inCombat: true);
+        AddPile(point, fight.PlayPile.Cards, Zone.PlayPile, selection, inCombat: true);
+    }
+
+    /// <summary>
+    /// 按条目的先后读一遍游戏自己的战斗历史。计数只数自己的条目；"本回合"用游戏自己的判定。
+    /// 都是玩家看着发生、记得住的事（ADR 0002）。
+    /// </summary>
+    private void ReadHistory(int[] globals, CombatState combat, Player me)
+    {
+        Creature self = me.Creature;
+        CardModel? lastAttack = null;
+        _turn = me.PlayerCombatState!.TurnNumber;
+        _performedMoves.Clear();
+        int index = -1;
+        foreach (CombatHistoryEntry entry in CombatManager.Instance.History.Entries)
+        {
+            index++;
+            switch (entry)
+            {
+                case CardPlayFinishedEntry play when play.CardPlay.Player == me:
+                    globals[GlobalField.CardsPlayedThisCombat]++;
+                    if (play.WasEthereal)
+                    {
+                        globals[GlobalField.EtherealPlaysThisCombat]++;
+                    }
+                    if (play.HappenedThisTurn(combat))
+                    {
+                        CardModel card = play.CardPlay.Card;
+                        globals[GlobalField.CardsPlayedThisTurn]++;
+                        _lastPlayThisTurn[card] = index;
+                        switch (card.Type)
+                        {
+                            case CardType.Attack:
+                                globals[GlobalField.AttacksPlayedThisTurn]++;
+                                if (!card.IsDupe)
+                                {
+                                    lastAttack = card;
+                                }
+                                break;
+                            case CardType.Skill:
+                                globals[GlobalField.SkillsPlayedThisTurn]++;
+                                break;
+                            case CardType.Power:
+                                globals[GlobalField.PowersPlayedThisTurn]++;
+                                break;
+                        }
+                    }
+                    break;
+                case CardExhaustedEntry exhausted when exhausted.Actor == self && exhausted.HappenedThisTurn(combat):
+                    globals[GlobalField.CardsExhaustedThisTurn]++;
+                    break;
+                case EnergySpentEntry spent when spent.Actor == self && spent.HappenedThisTurn(combat):
+                    globals[GlobalField.EnergySpentThisTurn] += spent.Amount;
+                    break;
+                case CardDrawnEntry drawn when drawn.Actor == self && drawn.Card.Type == CardType.Status && drawn.HappenedThisTurn(combat):
+                    globals[GlobalField.StatusCardsDrawnThisTurn]++;
+                    break;
+                case DamageReceivedEntry damage:
+                    if (damage.Receiver == self && damage.Result.UnblockedDamage > 0)
+                    {
+                        globals[GlobalField.HpLossesThisCombat]++;
+                        if (damage.HappenedThisTurn(combat))
+                        {
+                            globals[GlobalField.HpLossesThisTurn]++;
+                        }
+                    }
+                    if (damage.Dealer == self && damage.Receiver != self && damage.Result.Props.IsPoweredAttack() && damage.HappenedThisTurn(combat))
+                    {
+                        _attackedThisTurn[damage.Receiver] = _attackedThisTurn.GetValueOrDefault(damage.Receiver) + 1;
+                    }
+                    break;
+                case PowerReceivedEntry power when power.Applier == self && power.Power is DoomPower && power.HappenedThisTurn(combat):
+                    globals[GlobalField.DoomAppliedThisTurn]++;
+                    break;
+                case MonsterPerformedMoveEntry performed:
+                    // 每个敌人最近出过的三招。只取已经出过的；下一招的内部编号不给。
+                    (int last, int beforeLast, _) = _performedMoves.GetValueOrDefault(performed.Monster);
+                    _performedMoves[performed.Monster] = (vocabulary.MonsterMove(performed.Monster.Id, performed.Move.StateId), last, beforeLast);
+                    break;
+            }
+        }
+        globals[GlobalField.LastAttackPlayedThisTurn] = lastAttack == null ? Wire.PaddingId : vocabulary.Model(lastAttack.Id);
     }
 
     /// <summary>
     /// 一个牌堆按无序多重集给：公开状态相同、在当前选牌里可互换（同为可选或同为不可选）的牌并成一条记录带张数。
-    /// 记录按键排序，所以堆里的顺序不影响帧。
+    /// 战斗中"本回合打出过没有"也算公开状态。记录按键排序，所以堆里的顺序不影响帧。
     /// </summary>
-    private void AddPile(DecisionPoint point, IReadOnlyList<CardModel> cards, Zone zone, SelectionState? selection)
+    private void AddPile(DecisionPoint point, IReadOnlyList<CardModel> cards, Zone zone, SelectionState? selection, bool inCombat)
     {
+        // 抽牌堆里的牌这一项不给，也不按它分组：堆里看不到哪一张是哪一张。
+        bool playedKnown = inCombat && zone != Zone.DrawPile;
         _pileScratch.Clear();
         foreach (CardModel card in cards)
         {
-            _pileScratch.Add((CardKey.Of(vocabulary, card, selection != null && selection.Options.Contains(card)), card));
+            int played = playedKnown ? PlayedThisTurn(card, _turn) : Wire.Absent;
+            _pileScratch.Add((CardKey.Of(vocabulary, card, selection != null && selection.Options.Contains(card), played), card));
         }
         _pileScratch.Sort(static (a, b) => a.Key.CompareTo(b.Key));
 
@@ -474,6 +658,7 @@ internal sealed class ObservationEncoder(Vocabulary vocabulary)
                 _cardIndex[_pileScratch[i].Card] = point.Entities.Count;
             }
             entity.Values[EntityValue.PileCount] = count;
+            entity.Values[EntityValue.PilePlayedThisTurn] = key.PlayedThisTurn;
             entity.Values[EntityValue.PileSelectedCount] = picked;
             point.Entities.Add(entity);
         }
@@ -718,9 +903,10 @@ internal sealed class ObservationEncoder(Vocabulary vocabulary)
         int Affliction,
         int AfflictionAmount,
         ulong OtherPublicState,
+        int PlayedThisTurn,
         bool Selectable) : IComparable<CardKey>
     {
-        public static CardKey Of(Vocabulary vocabulary, CardModel card, bool selectable)
+        public static CardKey Of(Vocabulary vocabulary, CardModel card, bool selectable, int playedThisTurn)
         {
             // 牌面上还显示关键词和各个数值变量的基础值；它们不单列成字段，但不同就不并成一条。
             // 这里的合并与遍历顺序无关：关键词集合的遍历顺序不固定。
@@ -748,6 +934,7 @@ internal sealed class ObservationEncoder(Vocabulary vocabulary)
                 vocabulary.Model(card.Affliction),
                 card.Affliction?.Amount ?? 0,
                 other,
+                playedThisTurn,
                 selectable);
         }
 
@@ -762,6 +949,7 @@ internal sealed class ObservationEncoder(Vocabulary vocabulary)
             if (result == 0) result = Affliction.CompareTo(other.Affliction);
             if (result == 0) result = AfflictionAmount.CompareTo(other.AfflictionAmount);
             if (result == 0) result = OtherPublicState.CompareTo(other.OtherPublicState);
+            if (result == 0) result = PlayedThisTurn.CompareTo(other.PlayedThisTurn);
             if (result == 0) result = Selectable.CompareTo(other.Selectable);
             return result;
         }

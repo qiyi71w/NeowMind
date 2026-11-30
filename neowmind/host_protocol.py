@@ -1,7 +1,7 @@
 """宿主协议的客户端一侧：在 Unix 域套接字上监听，等宿主连上来，收握手、发开局、逐帧收观测并回动作。
 
 各消息和字段的定义在宿主一侧的 host/NeowMind.Protocol/Wire.cs 和 docs/host-design.md；
-这里的常量与格式版本 1 对应，握手时会与宿主报的数逐项核对。
+这里的常量与格式版本 2 对应，握手时会与宿主报的数逐项核对。
 """
 
 from __future__ import annotations
@@ -15,7 +15,7 @@ from enum import IntEnum
 from pathlib import Path
 
 MAGIC = 0x484D574E
-FORMAT_VERSION = 1
+FORMAT_VERSION = 2
 
 GLOBAL_FIELD_COUNT = 40
 ENTITY_FIELD_COUNT = 20

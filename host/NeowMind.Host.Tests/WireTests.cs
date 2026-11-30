@@ -159,7 +159,7 @@ public class WireTests
 
     [Theory]
     [InlineData(0, 0x12345678u)]
-    [InlineData(4, 2u)]
+    [InlineData(4, 1u)]
     [InlineData(12, 9u)]
     public void 魔数格式版本或序号不对的消息头被拒绝(int offset, uint value)
     {
