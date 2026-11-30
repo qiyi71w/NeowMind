@@ -1,0 +1,42 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    记录 mod：实机对拍时装进固定版本副本、只读不写、记下对局过程。
+    构建在 WSL 上做（与宿主同一个钉死的 SDK），产物是游戏按清单加载的 NeowMindRecorder.dll。
+    编译好的 mod 不进仓库，也不发布；安装和启动见 docs/recorder.md。
+  -->
+  <PropertyGroup>
+    <AssemblyName>NeowMindRecorder</AssemblyName>
+    <RootNamespace>NeowMind.Recorder</RootNamespace>
+    <!-- 游戏自己的 .NET 运行时加载它，所以是不带运行时的普通类库。 -->
+    <EnableDynamicLoading>true</EnableDynamicLoading>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <!-- 固定版本副本的位置走环境变量，不写进仓库。 -->
+    <GameDataDir>$(NEOWMIND_GAME_DIR)/data_sts2_windows_x86_64</GameDataDir>
+  </PropertyGroup>
+
+  <Target Name="RequireGameDataDir" BeforeTargets="ResolveAssemblyReferences">
+    <Error Condition="!Exists('$(GameDataDir)/sts2.dll')" Text="把环境变量 NEOWMIND_GAME_DIR 设成固定版本副本的游戏目录（里面有 data_sts2_windows_x86_64/sts2.dll）。" />
+  </Target>
+
+  <!-- 游戏的程序集只在原地引用，不复制进构建输出。 -->
+  <ItemGroup>
+    <Reference Include="sts2">
+      <HintPath>$(GameDataDir)/sts2.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="GodotSharp">
+      <HintPath>$(GameDataDir)/GodotSharp.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="0Harmony">
+      <HintPath>$(GameDataDir)/0Harmony.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="NeowMindRecorder.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+</Project>
