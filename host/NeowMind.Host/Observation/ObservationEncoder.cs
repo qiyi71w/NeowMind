@@ -1,0 +1,776 @@
+using MegaCrit.Sts2.Core.Combat;
+using MegaCrit.Sts2.Core.Combat.History.Entries;
+using MegaCrit.Sts2.Core.Entities.CardRewardAlternatives;
+using MegaCrit.Sts2.Core.Entities.Cards;
+using MegaCrit.Sts2.Core.Entities.Creatures;
+using MegaCrit.Sts2.Core.Entities.Players;
+using MegaCrit.Sts2.Core.Entities.Potions;
+using MegaCrit.Sts2.Core.Events;
+using MegaCrit.Sts2.Core.Localization.DynamicVars;
+using MegaCrit.Sts2.Core.Map;
+using MegaCrit.Sts2.Core.Models;
+using MegaCrit.Sts2.Core.MonsterMoves.Intents;
+using MegaCrit.Sts2.Core.Rewards;
+using MegaCrit.Sts2.Core.Runs;
+using NeowMind.Host.Game;
+using NeowMind.Protocol;
+
+namespace NeowMind.Host.Observation;
+
+/// <summary>
+/// 把一个决策点编成实体记录和候选动作。信息边界在这里执行：只读屏幕上此刻显示的、本局之前显示过的，
+/// 以及由这两者按规则确定地算出的数（ADR 0002）。读了哪些成员逐条列在设计文档里，供人工核对。
+///
+/// 不读的：抽牌堆的顺序、种子和各随机流、敌人下一招的内部编号、"?" 房间的真实类型、还没显示的奖励和遭遇。
+/// 牌堆一律按公开状态分组、按组的键排序后给出，与堆里的顺序无关。
+/// </summary>
+internal sealed class ObservationEncoder(Vocabulary vocabulary)
+{
+    // 有记录的生物和它的记录下标，按记录的先后：玩家，然后是活着的敌人。
+    private readonly List<(Creature Creature, int Entity)> _creatures = [];
+    private readonly Dictionary<CardModel, int> _cardIndex = [];
+    private readonly Dictionary<PotionModel, int> _potionIndex = [];
+    private readonly Dictionary<MonsterModel, (int Last, int BeforeLast, int TwoBeforeLast)> _performedMoves = [];
+    private readonly List<(CardKey Key, CardModel Card)> _pileScratch = [];
+    private readonly Dictionary<MapPoint, int> _mapPointIndex = [];
+
+    /// <summary>战斗里轮到玩家出牌。</summary>
+    public void EncodeCombat(DecisionPoint point, RunState run, Player me)
+    {
+        Begin(point, Occasion.Combat, run, me, selection: null);
+        CombatState combat = CombatManager.Instance.DebugOnlyGetState()!;
+
+        point.Add(new CandidateDraft(CandidateCategory.EndTurn), new Binding(BindingKind.EndTurn, "end_turn"));
+
+        IReadOnlyList<CardModel> hand = me.PlayerCombatState!.Hand.Cards;
+        for (int i = 0; i < hand.Count; i++)
+        {
+            CardModel card = hand[i];
+            if (!card.CanPlay())
+            {
+                continue;
+            }
+            int cardEntity = _cardIndex[card];
+            if (card.TargetType is TargetType.AnyEnemy or TargetType.AnyAlly)
+            {
+                foreach (Creature target in combat.Creatures)
+                {
+                    // 没有记录的生物（友方生物在本格式版本里不编码）不能当目标给出。
+                    if (TryGetCreatureEntity(target, out int targetEntity) && card.IsValidTarget(target) && card.CanPlayTargeting(target))
+                    {
+                        int damage = PreviewDamage(card, target);
+                        point.Add(
+                            new CandidateDraft(CandidateCategory.PlayCard, cardEntity, targetEntity, damage),
+                            new Binding(BindingKind.PlayCard, $"play {card.Id}[{i}] > {Describe(combat, target)}", Card: card, Target: target));
+                    }
+                }
+                PreviewDamage(card, null);
+            }
+            else if (card.IsValidTarget(null) && card.CanPlayTargeting(null))
+            {
+                point.Add(
+                    new CandidateDraft(CandidateCategory.PlayCard, cardEntity, -1, Wire.Absent),
+                    new Binding(BindingKind.PlayCard, $"play {card.Id}[{i}]", Card: card));
+            }
+        }
+        AddPotionCandidates(point, me, combat);
+    }
+
+    /// <summary>事件给出了选项。</summary>
+    public void EncodeEvent(DecisionPoint point, RunState run, Player me, EventModel gameEvent)
+    {
+        Begin(point, Occasion.EventOption, run, me, selection: null);
+        int eventId = vocabulary.Model(gameEvent.Id);
+        IReadOnlyList<EventOption> options = gameEvent.CurrentOptions;
+        for (int i = 0; i < options.Count; i++)
+        {
+            EventOption option = options[i];
+            EntityDraft entity = new(EntityKind.Option, vocabulary.EventOption(option.TextKey), Zone.Offered, auxiliaryId: eventId);
+            SetNoCard(ref entity);
+            entity.Values[EntityValue.OptionAmount] = Wire.Absent;
+            entity.Values[EntityValue.OptionLocked] = option.IsLocked ? 1 : 0;
+            // 选项声明的伤害和最大生命损失在游戏对象上不是数，只是一个"会不会致死"的判断，这里给不出。
+            entity.Values[EntityValue.OptionDeclaredDamage] = Wire.Absent;
+            entity.Values[EntityValue.OptionDeclaredMaxHpLoss] = Wire.Absent;
+            entity.Values[EntityValue.OptionNamedRelic] = vocabulary.Model(option.Relic);
+            point.Entities.Add(entity);
+            if (!option.IsLocked)
+            {
+                point.Add(
+                    new CandidateDraft(CandidateCategory.PickOption, point.Entities.Count - 1),
+                    new Binding(BindingKind.PickEventOption, $"option {option.TextKey}", Index: i));
+            }
+        }
+        AddPotionCandidates(point, me, combat: null);
+    }
+
+    /// <summary>在地图上选下一个地图点。</summary>
+    public void EncodeMap(DecisionPoint point, RunState run, Player me, IReadOnlyList<MapPoint> travelable)
+    {
+        Begin(point, Occasion.Map, run, me, selection: null);
+        foreach (MapPoint destination in travelable)
+        {
+            point.Add(
+                new CandidateDraft(CandidateCategory.TravelToMapPoint, _mapPointIndex[destination]),
+                new Binding(BindingKind.Travel, $"travel {destination.coord.col},{destination.coord.row}", MapPoint: destination));
+        }
+        AddPotionCandidates(point, me, combat: null);
+    }
+
+    /// <summary>选牌进行到一半：还能选哪些、能不能确认、跳过或取消。</summary>
+    public void EncodeSelection(DecisionPoint point, RunState run, Player me, SelectionState selection)
+    {
+        Begin(point, Occasion.CardSelection, run, me, selection);
+        SelectionRequest request = selection.Request;
+        point.Globals[GlobalField.SelectionSource] = SourceOf(request);
+        point.Globals[GlobalField.SelectionPurpose] = (int)request.Purpose;
+        point.Globals[GlobalField.SelectionMin] = selection.MinSelect;
+        point.Globals[GlobalField.SelectionMax] = selection.MaxSelect;
+        point.Globals[GlobalField.SelectionCount] = selection.Picked.Count;
+
+        // 不在这一帧任何牌堆里的可选牌（现生成的、或所在的堆这一帧不带）各占一条选项记录。
+        foreach (CardModel card in selection.Options)
+        {
+            if (!_cardIndex.ContainsKey(card))
+            {
+                EntityDraft entity = new(EntityKind.Option, vocabulary.Model(card.Id), ZoneOf(card.Pile?.Type), auxiliaryId: vocabulary.Model(card.Enchantment));
+                SetCard(ref entity, card);
+                SetNoOptionNumbers(ref entity);
+                entity.Values[EntityValue.OptionSelected] = selection.Picked.Contains(card) ? 1 : 0;
+                _cardIndex[card] = point.Entities.Count;
+                point.Entities.Add(entity);
+            }
+        }
+
+        // 不要求手动确认的选择在选满时自己结束；没选满而已够最少张数时可以确认。
+        if (selection.CanConfirm && (request.RequiresManualConfirmation || selection.CanPickMore))
+        {
+            point.Add(new CandidateDraft(CandidateCategory.Confirm), new Binding(BindingKind.Confirm, "confirm"));
+        }
+        if (request.CanSkip)
+        {
+            point.Add(new CandidateDraft(CandidateCategory.Skip), new Binding(BindingKind.Skip, "skip"));
+        }
+        if (request.Cancelable)
+        {
+            point.Add(new CandidateDraft(CandidateCategory.Cancel), new Binding(BindingKind.Cancel, "cancel"));
+        }
+        if (!selection.CanPickMore)
+        {
+            return;
+        }
+
+        // 游戏让玩家分别点的每一张各出一个候选，绑定到它自己的那张；公开状态相同、并在一条牌堆记录里的几张
+        // 指向同一条记录，帧里不给它们造出区别。
+        // 候选按所指记录的下标排，指向同一条记录的保持游戏给的先后：抽牌堆的可选牌是按堆里的顺序稳定排序的。
+        int first = point.Candidates.Count;
+        foreach (CardModel card in selection.Options)
+        {
+            int entity = _cardIndex[card];
+            if (selection.Picked.Contains(card))
+            {
+                continue;
+            }
+            EntityDraft record = point.Entities[entity];
+            point.Add(
+                new CandidateDraft(CandidateCategory.PickCard, entity),
+                new Binding(BindingKind.PickCard, $"pick {card.Id}+{card.CurrentUpgradeLevel} {record.Zone}#{entity}", Card: card));
+        }
+        SortByFirstPointer(point, first);
+    }
+
+    /// <summary>选牌奖励：选一张，或选一个替代选项（跳过等）。</summary>
+    public void EncodeCardReward(
+        DecisionPoint point,
+        RunState run,
+        Player me,
+        IReadOnlyList<CardCreationResult> cards,
+        IReadOnlyList<CardRewardAlternative> alternatives)
+    {
+        Begin(point, Occasion.CardReward, run, me, selection: null);
+        point.Globals[GlobalField.SelectionPurpose] = (int)SelectionPurpose.Obtain;
+        point.Globals[GlobalField.SelectionMin] = 0;
+        point.Globals[GlobalField.SelectionMax] = 1;
+        for (int i = 0; i < cards.Count; i++)
+        {
+            CardModel card = cards[i].Card;
+            EntityDraft entity = new(EntityKind.Option, vocabulary.Model(card.Id), Zone.Offered, auxiliaryId: vocabulary.Model(card.Enchantment));
+            SetCard(ref entity, card);
+            SetNoOptionNumbers(ref entity);
+            point.Entities.Add(entity);
+            point.Add(
+                new CandidateDraft(CandidateCategory.PickOption, point.Entities.Count - 1),
+                new Binding(BindingKind.PickRewardCard, $"reward_card {card.Id}+{card.CurrentUpgradeLevel}", Index: i));
+        }
+        for (int i = 0; i < alternatives.Count; i++)
+        {
+            EntityDraft entity = new(EntityKind.Option, vocabulary.CardRewardAlternative(alternatives[i].OptionId), Zone.Offered);
+            SetNoCard(ref entity);
+            SetNoOptionNumbers(ref entity);
+            point.Entities.Add(entity);
+            point.Add(
+                new CandidateDraft(CandidateCategory.PickOption, point.Entities.Count - 1),
+                new Binding(BindingKind.PickRewardAlternative, $"reward_alternative {alternatives[i].OptionId}", Index: i));
+        }
+    }
+
+    /// <summary>
+    /// 一组奖励里还没拿的各项。选牌奖励在点开之前不显示是哪几张牌，这里也只给它的种类。
+    /// </summary>
+    public void EncodeRewards(DecisionPoint point, RunState run, Player me, RewardsSet set)
+    {
+        Begin(point, Occasion.Rewards, run, me, selection: null);
+        foreach (Reward reward in set.Rewards)
+        {
+            if (reward.SuccessfullySelected)
+            {
+                continue;
+            }
+            (int id, int amount, bool obtainable) = reward switch
+            {
+                RelicReward { Relic: { } relic } => (vocabulary.Model(relic.Id), Wire.Absent, true),
+                // 药水栏满了的时候游戏不让拿，这一项只给记录，不给候选动作。
+                PotionReward { Potion: { } potion } => (vocabulary.Model(potion.Id), Wire.Absent, me.HasOpenPotionSlots),
+                GoldReward gold => (vocabulary.Enum(RewardType.Gold), gold.Amount, true),
+                CardReward => (vocabulary.Enum(RewardType.Card), Wire.Absent, true),
+                _ => throw new HostFailure(ExitCode.Unexpected, $"这个宿主构建还不会编码这一种奖励：{reward.GetType().Name}。"),
+            };
+            EntityDraft entity = new(EntityKind.Option, id, Zone.Offered);
+            SetNoCard(ref entity);
+            SetNoOptionNumbers(ref entity);
+            entity.Values[EntityValue.OptionAmount] = amount;
+            point.Entities.Add(entity);
+            if (obtainable)
+            {
+                point.Add(
+                    new CandidateDraft(CandidateCategory.PickOption, point.Entities.Count - 1),
+                    new Binding(BindingKind.TakeReward, $"take_reward {vocabulary.Name(id)}", Reward: reward));
+            }
+        }
+        if (!set.DisallowSkipping)
+        {
+            point.Add(new CandidateDraft(CandidateCategory.LeaveOrContinue), new Binding(BindingKind.LeaveRewards, "leave_rewards"));
+        }
+    }
+
+    /// <summary>当前这一幕的全部地图点，按行、列排序：起点、格子里的点、Boss 点。</summary>
+    public static List<MapPoint> MapPoints(ActMap map)
+    {
+        List<MapPoint> points = [map.StartingMapPoint, .. map.GetAllMapPoints(), map.BossMapPoint];
+        if (map.SecondBossMapPoint != null)
+        {
+            points.Add(map.SecondBossMapPoint);
+        }
+        List<MapPoint> distinct = points.Distinct().ToList();
+        distinct.Sort(static (a, b) => a.coord.row != b.coord.row ? a.coord.row.CompareTo(b.coord.row) : a.coord.col.CompareTo(b.coord.col));
+        return distinct;
+    }
+
+    // 全局字段，以及各个场合都带的记录。战斗中带战斗里的记录；不在战斗中带牌组和地图。
+    private void Begin(DecisionPoint point, Occasion occasion, RunState run, Player me, SelectionState? selection)
+    {
+        point.Clear();
+        _creatures.Clear();
+        _cardIndex.Clear();
+        _potionIndex.Clear();
+        _mapPointIndex.Clear();
+
+        CombatState? combat = CombatManager.Instance.IsInProgress ? CombatManager.Instance.DebugOnlyGetState() : null;
+        PlayerCombatState? fight = combat == null ? null : me.PlayerCombatState;
+
+        int[] globals = point.Globals;
+        globals[GlobalField.Occasion] = (int)occasion;
+        globals[GlobalField.Ascension] = run.AscensionLevel;
+        globals[GlobalField.ActIndex] = run.CurrentActIndex;
+        globals[GlobalField.TotalFloor] = run.TotalFloor;
+        globals[GlobalField.ActFloor] = run.ActFloor;
+        globals[GlobalField.ActBoss] = vocabulary.Model(run.Act.BossEncounter.Id);
+        globals[GlobalField.InCombat] = fight == null ? 0 : 1;
+
+        EntityDraft player = new(EntityKind.Player, vocabulary.Model(me.Character.Id));
+        player.Values[EntityValue.PlayerHp] = me.Creature.CurrentHp;
+        player.Values[EntityValue.PlayerMaxHp] = me.Creature.MaxHp;
+        player.Values[EntityValue.PlayerGold] = me.Gold;
+        player.Values[EntityValue.PlayerPotionSlots] = me.MaxPotionCount;
+        player.Values[EntityValue.PlayerBlock] = fight == null ? Wire.Absent : me.Creature.Block;
+        player.Values[EntityValue.PlayerEnergy] = fight?.Energy ?? Wire.Absent;
+        player.Values[EntityValue.PlayerMaxEnergy] = fight?.MaxEnergy ?? Wire.Absent;
+        _creatures.Add((me.Creature, point.Entities.Count));
+        point.Entities.Add(player);
+
+        if (fight != null)
+        {
+            AddCombat(point, combat!, me, fight, selection);
+        }
+
+        foreach (RelicModel relic in me.Relics)
+        {
+            EntityDraft entity = new(EntityKind.Relic, vocabulary.Model(relic.Id));
+            entity.Values[EntityValue.RelicShowsCounter] = relic.ShowCounter ? 1 : 0;
+            entity.Values[EntityValue.RelicCounter] = relic.ShowCounter ? relic.DisplayAmount : Wire.Absent;
+            point.Entities.Add(entity);
+        }
+        IReadOnlyList<PotionModel?> slots = me.PotionSlots;
+        for (int slot = 0; slot < slots.Count; slot++)
+        {
+            if (slots[slot] is { } potion)
+            {
+                EntityDraft entity = new(EntityKind.Potion, vocabulary.Model(potion.Id));
+                entity.Values[EntityValue.PotionSlot] = slot;
+                _potionIndex[potion] = point.Entities.Count;
+                point.Entities.Add(entity);
+            }
+        }
+
+        if (fight == null)
+        {
+            AddPile(point, me.Deck.Cards, Zone.Deck, selection);
+            AddMap(point, run);
+        }
+    }
+
+    private void AddCombat(DecisionPoint point, CombatState combat, Player me, PlayerCombatState fight, SelectionState? selection)
+    {
+        int[] globals = point.Globals;
+        globals[GlobalField.TurnNumber] = fight.TurnNumber;
+        foreach (CardPlayFinishedEntry play in CombatManager.Instance.History.CardPlaysFinished)
+        {
+            if (play.CardPlay.Player != me)
+            {
+                continue;
+            }
+            globals[GlobalField.CardsPlayedThisCombat]++;
+            if (play.HappenedThisTurn(combat))
+            {
+                switch (play.CardPlay.Card.Type)
+                {
+                    case CardType.Attack:
+                        globals[GlobalField.AttacksPlayedThisTurn]++;
+                        break;
+                    case CardType.Skill:
+                        globals[GlobalField.SkillsPlayedThisTurn]++;
+                        break;
+                    case CardType.Power:
+                        globals[GlobalField.PowersPlayedThisTurn]++;
+                        break;
+                }
+            }
+        }
+
+        // 每个敌人最近出过的三招。只取已经出过的；下一招的内部编号不给。
+        _performedMoves.Clear();
+        foreach (MonsterPerformedMoveEntry performed in CombatManager.Instance.History.Entries.OfType<MonsterPerformedMoveEntry>())
+        {
+            (int last, int beforeLast, _) = _performedMoves.GetValueOrDefault(performed.Monster);
+            _performedMoves[performed.Monster] = (vocabulary.MonsterMove(performed.Monster.Id, performed.Move.StateId), last, beforeLast);
+        }
+
+        int firstEnemy = point.Entities.Count;
+        foreach (Creature enemy in combat.Enemies)
+        {
+            if (!enemy.IsAlive)
+            {
+                continue;
+            }
+            MonsterModel monster = enemy.Monster!;
+            EntityDraft entity = new(EntityKind.Enemy, vocabulary.Model(monster.Id));
+            entity.Values[EntityValue.EnemyHp] = enemy.CurrentHp;
+            entity.Values[EntityValue.EnemyMaxHp] = enemy.MaxHp;
+            entity.Values[EntityValue.EnemyBlock] = enemy.Block;
+            (int last, int beforeLast, int twoBeforeLast) = _performedMoves.GetValueOrDefault(monster);
+            entity.Values[EntityValue.EnemyLastMove] = last;
+            entity.Values[EntityValue.EnemyMoveBeforeLast] = beforeLast;
+            entity.Values[EntityValue.EnemyMoveTwoBeforeLast] = twoBeforeLast;
+            _creatures.Add((enemy, point.Entities.Count));
+            point.Entities.Add(entity);
+        }
+
+        // 意图：游戏显示的类型、单次伤害和次数，走游戏自己算显示值的那条路径。
+        IEnumerable<Creature> intentTargets = combat.Players.Select(static player => player.Creature);
+        int totalDamage = 0;
+        foreach ((Creature enemy, int enemyEntity) in _creatures)
+        {
+            if (enemyEntity < firstEnemy)
+            {
+                continue;
+            }
+            foreach (AbstractIntent intent in enemy.Monster!.NextMove.Intents)
+            {
+                EntityDraft entity = new(EntityKind.Intent, vocabulary.Enum(intent.IntentType), owner: enemyEntity);
+                if (intent is AttackIntent attack)
+                {
+                    entity.Values[EntityValue.IntentSingleDamage] = attack.GetSingleDamage(intentTargets, enemy);
+                    entity.Values[EntityValue.IntentHits] = attack.Repeats;
+                    totalDamage += attack.GetTotalDamage(intentTargets, enemy);
+                }
+                else
+                {
+                    entity.Values[EntityValue.IntentSingleDamage] = Wire.Absent;
+                    entity.Values[EntityValue.IntentHits] = Wire.Absent;
+                }
+                point.Entities.Add(entity);
+            }
+        }
+        globals[GlobalField.IntentDamageTotal] = totalDamage;
+        globals[GlobalField.IntentDamageMinusBlock] = totalDamage - me.Creature.Block;
+
+        foreach ((Creature creature, int creatureEntity) in _creatures)
+        {
+            foreach (PowerModel power in creature.Powers)
+            {
+                if (power.IsVisible)
+                {
+                    EntityDraft entity = new(EntityKind.Power, vocabulary.Model(power.Id), owner: creatureEntity);
+                    entity.Values[EntityValue.PowerAmount] = power.DisplayAmount;
+                    point.Entities.Add(entity);
+                }
+            }
+        }
+
+        foreach (CardModel card in fight.Hand.Cards)
+        {
+            EntityDraft entity = new(EntityKind.HandCard, vocabulary.Model(card.Id), Zone.Hand, auxiliaryId: vocabulary.Model(card.Enchantment));
+            SetCard(ref entity, card);
+            entity.Values[EntityValue.HandPlayable] = card.CanPlay() ? 1 : 0;
+            entity.Values[EntityValue.HandPreviewDamage] = PreviewDamage(card, null);
+            entity.Values[EntityValue.HandPreviewBlock] = PreviewOf(card, "Block", "CalculatedBlock");
+            entity.Values[EntityValue.HandSelected] = selection != null && selection.Picked.Contains(card) ? 1 : 0;
+            _cardIndex[card] = point.Entities.Count;
+            point.Entities.Add(entity);
+        }
+        AddPile(point, fight.DrawPile.Cards, Zone.DrawPile, selection);
+        AddPile(point, fight.DiscardPile.Cards, Zone.DiscardPile, selection);
+        AddPile(point, fight.ExhaustPile.Cards, Zone.ExhaustPile, selection);
+        AddPile(point, fight.PlayPile.Cards, Zone.PlayPile, selection);
+    }
+
+    /// <summary>
+    /// 一个牌堆按无序多重集给：公开状态相同、在当前选牌里可互换（同为可选或同为不可选）的牌并成一条记录带张数。
+    /// 记录按键排序，所以堆里的顺序不影响帧。
+    /// </summary>
+    private void AddPile(DecisionPoint point, IReadOnlyList<CardModel> cards, Zone zone, SelectionState? selection)
+    {
+        _pileScratch.Clear();
+        foreach (CardModel card in cards)
+        {
+            _pileScratch.Add((CardKey.Of(vocabulary, card, selection != null && selection.Options.Contains(card)), card));
+        }
+        _pileScratch.Sort(static (a, b) => a.Key.CompareTo(b.Key));
+
+        for (int i = 0; i < _pileScratch.Count;)
+        {
+            (CardKey key, CardModel first) = _pileScratch[i];
+            EntityDraft entity = new(EntityKind.PileRecord, key.Card, zone, auxiliaryId: key.Enchantment);
+            SetCard(ref entity, first);
+            int count = 0;
+            int picked = 0;
+            for (; i < _pileScratch.Count && _pileScratch[i].Key == key; i++)
+            {
+                count++;
+                if (selection != null && selection.Picked.Contains(_pileScratch[i].Card))
+                {
+                    picked++;
+                }
+                _cardIndex[_pileScratch[i].Card] = point.Entities.Count;
+            }
+            entity.Values[EntityValue.PileCount] = count;
+            entity.Values[EntityValue.PileSelectedCount] = picked;
+            point.Entities.Add(entity);
+        }
+    }
+
+    private void AddMap(DecisionPoint point, RunState run)
+    {
+        ActMap? map = run.Map;
+        if (map == null)
+        {
+            return;
+        }
+        MapCoord? current = run.CurrentMapCoord;
+        foreach (MapPoint mapPoint in MapPoints(map))
+        {
+            // 点的类型取地图上标的那一种："?" 房间始终是未知，走过之后也一样。
+            EntityDraft entity = new(EntityKind.MapPoint, vocabulary.Enum(mapPoint.PointType));
+            entity.Values[EntityValue.MapRow] = mapPoint.coord.row;
+            entity.Values[EntityValue.MapColumn] = mapPoint.coord.col;
+            entity.Values[EntityValue.MapVisited] = Visited(run, mapPoint.coord) ? 1 : 0;
+            entity.Values[EntityValue.MapCurrent] = current is { } here && here.col == mapPoint.coord.col && here.row == mapPoint.coord.row ? 1 : 0;
+            int children = 0;
+            foreach (MapPoint child in mapPoint.Children)
+            {
+                children |= 1 << child.coord.col;
+            }
+            entity.Values[EntityValue.MapChildColumns] = children;
+            _mapPointIndex.Add(mapPoint, point.Entities.Count);
+            point.Entities.Add(entity);
+        }
+    }
+
+    private static bool Visited(RunState run, MapCoord coord)
+    {
+        foreach (MapCoord visited in run.VisitedMapCoords)
+        {
+            if (visited.col == coord.col && visited.row == coord.row)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // 药水的使用和丢弃。游戏只在界面上判断能不能点，这里读同样的几个成员：
+    // 随时可用的药水什么场合都能用，只在战斗里用的要正在战斗里轮到玩家行动，自动触发的不能手动用；
+    // 药水栏被锁住时不能用也不能丢。
+    private void AddPotionCandidates(DecisionPoint point, Player me, CombatState? combat)
+    {
+        if (!me.CanUseOrRemovePotions)
+        {
+            return;
+        }
+        IReadOnlyList<PotionModel?> slots = me.PotionSlots;
+        for (int slot = 0; slot < slots.Count; slot++)
+        {
+            if (slots[slot] is not { } potion || potion.IsQueued)
+            {
+                continue;
+            }
+            int entity = _potionIndex[potion];
+            bool usable = potion.PassesCustomUsabilityCheck && potion.Usage switch
+            {
+                PotionUsage.AnyTime => true,
+                PotionUsage.CombatOnly => combat != null,
+                _ => false,
+            };
+            if (usable)
+            {
+                bool targeted = false;
+                foreach ((Creature creature, int creatureEntity) in _creatures)
+                {
+                    if (potion.IsValidTarget(creature))
+                    {
+                        targeted = true;
+                        point.Add(
+                            new CandidateDraft(CandidateCategory.UsePotion, entity, creatureEntity),
+                            new Binding(BindingKind.UsePotion, $"use_potion {potion.Id}[{slot}] > {Describe(combat, creature)}", Potion: potion, Target: creature));
+                    }
+                }
+                if (!targeted && potion.IsValidTarget(null))
+                {
+                    point.Add(
+                        new CandidateDraft(CandidateCategory.UsePotion, entity),
+                        new Binding(BindingKind.UsePotion, $"use_potion {potion.Id}[{slot}]", Potion: potion));
+                }
+            }
+            point.Add(
+                new CandidateDraft(CandidateCategory.DiscardPotion, entity),
+                new Binding(BindingKind.DiscardPotion, $"discard_potion {potion.Id}[{slot}]", Potion: potion, Index: slot));
+        }
+    }
+
+    // 这次选择由谁触发：入口给了来源模型就用它；否则看提示语是不是某个模型自己的（表名和键的第一段指明模型）。
+    private int SourceOf(SelectionRequest request)
+    {
+        if (request.Source != null)
+        {
+            return vocabulary.Model(request.Source.Id);
+        }
+        string? category = request.PromptTable switch
+        {
+            "cards" => "CARD",
+            "relics" => "RELIC",
+            "potions" => "POTION",
+            "powers" => "POWER",
+            "events" or "ancients" => "EVENT",
+            "enchantments" => "ENCHANTMENT",
+            _ => null,
+        };
+        int dot = request.PromptKey?.IndexOf('.') ?? -1;
+        if (category == null || dot <= 0)
+        {
+            return Wire.UnknownId;
+        }
+        return vocabulary.Find($"{Vocabulary.ModelNamespace}:{category}.{request.PromptKey![..dot]}") ?? Wire.UnknownId;
+    }
+
+    // 牌的公开实例状态：当前费用（含修正；X 费另有标志）、升级级数、附魔和苦恼。
+    private void SetCard(ref EntityDraft entity, CardModel card)
+    {
+        entity.Values[EntityValue.CardCost] = card.EnergyCost.GetWithModifiers(CostModifiers.All);
+        entity.Values[EntityValue.CardCostsX] = card.EnergyCost.CostsX ? 1 : 0;
+        entity.Values[EntityValue.CardUpgradeLevel] = card.CurrentUpgradeLevel;
+        entity.Values[EntityValue.CardEnchantmentAmount] = card.Enchantment?.Amount ?? 0;
+        entity.Values[EntityValue.CardAffliction] = vocabulary.Model(card.Affliction);
+        entity.Values[EntityValue.CardAfflictionAmount] = card.Affliction?.Amount ?? 0;
+    }
+
+    private static void SetNoCard(ref EntityDraft entity)
+    {
+        for (int i = EntityValue.CardCost; i <= EntityValue.CardAfflictionAmount; i++)
+        {
+            entity.Values[i] = Wire.Absent;
+        }
+    }
+
+    private static void SetNoOptionNumbers(ref EntityDraft entity)
+    {
+        entity.Values[EntityValue.OptionAmount] = Wire.Absent;
+        entity.Values[EntityValue.OptionLocked] = 0;
+        entity.Values[EntityValue.OptionDeclaredDamage] = Wire.Absent;
+        entity.Values[EntityValue.OptionDeclaredMaxHpLoss] = Wire.Absent;
+        entity.Values[EntityValue.OptionNamedRelic] = Wire.PaddingId;
+    }
+
+    // 计入修正后的伤害：让牌按游戏画牌面时的做法重算预览值，再读出来。
+    private static int PreviewDamage(CardModel card, Creature? target)
+    {
+        card.DynamicVars.ClearPreview();
+        card.UpdateDynamicVarPreview(CardPreviewMode.Normal, target, card.DynamicVars);
+        return PreviewOf(card, "Damage", "CalculatedDamage");
+    }
+
+    private static int PreviewOf(CardModel card, string name, string calculatedName)
+    {
+        if (card.DynamicVars.TryGetValue(name, out DynamicVar? value) || card.DynamicVars.TryGetValue(calculatedName, out value))
+        {
+            return (int)value.PreviewValue;
+        }
+        return Wire.Absent;
+    }
+
+    private bool TryGetCreatureEntity(Creature creature, out int entity)
+    {
+        foreach ((Creature recorded, int index) in _creatures)
+        {
+            if (recorded == creature)
+            {
+                entity = index;
+                return true;
+            }
+        }
+        entity = -1;
+        return false;
+    }
+
+    private static Zone ZoneOf(PileType? pile)
+    {
+        return pile switch
+        {
+            PileType.Hand => Zone.Hand,
+            PileType.Draw => Zone.DrawPile,
+            PileType.Discard => Zone.DiscardPile,
+            PileType.Exhaust => Zone.ExhaustPile,
+            PileType.Deck => Zone.Deck,
+            PileType.Play => Zone.PlayPile,
+            _ => Zone.Offered,
+        };
+    }
+
+    private static string Describe(CombatState? combat, Creature creature)
+    {
+        if (creature.Monster == null)
+        {
+            return "player";
+        }
+        int position = 0;
+        if (combat != null)
+        {
+            foreach (Creature enemy in combat.Enemies)
+            {
+                if (enemy == creature)
+                {
+                    break;
+                }
+                position++;
+            }
+        }
+        return $"{creature.Monster.Id}[{position}]";
+    }
+
+    // 稳定排序：第一个指针相同的候选保持原来的先后。
+    private static void SortByFirstPointer(DecisionPoint point, int start)
+    {
+        int count = point.Candidates.Count - start;
+        if (count < 2)
+        {
+            return;
+        }
+        (CandidateDraft Candidate, Binding Binding, int Order)[] sorted = new (CandidateDraft, Binding, int)[count];
+        for (int i = 0; i < count; i++)
+        {
+            sorted[i] = (point.Candidates[start + i], point.Bindings[start + i], i);
+        }
+        Array.Sort(sorted, static (a, b) => a.Candidate.First != b.Candidate.First ? a.Candidate.First.CompareTo(b.Candidate.First) : a.Order.CompareTo(b.Order));
+        for (int i = 0; i < count; i++)
+        {
+            point.Candidates[start + i] = sorted[i].Candidate;
+            point.Bindings[start + i] = sorted[i].Binding;
+        }
+    }
+
+    /// <summary>牌堆记录的分组键，也是排序键。</summary>
+    private readonly record struct CardKey(
+        int Card,
+        int UpgradeLevel,
+        int Cost,
+        bool CostsX,
+        int Enchantment,
+        int EnchantmentAmount,
+        int Affliction,
+        int AfflictionAmount,
+        ulong OtherPublicState,
+        bool Selectable) : IComparable<CardKey>
+    {
+        public static CardKey Of(Vocabulary vocabulary, CardModel card, bool selectable)
+        {
+            // 牌面上还显示关键词和各个数值变量的基础值；它们不单列成字段，但不同就不并成一条。
+            // 这里的合并与遍历顺序无关：关键词集合的遍历顺序不固定。
+            ulong other = 0;
+            foreach (CardKeyword keyword in card.Keywords)
+            {
+                other += Mix((ulong)keyword + 0x9E3779B97F4A7C15UL);
+            }
+            foreach (DynamicVar variable in card.DynamicVars.Values)
+            {
+                ulong name = 14695981039346656037UL;
+                foreach (char c in variable.Name)
+                {
+                    name = (name ^ c) * 1099511628211UL;
+                }
+                other += Mix(name ^ (ulong)(long)(variable.BaseValue * 1000m));
+            }
+            return new CardKey(
+                vocabulary.Model(card.Id),
+                card.CurrentUpgradeLevel,
+                card.EnergyCost.GetWithModifiers(CostModifiers.All),
+                card.EnergyCost.CostsX,
+                vocabulary.Model(card.Enchantment),
+                card.Enchantment?.Amount ?? 0,
+                vocabulary.Model(card.Affliction),
+                card.Affliction?.Amount ?? 0,
+                other,
+                selectable);
+        }
+
+        public int CompareTo(CardKey other)
+        {
+            int result = Card.CompareTo(other.Card);
+            if (result == 0) result = UpgradeLevel.CompareTo(other.UpgradeLevel);
+            if (result == 0) result = Cost.CompareTo(other.Cost);
+            if (result == 0) result = CostsX.CompareTo(other.CostsX);
+            if (result == 0) result = Enchantment.CompareTo(other.Enchantment);
+            if (result == 0) result = EnchantmentAmount.CompareTo(other.EnchantmentAmount);
+            if (result == 0) result = Affliction.CompareTo(other.Affliction);
+            if (result == 0) result = AfflictionAmount.CompareTo(other.AfflictionAmount);
+            if (result == 0) result = OtherPublicState.CompareTo(other.OtherPublicState);
+            if (result == 0) result = Selectable.CompareTo(other.Selectable);
+            return result;
+        }
+
+        private static ulong Mix(ulong value)
+        {
+            value = (value ^ (value >> 30)) * 0xBF58476D1CE4E5B9UL;
+            value = (value ^ (value >> 27)) * 0x94D049BB133111EBUL;
+            return value ^ (value >> 31);
+        }
+    }
+}

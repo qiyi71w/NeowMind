@@ -4,7 +4,7 @@
 
 NeowMind builds its own reinforcement learning agent for *Slay the Spire 2*: a headless host process loads the unmodified game installed on the user's machine, the training program trains with PyTorch, and the evaluation protocol and experiment design are published before formal training starts.
 
-The project is at an early stage. The repository currently holds the project vocabulary (`GLOSSARY.md`), design decisions (`docs/adr/`) and the tooling that checks the public boundary.
+The project is at an early stage. The repository currently holds the project vocabulary (`GLOSSARY.md`), design decisions (`docs/adr/`), the tooling that checks the public boundary, and the first segment of the headless host: a client drives the host over a protocol from the start of a run to the end of the first combat, and the game record it leaves can be replayed byte for byte in a fresh process. The host design is described in [`docs/host-design.md`](docs/host-design.md).
 
 ## Relationship to Mega Crit
 
@@ -21,5 +21,7 @@ Card IDs that appear in the source code, configuration, results or published fil
 ## Development
 
 The training program side uses Python 3.14 and [uv](https://docs.astral.sh/uv/); the test command is `uv run pytest`.
+
+The host side uses .NET, with the SDK version pinned in `host/global.json`. In the `host/` directory, run `dotnet build NeowMind.Host -c Release` to build and `dotnet test NeowMind.Host.Tests -c Release` to test. Both need the environment variable `NEOWMIND_GAME_DIR` set to the game directory of a local copy of game version `v0.111.1`; the host accepts only the copy whose main assembly hash matches and refuses to start otherwise.
 
 The pre-commit check blocks assemblies, resource packs and files larger than 2 MiB. After cloning, run `git config core.hooksPath .githooks` in the repository root to enable it. The rules live in `tools/check_public_boundary.py`; it only looks at file type and size, so whether game content slipped in must be checked by hand before pushing.

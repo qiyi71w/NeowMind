@@ -1,0 +1,17 @@
+<Project>
+
+  <!-- 宿主一侧三个工程共用的设置。构建和测试都在 WSL 上做，命令见 docs/host-design.md。 -->
+  <PropertyGroup>
+    <TargetFramework>net9.0</TargetFramework>
+    <!-- 与游戏自带的运行时同一个补丁号（游戏数据目录里的 sts2.runtimeconfig.json）。 -->
+    <RuntimeFrameworkVersion>9.0.7</RuntimeFrameworkVersion>
+    <LangVersion>13.0</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <!-- 构建产物里不带提交号：同一份源码在不同提交上构建出的宿主逐字节行为相同，版本由 release tag 指明。 -->
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+  </PropertyGroup>
+
+</Project>

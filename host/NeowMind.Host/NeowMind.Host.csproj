@@ -1,0 +1,38 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>neowmind-host</AssemblyName>
+    <RootNamespace>NeowMind.Host</RootNamespace>
+    <RuntimeIdentifier>linux-x64</RuntimeIdentifier>
+    <SelfContained>true</SelfContained>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <!-- 固定版本副本的位置走环境变量，不写进仓库。 -->
+    <GameDataDir>$(NEOWMIND_GAME_DIR)/data_sts2_windows_x86_64</GameDataDir>
+  </PropertyGroup>
+
+  <Target Name="RequireGameDataDir" BeforeTargets="ResolveAssemblyReferences">
+    <Error Condition="!Exists('$(GameDataDir)/sts2.dll')" Text="把环境变量 NEOWMIND_GAME_DIR 设成固定版本副本的游戏目录（里面有 data_sts2_windows_x86_64/sts2.dll）。" />
+  </Target>
+
+  <!-- 游戏的程序集只在原地引用：不复制进构建输出，运行时从副本按需加载。 -->
+  <ItemGroup>
+    <Reference Include="sts2">
+      <HintPath>$(GameDataDir)/sts2.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="GodotSharp">
+      <HintPath>$(GameDataDir)/GodotSharp.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="0Harmony">
+      <HintPath>$(GameDataDir)/0Harmony.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../NeowMind.Protocol/NeowMind.Protocol.csproj" />
+  </ItemGroup>
+
+</Project>

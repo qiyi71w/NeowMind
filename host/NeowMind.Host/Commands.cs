@@ -1,0 +1,386 @@
+using System.Globalization;
+using System.Net.Sockets;
+using System.Security.Cryptography;
+using MegaCrit.Sts2.Core.Entities.Players;
+using MegaCrit.Sts2.Core.Events;
+using MegaCrit.Sts2.Core.Models;
+using MegaCrit.Sts2.Core.Runs;
+using NeowMind.Host.Engine;
+using NeowMind.Host.Game;
+using NeowMind.Host.Observation;
+using NeowMind.Host.Session;
+using NeowMind.Protocol;
+
+namespace NeowMind.Host;
+
+/// <summary>命令行。各子命令的说明见设计文档。</summary>
+internal static class Commands
+{
+    private const string RunSavePath = "modded/profile1/saves/current_run.save";
+
+    public static int Run(string gameDir, string[] args)
+    {
+        if (args.Length == 0)
+        {
+            throw new HostFailure(ExitCode.Usage, "缺少子命令。");
+        }
+        Arguments arguments = new(args.AsSpan(1));
+        Interventions.Verbose = arguments.Flag("--verbose");
+        switch (args[0])
+        {
+            case "serve":
+                return Serve(gameDir, arguments);
+            case "replay":
+                return Replay(gameDir, arguments);
+            case "write-profile":
+            {
+                string output = arguments.Required("--out");
+                arguments.RequireAllUsed();
+                GameRuntime runtime = GameRuntime.Start(gameDir, languageOverride: null);
+                runtime.Profile.WriteTo(output);
+                Console.WriteLine($"{FixedProfile.Name} profile_sha256={FixedProfile.ProgressSha256} manifest_sha256={FixedProfile.ManifestSha256}");
+                return 0;
+            }
+            case "write-tables":
+            {
+                string output = arguments.Required("--out");
+                arguments.RequireAllUsed();
+                GameRuntime runtime = GameRuntime.Start(gameDir, languageOverride: null);
+                Vocabulary vocabulary = Vocabulary.Build(runtime.Pack);
+                ContentTable content = ContentTable.Build(vocabulary);
+                Directory.CreateDirectory(output);
+                File.WriteAllBytes(Path.Combine(output, "vocabulary.txt"), vocabulary.Bytes);
+                File.WriteAllBytes(Path.Combine(output, "content_table.jsonl"), content.Bytes);
+                Console.WriteLine(
+                    $"vocabulary_size={vocabulary.Size} vocabulary_sha256={Convert.ToHexStringLower(vocabulary.Sha256)} content_table_sha256={Convert.ToHexStringLower(content.Sha256)}");
+                return 0;
+            }
+            case "list-interventions":
+            {
+                arguments.RequireAllUsed();
+                GameRuntime.Start(gameDir, languageOverride: null);
+                foreach (string intervention in Interventions.Applied)
+                {
+                    Console.WriteLine(intervention);
+                }
+                Console.WriteLine($"引擎函数表共 {EngineTable.SlotCount} 个入口，有真实现的 {EngineTable.ImplementedSlots.Count} 个：");
+                foreach (string slot in EngineTable.ImplementedSlots)
+                {
+                    Console.WriteLine($"  {slot}");
+                }
+                return 0;
+            }
+            case "check-start":
+                return CheckStart(gameDir, arguments);
+            case "check-engine-fault":
+            {
+                // 核对用：故意调一个宿主没有实现的、有返回值的引擎方法。进程应当在这里以错误退出，走不到下一行。
+                arguments.RequireAllUsed();
+                GameRuntime.Start(gameDir, languageOverride: null);
+                string name = Godot.OS.GetName();
+                throw new HostFailure(ExitCode.Unexpected, $"没有实现的引擎方法返回了值：{name}");
+            }
+            default:
+                throw new HostFailure(ExitCode.Usage, $"不认识的子命令 {args[0]}。");
+        }
+    }
+
+    // 连到客户端监听的套接字，握手，然后一局接一局地打，直到客户端关掉连接。
+    private static int Serve(string gameDir, Arguments arguments)
+    {
+        string socketPath = arguments.Required("--socket");
+        string? recordDir = arguments.Optional("--record-dir");
+        string? lockstepDir = arguments.Optional("--lockstep-dir");
+        string? language = arguments.Optional("--language");
+        int entityLimit = arguments.OptionalInt("--entity-limit", Wire.DefaultEntityLimit);
+        int candidateLimit = arguments.OptionalInt("--candidate-limit", Wire.DefaultCandidateLimit);
+        arguments.RequireAllUsed();
+
+        GameRuntime runtime = GameRuntime.Start(gameDir, language);
+        Vocabulary vocabulary = Vocabulary.Build(runtime.Pack);
+        ContentTable content = ContentTable.Build(vocabulary);
+        SelectionProbe.Install();
+        RunSession session = new(runtime, vocabulary, entityLimit, candidateLimit);
+        foreach (string? directory in (ReadOnlySpan<string?>)[recordDir, lockstepDir])
+        {
+            if (directory != null)
+            {
+                Directory.CreateDirectory(directory);
+            }
+        }
+
+        using Channel channel = Connect(socketPath);
+        try
+        {
+            SendHello(channel, runtime, vocabulary, content, entityLimit, candidateLimit);
+            ChannelDecisionSource source = new(channel);
+            byte[] startPayload = new byte[Wire.StartRunBytes];
+            byte[] outcomePayload = new byte[Wire.OutcomeBytes];
+            while (channel.ReceiveHeader() is { } next)
+            {
+                if (next.Type != MessageType.StartRun || next.PayloadBytes != Wire.StartRunBytes)
+                {
+                    throw new HostFailure(ExitCode.Protocol, $"两局之间收到 {next.Type}（{next.PayloadBytes} 字节），只接受开局消息。");
+                }
+                channel.ReceivePayload(startPayload);
+                StartRun start = StartRun.Read(startPayload);
+                CharacterModel character = ModelDb.AllCharacters.FirstOrDefault(candidate => vocabulary.Model(candidate.Id) == start.Character)
+                    ?? throw new HostFailure(ExitCode.Protocol, $"词表编号 {start.Character} 不是一个可选的角色。");
+                if (start.StepLimit <= 0)
+                {
+                    throw new HostFailure(ExitCode.Protocol, $"单局步数上限要是正数，收到的是 {start.StepLimit}。");
+                }
+
+                RunHeader header = Header(vocabulary, entityLimit, candidateLimit, start.Seed, start.Ascension, character, start.StepLimit);
+                RunResult result = session.Play(header, character, start.RunId, source, expectedRecord: null, lockstep: lockstepDir != null);
+                string name = string.Create(CultureInfo.InvariantCulture, $"run-{start.RunId:x16}");
+                if (recordDir != null)
+                {
+                    WriteRunFile(Path.Combine(recordDir, name + ".record"), result.Record);
+                }
+                if (lockstepDir != null)
+                {
+                    WriteRunFile(Path.Combine(lockstepDir, name + ".lockstep"), result.Lockstep!);
+                }
+                (result.Outcome with { RecordSha256 = SHA256.HashData(result.Record) }).Write(outcomePayload);
+                channel.Send(MessageType.Outcome, outcomePayload);
+            }
+            return 0;
+        }
+        catch (HostFailure failure)
+        {
+            SendFault(channel, failure);
+            throw;
+        }
+        catch (Exception exception) when (exception is IOException or InvalidDataException or SocketException)
+        {
+            throw new HostFailure(ExitCode.Protocol, $"与客户端的连接出错：{exception.Message}");
+        }
+        catch (Exception exception)
+        {
+            SendFault(channel, new HostFailure(ExitCode.Unexpected, $"{exception.GetType().Name}: {exception.Message}"));
+            throw;
+        }
+    }
+
+    // 在一个新进程里按对局记录重走一局，重新生成的记录要与原记录逐字节相同。
+    private static int Replay(string gameDir, Arguments arguments)
+    {
+        string recordPath = arguments.Required("--record");
+        string? lockstepOut = arguments.Optional("--lockstep-out");
+        string? language = arguments.Optional("--language");
+        arguments.RequireAllUsed();
+
+        byte[] original = File.ReadAllBytes(recordPath);
+        RecordedRun recorded = RecordedRun.Parse(original);
+
+        GameRuntime runtime = GameRuntime.Start(gameDir, language);
+        Vocabulary vocabulary = Vocabulary.Build(runtime.Pack);
+        SelectionProbe.Install();
+        CharacterModel character = ModelDb.AllCharacters.FirstOrDefault(candidate => candidate.Id.ToString() == recorded.Character)
+            ?? throw new HostFailure(ExitCode.ReplayMismatch, $"对局记录里的角色 {recorded.Character} 不是一个可选的角色。");
+        RunSession session = new(runtime, vocabulary, recorded.EntityLimit, recorded.CandidateLimit);
+        RunHeader header = Header(vocabulary, recorded.EntityLimit, recorded.CandidateLimit, recorded.Seed, recorded.Ascension, character, recorded.StepLimit);
+        RunResult result = session.Play(header, character, runId: 0, new RecordDecisionSource(recorded), recorded.Lines, lockstep: lockstepOut != null);
+        if (!result.Record.AsSpan().SequenceEqual(original))
+        {
+            throw new HostFailure(ExitCode.ReplayMismatch, "重走生成的记录与原记录不是逐字节相同。");
+        }
+        if (lockstepOut != null)
+        {
+            File.WriteAllBytes(lockstepOut, result.Lockstep!);
+        }
+        Console.WriteLine(
+            $"replay_identical steps={result.Outcome.Steps} end_reason={RunRecord.EndReasonName(result.Outcome.EndReason)} record_sha256={Convert.ToHexStringLower(SHA256.HashData(result.Record))}");
+        return 0;
+    }
+
+    // 核对用：开一局，停在 Neow 给出选项的地方，把选项键和游戏这时写下的存档存出来，与实机留下的比。
+    private static int CheckStart(string gameDir, Arguments arguments)
+    {
+        string seed = arguments.Required("--seed");
+        int ascension = arguments.OptionalInt("--ascension", 0);
+        string characterId = arguments.Required("--character");
+        string output = arguments.Required("--out");
+        string? progressSave = arguments.Optional("--progress-save");
+        arguments.RequireAllUsed();
+
+        GameRuntime runtime = GameRuntime.Start(gameDir, languageOverride: null);
+        CharacterModel character = ModelDb.AllCharacters.FirstOrDefault(candidate => candidate.Id.ToString() == characterId)
+            ?? throw new HostFailure(ExitCode.Usage, $"{characterId} 不是一个可选的角色。");
+        if (progressSave == null)
+        {
+            runtime.ReloadProfile();
+        }
+        else
+        {
+            runtime.ReloadProfileWithProgress(File.ReadAllText(progressSave));
+        }
+        RunStarter.Start(runtime.Loop, seed, ascension, character);
+        EventModel first = RunManager.Instance.EventSynchronizer.GetLocalEvent();
+        Directory.CreateDirectory(output);
+        File.WriteAllLines(Path.Combine(output, "event_options.txt"), first.CurrentOptions.Select(static option => option.TextKey));
+        File.WriteAllText(
+            Path.Combine(output, "current_run.save"),
+            runtime.ReadSave(RunSavePath) ?? throw new HostFailure(ExitCode.Unexpected, "进第一个地图点之后游戏没有写局内存档。"));
+        File.WriteAllText(Path.Combine(output, "progress.save"), runtime.ReadSave(FixedProfile.ProgressPath)!);
+        RunManager.Instance.CleanUp();
+        runtime.Loop.Drain();
+        runtime.ThrowIfGameLoggedErrors("开局");
+        Console.WriteLine($"event={first.Id} options={string.Join(",", first.CurrentOptions.Select(static option => option.TextKey))}");
+        return 0;
+    }
+
+    private static Channel Connect(string socketPath)
+    {
+        try
+        {
+            return Channel.Connect(socketPath);
+        }
+        catch (SocketException exception)
+        {
+            throw new HostFailure(ExitCode.Protocol, $"连不上客户端的套接字 {socketPath}：{exception.Message}");
+        }
+    }
+
+    private static void SendHello(Channel channel, GameRuntime runtime, Vocabulary vocabulary, ContentTable content, int entityLimit, int candidateLimit)
+    {
+        Hello hello = new()
+        {
+            EntityLimit = entityLimit,
+            CandidateLimit = candidateLimit,
+            VocabularySize = vocabulary.Size,
+            NamespaceFirstIds = vocabulary.NamespaceFirstIds,
+            NamespaceCounts = vocabulary.NamespaceCounts,
+            VocabularySha256 = vocabulary.Sha256,
+            ContentTableSha256 = content.Sha256,
+            MainAssemblySha256 = Convert.FromHexString(GameIdentity.MainAssemblySha256),
+            ProfileProgressSha256 = Convert.FromHexString(FixedProfile.ProgressSha256),
+            ProfileManifestSha256 = Convert.FromHexString(FixedProfile.ManifestSha256),
+            VocabularyBytes = vocabulary.Bytes.Length,
+            ContentTableBytes = content.Bytes.Length,
+            Language = runtime.Language,
+            GameVersion = GameIdentity.Version,
+            SteamBuildId = GameIdentity.SteamBuildId,
+            ProfileName = FixedProfile.Name,
+        };
+        byte[] payload = new byte[Wire.HelloFixedBytes + vocabulary.Bytes.Length + content.Bytes.Length];
+        hello.Write(payload);
+        vocabulary.Bytes.CopyTo(payload, Wire.HelloFixedBytes);
+        content.Bytes.CopyTo(payload, Wire.HelloFixedBytes + vocabulary.Bytes.Length);
+        channel.Send(MessageType.Hello, payload);
+    }
+
+    // 写盘失败是宿主自己的事，不是连接出错：单独报，免得被当成客户端断线。
+    private static void WriteRunFile(string path, byte[] content)
+    {
+        try
+        {
+            File.WriteAllBytes(path, content);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            throw new HostFailure(ExitCode.Unexpected, $"写不了 {path}：{exception.Message}");
+        }
+    }
+
+    private static void SendFault(Channel channel, HostFailure failure)
+    {
+        FaultCode code = failure.Code switch
+        {
+            ExitCode.FrameCapacity => FaultCode.FrameCapacity,
+            ExitCode.Protocol => FaultCode.Protocol,
+            _ => FaultCode.Internal,
+        };
+        byte[] payload = new byte[Wire.FaultBytes];
+        new Fault(code, failure.Message).Write(payload);
+        try
+        {
+            channel.Send(MessageType.Fault, payload);
+        }
+        catch (SocketException)
+        {
+            // 连接已经断了，这条通知发不出去；退出码和标准错误上仍然有原因。
+        }
+    }
+
+    private static RunHeader Header(Vocabulary vocabulary, int entityLimit, int candidateLimit, string seed, int ascension, CharacterModel character, int stepLimit)
+    {
+        return new RunHeader
+        {
+            GameVersion = GameIdentity.Version,
+            SteamBuildId = GameIdentity.SteamBuildId,
+            MainAssemblySha256 = GameIdentity.MainAssemblySha256,
+            VocabularySha256 = Convert.ToHexStringLower(vocabulary.Sha256),
+            ProfileName = FixedProfile.Name,
+            ProfileProgressSha256 = FixedProfile.ProgressSha256,
+            ProfileManifestSha256 = FixedProfile.ManifestSha256,
+            EntityLimit = entityLimit,
+            CandidateLimit = candidateLimit,
+            Seed = seed,
+            Ascension = ascension,
+            Character = character.Id.ToString(),
+            StepLimit = stepLimit,
+        };
+    }
+
+    /// <summary>"--名字 值"形式的参数。没用到的参数算错误，免得拼错的名字被悄悄忽略。</summary>
+    private sealed class Arguments
+    {
+        private readonly Dictionary<string, string?> _values = new(StringComparer.Ordinal);
+        private readonly HashSet<string> _used = new(StringComparer.Ordinal);
+
+        public Arguments(ReadOnlySpan<string> args)
+        {
+            for (int i = 0; i < args.Length; i++)
+            {
+                if (!args[i].StartsWith("--", StringComparison.Ordinal))
+                {
+                    throw new HostFailure(ExitCode.Usage, $"多出来的参数 {args[i]}。");
+                }
+                bool hasValue = i + 1 < args.Length && !args[i + 1].StartsWith("--", StringComparison.Ordinal);
+                _values[args[i]] = hasValue ? args[++i] : null;
+            }
+        }
+
+        public bool Flag(string name)
+        {
+            _used.Add(name);
+            return _values.ContainsKey(name);
+        }
+
+        public string? Optional(string name)
+        {
+            _used.Add(name);
+            if (!_values.TryGetValue(name, out string? value))
+            {
+                return null;
+            }
+            return value ?? throw new HostFailure(ExitCode.Usage, $"参数 {name} 后面要跟一个值。");
+        }
+
+        public string Required(string name)
+        {
+            return Optional(name) ?? throw new HostFailure(ExitCode.Usage, $"缺少参数 {name}。");
+        }
+
+        public int OptionalInt(string name, int fallback)
+        {
+            string? value = Optional(name);
+            if (value == null)
+            {
+                return fallback;
+            }
+            return int.TryParse(value, out int parsed) ? parsed : throw new HostFailure(ExitCode.Usage, $"参数 {name} 要是整数。");
+        }
+
+        public void RequireAllUsed()
+        {
+            string? unknown = _values.Keys.FirstOrDefault(name => !_used.Contains(name));
+            if (unknown != null)
+            {
+                throw new HostFailure(ExitCode.Usage, $"不认识的参数 {unknown}。");
+            }
+        }
+    }
+}

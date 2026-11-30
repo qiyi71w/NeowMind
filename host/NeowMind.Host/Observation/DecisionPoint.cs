@@ -1,0 +1,82 @@
+using MegaCrit.Sts2.Core.Entities.Cards;
+using MegaCrit.Sts2.Core.Entities.Creatures;
+using MegaCrit.Sts2.Core.Map;
+using MegaCrit.Sts2.Core.Models;
+using NeowMind.Protocol;
+
+namespace NeowMind.Host.Observation;
+
+/// <summary>一个候选动作在游戏里对应什么。绑定只留在宿主进程内，不进帧。</summary>
+internal enum BindingKind
+{
+    PlayCard,
+    EndTurn,
+    UsePotion,
+    DiscardPotion,
+    PickCard,
+    Confirm,
+    Skip,
+    Cancel,
+    PickEventOption,
+    PickRewardCard,
+    PickRewardAlternative,
+    Travel,
+    TakeReward,
+    LeaveRewards,
+}
+
+/// <summary>
+/// 候选动作到原版实例的绑定。<see cref="Label" /> 是它的公开描述，写进对局记录，重走时拿来核对。
+/// </summary>
+internal readonly record struct Binding(
+    BindingKind Kind,
+    string Label,
+    CardModel? Card = null,
+    PotionModel? Potion = null,
+    Creature? Target = null,
+    MapPoint? MapPoint = null,
+    MegaCrit.Sts2.Core.Rewards.Reward? Reward = null,
+    int Index = 0);
+
+/// <summary>一个决策点：全局字段、截断前的实体记录和候选动作，以及每个候选的绑定。逐个决策复用。</summary>
+internal sealed class DecisionPoint
+{
+    public readonly int[] Globals = new int[Wire.GlobalFieldCount];
+    public readonly List<EntityDraft> Entities = [];
+    public readonly List<CandidateDraft> Candidates = [];
+    public readonly List<Binding> Bindings = [];
+
+    public Occasion Occasion => (Occasion)Globals[GlobalField.Occasion];
+
+    public void Clear()
+    {
+        Array.Clear(Globals);
+        Entities.Clear();
+        Candidates.Clear();
+        Bindings.Clear();
+    }
+
+    public void Add(CandidateDraft candidate, Binding binding)
+    {
+        Candidates.Add(candidate);
+        Bindings.Add(binding);
+    }
+}
+
+/// <summary>一次进行中的选牌：游戏给的可选牌（按游戏给的顺序）、张数要求和已经选了的。</summary>
+internal sealed class SelectionState(Game.SelectionRequest request, List<CardModel> options, int minSelect, int maxSelect)
+{
+    public Game.SelectionRequest Request { get; } = request;
+
+    public List<CardModel> Options { get; } = options;
+
+    public int MinSelect { get; } = minSelect;
+
+    public int MaxSelect { get; } = maxSelect;
+
+    public List<CardModel> Picked { get; } = [];
+
+    public bool CanConfirm => Picked.Count >= MinSelect || Picked.Count == Options.Count;
+
+    public bool CanPickMore => Picked.Count < MaxSelect && Picked.Count < Options.Count;
+}

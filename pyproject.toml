@@ -14,3 +14,5 @@ package = false
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# 训练程序一侧的代码在仓库根下的 neowmind/ 里，不安装成包。
+pythonpath = ["."]

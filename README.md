@@ -4,7 +4,7 @@
 
 NeowMind 为《Slay the Spire 2》自研强化学习智能体：一个不带界面的宿主进程加载使用者本机的原版游戏，训练程序用 PyTorch 训练，评测协议和实验设计在正式训练开始之前公开。
 
-项目还在起步阶段。仓库里现在有项目用语（`GLOSSARY.md`）、设计决定（`docs/adr/`）和公开边界的检查工具。
+项目还在起步阶段。仓库里现在有项目用语（`GLOSSARY.md`）、设计决定（`docs/adr/`）、公开边界的检查工具，以及无界面宿主的第一段：客户端经协议驱动宿主从开局打到第一场战斗结束，留下的对局记录可以在新进程里逐字节重走。宿主的设计见 [`docs/host-design.md`](docs/host-design.md)。
 
 ## 与 Mega Crit 的关系
 
@@ -21,5 +21,7 @@ NeowMind 为《Slay the Spire 2》自研强化学习智能体：一个不带界�
 ## 开发
 
 训练程序一侧用 Python 3.14 和 [uv](https://docs.astral.sh/uv/)，测试命令是 `uv run pytest`。
+
+宿主一侧用 .NET，SDK 版本钉在 `host/global.json`。在 `host/` 目录下执行 `dotnet build NeowMind.Host -c Release` 构建，`dotnet test NeowMind.Host.Tests -c Release` 测试。两者都要先把环境变量 `NEOWMIND_GAME_DIR` 设成本机一份 `v0.111.1` 游戏副本的游戏目录；宿主只认主程序集哈希相符的那一份，哈希不符时拒绝启动。
 
 提交前检查拦下程序集、资源包和超过 2 MiB 的文件，克隆后在仓库根目录执行 `git config core.hooksPath .githooks` 启用。规则写在 `tools/check_public_boundary.py` 里；它只认文件类型和大小，是否混进游戏内容要在推送前人工核对。

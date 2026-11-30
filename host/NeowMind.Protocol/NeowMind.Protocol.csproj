@@ -1,0 +1,8 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- 帧格式和套接字收发。不引用游戏的程序集，宿主和宿主的测试都用它。 -->
+  <PropertyGroup>
+    <RootNamespace>NeowMind.Protocol</RootNamespace>
+  </PropertyGroup>
+
+</Project>
