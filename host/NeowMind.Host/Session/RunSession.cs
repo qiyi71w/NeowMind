@@ -22,15 +22,26 @@ using NeowMind.Protocol;
 
 namespace NeowMind.Host.Session;
 
-/// <summary>一局的动作从哪里来：连接另一头的客户端，或者一份对局记录。</summary>
+/// <summary>一局的动作从哪里来：连接另一头的客户端、一份对局记录，或者一份对拍记录。</summary>
 internal interface IDecisionSource
 {
     /// <summary>为一帧选一个候选动作。</summary>
     /// <param name="step">这一帧的步序。</param>
     /// <param name="frame">装好的帧。</param>
     /// <param name="keptCandidates">帧里第 i 个候选在截断前列表里的下标。</param>
+    /// <param name="point">这一步的决策点（截断前的候选和它们的绑定）。</param>
     /// <returns>所选候选在截断前列表里的下标。</returns>
-    int Choose(int step, ReadOnlySpan<byte> frame, IReadOnlyList<int> keptCandidates);
+    int Choose(int step, ReadOnlySpan<byte> frame, IReadOnlyList<int> keptCandidates, DecisionPoint point);
+
+    /// <summary>截断前只有一个候选、由宿主自己走的步。它不发给客户端；对拍重走拿记录里的输入核对它。</summary>
+    void Auto(int step, ReadOnlySpan<byte> frame, DecisionPoint point)
+    {
+    }
+
+    /// <summary>这一局停下了（结局已定或出了错）：之后游戏里发生的事不算这一局的。可能被调用不止一次。</summary>
+    void Stopped()
+    {
+    }
 }
 
 /// <summary>一局打完的结果。</summary>
@@ -74,6 +85,7 @@ internal sealed class RunSession
     private int _turnWhenEnded;
     private uint _checksumBeforeEncoding;
     private bool _awaitingNextTurn;
+    private IDisposable? _cardRewardScope;
     private bool _combatEnded;
     private bool _traveled;
 
@@ -124,13 +136,16 @@ internal sealed class RunSession
         {
             (_run, _me) = RunStarter.Start(_loop, header.Seed, header.Ascension, character);
             RewardsSet.testSelector = OfferRewards;
-            using (CardSelectCmd.UseSelector(_selector))
+            // 登记成"本地玩家的选择器"：游戏走的是实机上本地玩家选牌的那一支（领选择编号、通知选择开始和结束），
+            // 只是不建界面、改问这里。登记成另一种选择器时游戏整个跳过这些步骤，选择编号就与实机不同了。
+            using (CardSelectCmd.UseSelector(_selector, localOnly: true))
             {
                 Drive();
             }
         }
         finally
         {
+            _source.Stopped();
             RewardsSet.testSelector = null;
             CombatManager.Instance.CombatEnded -= OnCombatEnded;
             CombatManager.Instance.CombatSetUp -= OnCombatSetUp;
@@ -235,6 +250,12 @@ internal sealed class RunSession
             && (!_awaitingNextTurn || fight.TurnNumber != _turnWhenEnded);
     }
 
+    /// <summary>
+    /// 对拍重走：记录方在游戏还忙着的时候排进队列的动作（例如上一张牌还在结算时点了下一张），
+    /// 宿主在同一个时点照样排进去，不经决策点。
+    /// </summary>
+    internal void ApplyQueued(Binding binding) => Apply(binding);
+
     private void Apply(Binding binding)
     {
         RunManager manager = RunManager.Instance;
@@ -292,7 +313,7 @@ internal sealed class RunSession
     {
         if (point.Candidates.Count == 0)
         {
-            _failure ??= new HostFailure(ExitCode.Unexpected, $"决策点没有任何候选动作（场合 {point.Occasion}）。");
+            Fail(new HostFailure(ExitCode.Unexpected, $"决策点没有任何候选动作（场合 {point.Occasion}）。"));
         }
         if (_failure != null || _outcome != null)
         {
@@ -334,11 +355,12 @@ internal sealed class RunSession
             int chosen = 0;
             if (auto)
             {
+                _source.Auto(step, _frame, point);
                 _autoStepsSinceLastFrame++;
             }
             else
             {
-                chosen = _source.Choose(step, _frame, _assembler.KeptCandidates);
+                chosen = _source.Choose(step, _frame, _assembler.KeptCandidates, point);
                 _autoStepsSinceLastFrame = 0;
                 _facts.Clear();
                 _clientDecisions++;
@@ -352,17 +374,23 @@ internal sealed class RunSession
         }
         catch (FrameCapacityException e)
         {
-            _failure = new HostFailure(ExitCode.FrameCapacity, $"第 {_steps} 步格式容量不足：{e.Message}");
+            Fail(new HostFailure(ExitCode.FrameCapacity, $"第 {_steps} 步格式容量不足：{e.Message}"));
         }
         catch (HostFailure e)
         {
-            _failure = e;
+            Fail(e);
         }
         catch (Exception e) when (e is IOException or System.Net.Sockets.SocketException)
         {
-            _failure = new HostFailure(ExitCode.Protocol, $"第 {_steps} 步与客户端的连接出错：{e.Message}");
+            Fail(new HostFailure(ExitCode.Protocol, $"第 {_steps} 步与客户端的连接出错：{e.Message}"));
         }
         return point.Bindings[0];
+    }
+
+    private void Fail(HostFailure failure)
+    {
+        _failure ??= failure;
+        _source.Stopped();
     }
 
     // 游戏自己做联机同步校验时用的整状态校验和：生物、各牌堆的顺序、整局和玩家的随机流都在里面
@@ -382,6 +410,7 @@ internal sealed class RunSession
 
     private void End(EndReason reason)
     {
+        _source.Stopped();
         NoteFloor();
         _outcome = new Outcome
         {
@@ -439,13 +468,14 @@ internal sealed class RunSession
 
     /// <summary>
     /// 游戏给出一组奖励时问的函数（测试开关下游戏不建奖励界面，改问这里）。
-    /// 与界面上一样：一次拿一项，拿完为止；允许跳过时可以带着没拿的离开。
+    /// 与界面上一样：一次拿一项，拿完为止；允许跳过时可以带着没拿的离开。每次都等游戏空下来再问，和玩家在界面上点一样。
     /// </summary>
     private async Task OfferRewards(RewardsSet set)
     {
         RewardsSetSynchronizer synchronizer = RunManager.Instance.RewardsSetSynchronizer;
         while (!synchronizer.IsRewardsSetCompleted(set))
         {
+            await _loop.WhenIdle();
             BeforeEncoding();
             _encoder.EncodeRewards(_point, _run, _me, set);
             Binding binding = Decide(_point);
@@ -454,8 +484,24 @@ internal sealed class RunSession
                 synchronizer.SkipLocalRewardsSet();
                 return;
             }
-            await synchronizer.SelectLocalReward(binding.Reward!);
+            // 选牌奖励在测试开关下只问"另一种"选择器（实机上它问奖励界面）。只在领这一项时登记，选择器被问到时就撤掉，
+            // 免得别的选牌也走那一支。
+            _cardRewardScope = binding.Reward is CardReward ? CardSelectCmd.PushSelector(_selector) : null;
+            try
+            {
+                await synchronizer.SelectLocalReward(binding.Reward!);
+            }
+            finally
+            {
+                EndCardRewardScope();
+            }
         }
+    }
+
+    private void EndCardRewardScope()
+    {
+        _cardRewardScope?.Dispose();
+        _cardRewardScope = null;
     }
 
     /// <summary>
@@ -464,10 +510,12 @@ internal sealed class RunSession
     /// </summary>
     private sealed class Selector(RunSession session) : ICardSelector
     {
-        public Task<IEnumerable<CardModel>> GetSelectedCards(IEnumerable<CardModel> options, int minSelect, int maxSelect)
+        public async Task<IEnumerable<CardModel>> GetSelectedCards(IEnumerable<CardModel> options, int minSelect, int maxSelect)
         {
             SelectionRequest request = SelectionProbe.Take();
             List<CardModel> cards = options.ToList();
+            // 实机上选牌界面等玩家点，游戏先把手头能做的做完；这里同样等游戏空下来再问。
+            await session._loop.WhenIdle();
             // "从几张里选一张"的界面总是按最少 0 张来问；能不能一张都不选由入口的"可跳过"决定。
             if (request.EntryPoint == nameof(CardSelectCmd.FromChooseACardScreen))
             {
@@ -494,11 +542,12 @@ internal sealed class RunSession
                 }
                 break;
             }
-            return Task.FromResult<IEnumerable<CardModel>>(selection.Picked);
+            return selection.Picked;
         }
 
         public CardRewardSelection GetSelectedCardReward(IReadOnlyList<CardCreationResult> options, IReadOnlyList<CardRewardAlternative> alternatives)
         {
+            session.EndCardRewardScope();
             session.BeforeEncoding();
             session._encoder.EncodeCardReward(session._point, session._run, session._me, options, alternatives);
             Binding binding = session.Decide(session._point);

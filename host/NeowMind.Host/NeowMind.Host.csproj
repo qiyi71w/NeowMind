@@ -35,4 +35,9 @@
     <ProjectReference Include="../NeowMind.Protocol/NeowMind.Protocol.csproj" />
   </ItemGroup>
 
+  <!-- 对拍：宿主与记录 mod 用同一份采集代码，在同样的时点各自采集。 -->
+  <ItemGroup>
+    <Compile Include="../NeowMind.Recorder/Capture/*.cs" LinkBase="Lockstep/Capture" />
+  </ItemGroup>
+
 </Project>

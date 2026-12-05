@@ -12,6 +12,7 @@ internal sealed class MainLoop : SynchronizationContext
     private static readonly TimeSpan StallTimeout = TimeSpan.FromSeconds(30);
 
     private readonly BlockingCollection<(SendOrPostCallback Callback, object? State)> _queue = new();
+    private readonly Queue<TaskCompletionSource> _idle = new();
     private readonly int _ownerThread = Environment.CurrentManagedThreadId;
 
     public override void Post(SendOrPostCallback d, object? state)
@@ -30,12 +31,34 @@ internal sealed class MainLoop : SynchronizationContext
 
     public override SynchronizationContext CreateCopy() => this;
 
-    /// <summary>执行队列里现有的续体，不等待。</summary>
+    /// <summary>
+    /// 等到队列里再没有别的续体：实机上玩家在界面上做选择时，游戏已经把能做的都做完了。
+    /// 一次等一个，按调用的先后。
+    /// </summary>
+    public Task WhenIdle()
+    {
+        TaskCompletionSource idle = new();
+        _idle.Enqueue(idle);
+        return idle.Task;
+    }
+
+    /// <summary>执行队列里现有的续体，不等待；队列空了再放行一个在等空闲的。</summary>
     public void Drain()
     {
-        while (_queue.TryTake(out (SendOrPostCallback Callback, object? State) item))
+        while (true)
         {
-            item.Callback(item.State);
+            if (_queue.TryTake(out (SendOrPostCallback Callback, object? State) item))
+            {
+                item.Callback(item.State);
+            }
+            else if (_idle.TryDequeue(out TaskCompletionSource? idle))
+            {
+                idle.SetResult();
+            }
+            else
+            {
+                return;
+            }
         }
     }
 

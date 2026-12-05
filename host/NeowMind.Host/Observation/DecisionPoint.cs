@@ -48,12 +48,20 @@ internal sealed class DecisionPoint
 
     public Occasion Occasion => (Occasion)Globals[GlobalField.Occasion];
 
+    /// <summary>选牌场合：这次进行中的选牌。</summary>
+    public SelectionState? Selection { get; set; }
+
+    /// <summary>一组奖励的场合：这组奖励。</summary>
+    public MegaCrit.Sts2.Core.Rewards.RewardsSet? Rewards { get; set; }
+
     public void Clear()
     {
         Array.Clear(Globals);
         Entities.Clear();
         Candidates.Clear();
         Bindings.Clear();
+        Selection = null;
+        Rewards = null;
     }
 
     public void Add(CandidateDraft candidate, Binding binding)

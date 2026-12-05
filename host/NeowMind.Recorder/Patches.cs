@@ -159,9 +159,7 @@ internal static class Patches
     {
         Recorder.Hook("event_option", r => r.Write("event_option", w =>
         {
-            w.WriteNumber("index", index);
-            w.WritePropertyName("event");
-            StateDump.Write(w, __instance.GetLocalEvent(), expandModels: true);
+            CaptureEvents.WriteEventOption(w, __instance, index);
             r.WriteLocalPlayerOptions(w);
         }));
     }
@@ -179,20 +177,14 @@ internal static class Patches
 
     private static void RewardsOffered(RewardsSet set)
     {
-        Recorder.Hook("rewards_offered", r => r.Write("rewards_offered", w =>
-        {
-            w.WritePropertyName("set");
-            StateDump.Write(w, set, expandModels: true);
-        }));
+        Recorder.Hook("rewards_offered", r => r.Write("rewards_offered", w => CaptureEvents.WriteRewardsOffered(w, set)));
     }
 
     private static void RewardSelect(RewardsSetSynchronizer __instance, Reward reward)
     {
         Recorder.Hook("reward_select", r => r.Write("reward_select", w =>
         {
-            w.WritePropertyName("reward");
-            StateDump.Write(w, reward, expandModels: true);
-            WriteRewardStates(w, __instance);
+            CaptureEvents.WriteRewardSelect(w, __instance, reward);
             r.WriteLocalPlayerOptions(w);
         }));
     }
@@ -201,19 +193,10 @@ internal static class Patches
     {
         Recorder.Hook("reward_skip", r => r.Write("reward_skip", w =>
         {
-            WriteRewardStates(w, __instance);
+            CaptureEvents.WriteRewardSkip(w, __instance);
             r.WriteLocalPlayerOptions(w);
         }));
     }
-
-    // 此刻还摆在玩家面前的各组奖励（同步器自己的栈）。
-    private static void WriteRewardStates(Utf8JsonWriter w, RewardsSetSynchronizer synchronizer)
-    {
-        w.WritePropertyName("reward_states");
-        StateDump.Write(w, RewardStates.GetValue(synchronizer), expandModels: true);
-    }
-
-    private static readonly FieldInfo RewardStates = AccessTools.Field(typeof(RewardsSetSynchronizer), "_rewardStates");
 
     private static void TreasurePick(TreasureRoomRelicSynchronizer __instance, int? index)
     {
@@ -279,11 +262,7 @@ internal static class Patches
 
     private static void ChoiceRequest(MethodBase __originalMethod, object[] __args)
     {
-        Recorder.Hook("choice_request", r => r.Write("choice_request", w =>
-        {
-            w.WriteString("method", __originalMethod.Name);
-            WriteArguments(w, __originalMethod, __args);
-        }));
+        Recorder.Hook("choice_request", r => r.Write("choice_request", w => CaptureEvents.WriteChoiceRequest(w, __originalMethod, __args)));
     }
 
     private static void ChoiceOptions(MethodBase __originalMethod, object[] __args)
@@ -292,7 +271,7 @@ internal static class Patches
         {
             w.WriteString("screen", __originalMethod.DeclaringType?.Name);
             w.WriteString("method", __originalMethod.Name);
-            WriteArguments(w, __originalMethod, __args);
+            CaptureEvents.WriteArguments(w, __originalMethod, __args);
             // 只给了牌堆和过滤条件的界面，另把过滤后可选的牌列出来。
             CardPile? pile = __args.OfType<CardPile>().FirstOrDefault();
             if (pile != null)
@@ -309,7 +288,7 @@ internal static class Patches
         {
             w.WriteString("screen", nameof(NPlayerHand));
             w.WriteString("method", __originalMethod.Name);
-            WriteArguments(w, __originalMethod, __args);
+            CaptureEvents.WriteArguments(w, __originalMethod, __args);
             Player? me = r.Run == null ? null : MegaCrit.Sts2.Core.Context.LocalContext.GetMe(r.Run);
             if (me?.PlayerCombatState is { } combatState)
             {
@@ -332,19 +311,6 @@ internal static class Patches
             }
         }
         w.WriteEndArray();
-    }
-
-    private static void WriteArguments(Utf8JsonWriter w, MethodBase method, object[] args)
-    {
-        ParameterInfo[] parameters = method.GetParameters();
-        w.WritePropertyName("args");
-        w.WriteStartObject();
-        for (int i = 0; i < parameters.Length && i < args.Length; i++)
-        {
-            w.WritePropertyName(parameters[i].Name ?? $"arg{i}");
-            StateDump.Write(w, args[i], expandModels: true);
-        }
-        w.WriteEndObject();
     }
 
     // ---------- Crystal Sphere ----------

@@ -86,14 +86,9 @@ internal sealed class FixedProfile
         progress.SchemaVersion = saves.GetLatestSchemaVersion<SerializableProgress>();
         files[ProgressPath] = Serialize(progress);
 
-        StringBuilder manifest = new();
-        foreach ((string path, string content) in files)
-        {
-            manifest.Append(Sha256(content)).Append("  ").Append(AccountDir).Append('/').Append(path).Append('\n');
-        }
-
+        string manifest = BuildManifest(files);
         string progressSha = Sha256(files[ProgressPath]);
-        string manifestSha = Sha256(manifest.ToString());
+        string manifestSha = Sha256(manifest);
         if (progressSha != ProgressSha256 || manifestSha != ManifestSha256)
         {
             throw new HostFailure(
@@ -102,8 +97,21 @@ internal sealed class FixedProfile
                 + $"  progress.save 期望 {ProgressSha256}\n  progress.save 实际 {progressSha}\n"
                 + $"  清单 期望 {ManifestSha256}\n  清单 实际 {manifestSha}");
         }
-        return new FixedProfile(files, manifest.ToString());
+        return new FixedProfile(files, manifest);
     }
+
+    /// <summary><c>sha256sum</c> 格式的清单：每个文件一行，路径相对 <c>APPDATA</c>，按路径的序数排。</summary>
+    public static string BuildManifest(IReadOnlyDictionary<string, string> files)
+    {
+        StringBuilder manifest = new();
+        foreach ((string path, string content) in files.OrderBy(static file => file.Key, StringComparer.Ordinal))
+        {
+            manifest.Append(Sha256(content)).Append("  ").Append(AccountDir).Append('/').Append(path).Append('\n');
+        }
+        return manifest.ToString();
+    }
+
+    public static string Sha256(string content) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(content)));
 
     /// <summary>
     /// 按实机一侧的布局写出：<c>appdata/SlayTheSpire2/default/1/</c> 下四个文件，另有清单和档名、哈希。
@@ -214,6 +222,4 @@ internal sealed class FixedProfile
     {
         return JsonSerializationUtility.ToJson(save).ReplaceLineEndings("\r\n");
     }
-
-    private static string Sha256(string content) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(content)));
 }
