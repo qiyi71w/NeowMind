@@ -270,7 +270,12 @@ internal sealed class LockstepRecord
             {
                 throw Refuse($"档案副本里有账号目录之外的文件 {path}。");
             }
-            byte[] bytes = File.ReadAllBytes(Path.Combine(recordDir, ProfileCopyDir, path));
+            string file = Path.Combine(recordDir, ProfileCopyDir, path);
+            if (!File.Exists(file))
+            {
+                throw Refuse($"档案副本缺文件 {path}。");
+            }
+            byte[] bytes = File.ReadAllBytes(file);
             string actual = Convert.ToHexStringLower(SHA256.HashData(bytes));
             if (actual != expected)
             {

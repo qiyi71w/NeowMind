@@ -16,6 +16,7 @@ import tempfile
 import zlib
 from collections.abc import Iterable
 from dataclasses import dataclass, field
+from functools import cmp_to_key
 from pathlib import Path
 from typing import Any
 
@@ -51,11 +52,41 @@ ACTION_KINDS = frozenset({"action_enqueued", "action_executed"})
 # 宿主停下的地方是下一个决策点；记录里在玩家下一个输入之前、摆出这个决策的事件不算宿主缺的。
 OFFER_KINDS = frozenset({"rewards_offered", "choice_request"})
 
+# 选牌时摆出的牌（choice_offer）按先后逐个对位比：实机上它与比对点的先后取决于界面，不跟比对点一起排。
+# 记录方的由选牌界面的 choice_options 得来，宿主方的是游戏交给选择器的选项。
+# 选牌结果（choice_result）是玩家的输入本身，宿主照它作答；选择编号在每个比对点的 nextChoiceIds 里比。
+CHOICE_OFFER = "choice_offer"
+
+# 报告覆盖时逐项列出的决策场合；没碰到的写成"仍未验证"。
+OCCASION_KINDS = (
+    "decision",
+    "event_option",
+    "choice_request",
+    "rewards_offered",
+    "reward_select",
+    "reward_skip",
+    "rest_option",
+    "treasure_pick",
+    "act_ready",
+    "merchant_purchase",
+    "merchant_card_removal",
+    "minigame_started",
+    "minigame_tool",
+    "minigame_click",
+    "minigame_rewards",
+)
+
+# 每个比对点必须有的字段（路径用 / 分隔）。两边都漏采也是未通过，不当成"两边相同"。
+REQUIRED_CAPTURE_FIELDS = ("in_combat", "location", "net_state", "extra/players")
+REQUIRED_COMBAT_FIELDS = ("extra/combat", "extra/creatures", "extra/monsters", "extra/powers", "extra/history", "extra/action_queues")
+REQUIRED_OUT_OF_COMBAT_FIELDS = ("run_save",)
+
 # 划定一局有效范围的事件：从它起不再比。
 WINDOW_END_KINDS = {
     "debug_command": "用过调试命令",
     "main_menu": "退到主菜单",
     "abandon": "放弃这一局",
+    "run_cleanup": "这一局被清理（关掉了游戏）",
 }
 
 # 不比的字段。键是字段名，值是不比的理由（都不是规则状态）。只在下面写明的位置上不比。
@@ -91,6 +122,9 @@ LAZY_CACHE_FIELDS = {
 }
 # 卡的星费：第一次读时从模型拷来并置标志（_starCostSet）。一边标志还没置时这两项都不比。
 STAR_COST_FLAG, STAR_COST_VALUE = "_starCostSet", "_baseStarCost"
+# 卡的费用对象：第一次读费用时按模型的费用新建（规则改费时也会直接换一个）。一边还没建（null）时，
+# 另一边要是刚建出来的样子（基础费用等于模型费用、没有临时改动、没刚升级）才算相同。
+ENERGY_COST = "_energyCost"
 
 # 指向玩家的这几个键：值是玩家的网络编号，单人局里就是平台账号 ID。按"是不是本地玩家"比，不比数值。
 PLAYER_ID_KEYS = frozenset({"net_id", "playerId", "$player", "owner", "player", "targetPlayerId", "mutableCardOwner"})
@@ -114,7 +148,7 @@ class Window:
 
 @dataclass
 class Mismatch:
-    """第一处不一致。"""
+    """一处不一致。"""
 
     what: str
     record_seq: int | None = None
@@ -152,22 +186,51 @@ class Result:
     host_end: dict[str, Any]
     compared: dict[str, int] = field(default_factory=dict)
     actions: int = 0
+    coverage: dict[str, dict[str, int]] = field(default_factory=dict)
+    aligned: list[tuple[int, int]] = field(default_factory=list)
     uncovered: list[str] = field(default_factory=list)
+    beyond: list[str] = field(default_factory=list)
     mismatch: Mismatch | None = None
+
+    def count(self, event: dict[str, Any], side: Side) -> None:
+        self.compared[event["kind"]] = self.compared.get(event["kind"], 0) + 1
+        if event["kind"] == CHOICE_OFFER:
+            return
+        room = self.coverage.setdefault(side.room(event), {})
+        label = occasion_label(event)
+        room[label] = room.get(label, 0) + 1
 
     def describe(self) -> str:
         counts = "、".join(f"{kind} {n}" for kind, n in sorted(self.compared.items()))
-        head = (
-            f"比到：{self.host_end.get('reason')}（记录第 {self.cut_seq()} 号事件之前；有效范围到第 {self.window.until_seq} 号，"
-            f"{self.window.reason}）\n对齐的比对点：{counts or '无'}；按编号比的动作事件 {self.actions} 个"
-        )
+        coverage = "；".join(f"{room}：" + "、".join(f"{label} {n}" for label, n in labels.items()) for room, labels in self.coverage.items())
+        lines = [
+            f"比到：{self.host_end.get('reason')}（记录第 {self.cut_seq()} 号事件之前；有效范围到第 {self.window.until_seq} 号，{self.window.reason}）",
+            f"对齐的比对点：{counts or '无'}；按编号比的动作事件 {self.actions} 个",
+            f"覆盖：{coverage or '无'}",
+        ]
+        unseen = [kind for kind in OCCASION_KINDS if kind not in self.compared]
+        if unseen:
+            lines.append(f"这次没碰到、仍未验证的场合：{'、'.join(unseen)}")
+        if self.uncovered:
+            lines.append(f"宿主停下之后、玩家下一个输入之前，记录里没比的：{'、'.join(self.uncovered)}")
+        if self.beyond:
+            lines.append(f"记录的有效范围之后宿主接着走的，没比：{'、'.join(self.beyond)}")
+        body = "\n".join(lines)
         if self.mismatch is not None:
-            return f"未通过\n{head}\n{self.mismatch.describe()}"
-        tail = f"\n宿主停下之后、玩家下一个输入之前，记录里没比的：{'、'.join(self.uncovered)}" if self.uncovered else ""
-        return f"通过\n{head}{tail}"
+            return f"未通过\n{body}\n{self.mismatch.describe()}"
+        return f"通过\n{body}"
 
     def cut_seq(self) -> int:
         return cut_of(self.window, self.host_end)
+
+    def last_aligned(self) -> tuple[int, int]:
+        """最后一对对上的比对点（记录序号，宿主序号）。"""
+        return self.aligned[-1] if self.aligned else (-1, -1)
+
+    def after_window(self, host_event: dict[str, Any]) -> bool:
+        """宿主一侧的这个事件在记录的有效范围之后：宿主用完了记录里的输入、在走到下一个决策点之前接着结算，
+        而记录在这之前已经因为退出、调试命令或者断掉而停了。"""
+        return self.host_end.get("reason") == "record_end" and host_event["seq"] > self.last_aligned()[1]
 
 
 def read_events(path: Path) -> list[dict[str, Any]]:
@@ -209,7 +272,8 @@ def window_of(events: list[dict[str, Any]]) -> Window:
             return Window(event["seq"], f"第 {event['seq']} 号事件起是下一局")
         if kind == "recorder_error":
             raise RecordError(f"记录 mod 在第 {event['seq']} 号事件出错（{event.get('where')}），记录可能缺东西，要修记录 mod 后重录。")
-    return Window(events[-1]["seq"] + 1, "记录到此为止")
+    last = events[-1]["seq"]
+    return Window(last + 1, f"记录在第 {last} 号事件之后就断了，没有退出事件")
 
 
 def check_identity(record: list[dict[str, Any]], host_head: dict[str, Any]) -> None:
@@ -234,20 +298,26 @@ def cut_of(window: Window, host_end: dict[str, Any]) -> int:
 
 @dataclass
 class Side:
-    """一边的事件流：本地玩家的编号，以及每个事件之前最后执行完的动作。"""
+    """一边的事件流：本地玩家的编号；每个事件之前最后执行完的动作；每个事件所在的位置（它自己或此前最近一个带位置的事件）。"""
 
     local_player: int | None
     last_executed: dict[int, int | None]
+    context: dict[int, dict[str, Any] | None]
 
     @classmethod
     def of(cls, events: list[dict[str, Any]]) -> Side:
         last: int | None = None
+        latest: dict[str, Any] | None = None
         before: dict[int, int | None] = {}
+        context: dict[int, dict[str, Any] | None] = {}
         for event in events:
             before[event["seq"]] = last
+            if "location" in event:
+                latest = event
+            context[event["seq"]] = latest
             if event["kind"] == "action_executed":
                 last = event["action"]["id"]
-        return cls(local_player_id(events), before)
+        return cls(local_player_id(events), before, context)
 
     def action_id(self, event: dict[str, Any]) -> int | None:
         """动作序号：时点所在的动作；时点不在某个动作上时（回合阶段、存档），是此前最后执行完的动作。"""
@@ -258,8 +328,16 @@ class Side:
             return point["action_id"]
         return self.last_executed.get(event["seq"])
 
+    def where(self, event: dict[str, Any]) -> dict[str, Any] | None:
+        return event if "location" in event else self.context.get(event["seq"])
+
+    def room(self, event: dict[str, Any]) -> str:
+        where = self.where(event)
+        return (where["location"].get("room") if where else None) or "（不在房间里）"
+
     def locate(self, event: dict[str, Any]) -> dict[str, Any]:
-        return {"point": point_name(event), "action_id": self.action_id(event), "phase": phase_of(event)}
+        where = self.where(event)
+        return {"point": point_name(event), "action_id": self.action_id(event), "phase": phase_of(where) if where else None}
 
 
 def compare(record: list[dict[str, Any]], host: list[dict[str, Any]]) -> Result:
@@ -278,35 +356,81 @@ def compare(record: list[dict[str, Any]], host: list[dict[str, Any]]) -> Result:
     in_window = [e for e in record if e.get("run") == 0 and e["seq"] < cut_of(window, host_end)]
     sides = (Side.of(in_window), Side.of(host))
     result = Result(passed=False, window=window, host_end=host_end)
-    result.mismatch = compare_ordered(
-        [e for e in in_window if e["kind"] in ORDERED_KINDS], [e for e in host if e["kind"] in ORDERED_KINDS], sides, result
-    ) or compare_actions([e for e in in_window if e["kind"] in ACTION_KINDS], [e for e in host if e["kind"] in ACTION_KINDS], sides, result)
-    if result.mismatch is None and host_end.get("reason") == "failure":
+    record_offers = offers_of(in_window)
+    # 宿主在照记录作答时才写下摆出的牌；作答之前停下的（玩家选定在比的范围之外），那次摆出的牌不算宿主缺的。
+    results = [e["seq"] for e in in_window if e["kind"] == "choice_result"]
+    unanswered = {o["seq"] for o in record_offers if not any(seq > o["seq"] for seq in results)}
+    # 比对点先比：后面几项用它对上的位置判断宿主多出来的事件是不是在有效范围之后。
+    found = [compare_ordered(of_kinds(in_window, ORDERED_KINDS), of_kinds(host, ORDERED_KINDS), sides, result)]
+    found.append(compare_actions(of_kinds(in_window, ACTION_KINDS), of_kinds(host, ACTION_KINDS), sides, result))
+    found.append(compare_offers(record_offers, of_kinds(host, {CHOICE_OFFER}), sides, result, unanswered))
+    mismatches = [m for m in found if m is not None]
+    if mismatches:
+        result.mismatch = min(mismatches, key=cmp_to_key(lambda a, b: earlier(a, b, result)))
+    elif host_end.get("reason") == "failure":
         result.mismatch = Mismatch(what=f"宿主没能照记录走下去：{host_end.get('message')}", record_seq=host_end.get("next_record_seq"))
     result.passed = result.mismatch is None
     return result
 
 
+def of_kinds(events: list[dict[str, Any]], kinds: Iterable[str]) -> list[dict[str, Any]]:
+    return [e for e in events if e["kind"] in kinds]
+
+
+def earlier(a: Mismatch, b: Mismatch, result: Result) -> int:
+    """两处不一致哪个先发生：都有记录序号就比记录序号，都有宿主序号就比宿主序号；
+    一个只有记录序号、一个只有宿主序号时，宿主一侧的按它之前最后对上的比对点换成记录里的位置。"""
+    if a.record_seq is not None and b.record_seq is not None:
+        return a.record_seq - b.record_seq
+    if a.host_seq is not None and b.host_seq is not None:
+        return a.host_seq - b.host_seq
+
+    def position(m: Mismatch) -> float:
+        if m.record_seq is not None:
+            return m.record_seq
+        before = [rec for rec, hst in result.aligned if hst < (m.host_seq or 0)]
+        return (before[-1] if before else -1) + 0.5
+
+    difference = position(a) - position(b)
+    return (difference > 0) - (difference < 0)
+
+
 def compare_ordered(record: list[dict[str, Any]], host: list[dict[str, Any]], sides: tuple[Side, Side], result: Result) -> Mismatch | None:
-    """比对点按先后逐个对齐：缺失、重复、错位都在第一处报出来，不拿后面相同的状态补过。"""
+    """比对点按先后逐个对齐：缺失、重复、错位都在第一处报出来，不拿后面相同的状态补过。
+    每对比对点之前最后执行完的动作也要相同，动作执行的先后不能跨过比对点错开。"""
     record_side, host_side = sides
     for index, rec in enumerate(record):
         if index >= len(host):
             remaining = record[index:]
             if all(e["kind"] in OFFER_KINDS for e in remaining):
-                result.uncovered = [f"第 {e['seq']} 号 {e['kind']}" for e in remaining]
+                result.uncovered += [f"第 {e['seq']} 号 {e['kind']}" for e in remaining]
                 return None
             missing = next(e for e in remaining if e["kind"] not in OFFER_KINDS)
             return Mismatch(what="宿主少了这个比对点（宿主在它之前就停下了）", record_seq=missing["seq"], **record_side.locate(missing))
         hst = host[index]
         if alignment_key(rec) != alignment_key(hst):
             return misaligned(record, host, index, sides)
+        where = record_side.locate(rec)
+        missing_field = required_missing(rec, hst, where)
+        if missing_field is not None:
+            return missing_field
+        record_last, host_last = record_side.last_executed.get(rec["seq"]), host_side.last_executed.get(hst["seq"])
+        if record_last != host_last:
+            return Mismatch(
+                what=f"动作执行的先后与比对点错开：这个比对点之前最后执行完的动作，记录是 {record_last}，宿主是 {host_last}",
+                record_seq=rec["seq"],
+                host_seq=hst["seq"],
+                **where,
+            )
         difference = first_difference(normalize(rec, record_side.local_player), normalize(hst, host_side.local_player))
         if difference is not None:
-            return field_mismatch(difference, rec, hst, record_side.locate(rec))
-        result.compared[rec["kind"]] = result.compared.get(rec["kind"], 0) + 1
-    if len(host) > len(record):
-        extra = host[len(record)]
+            return field_mismatch(difference, rec, hst, where)
+        result.aligned.append((rec["seq"], hst["seq"]))
+        result.count(rec, record_side)
+    for extra in host[len(record) :]:
+        if result.after_window(extra):
+            result.beyond.append(f"宿主第 {extra['seq']} 号 {point_name(extra)}")
+            continue
         return Mismatch(what="宿主多了这个比对点（记录在这之前已经到了宿主停下的地方）", host_seq=extra["seq"], **host_side.locate(extra))
     return None
 
@@ -340,13 +464,58 @@ def field_mismatch(difference: tuple[str, Any, Any], rec: dict[str, Any], hst: d
     )
 
 
+def required_fields(event: dict[str, Any]) -> tuple[str, ...]:
+    if event["kind"] != "capture":
+        return ()
+    if event.get("in_combat"):
+        extra = REQUIRED_COMBAT_FIELDS + (REQUIRED_OUT_OF_COMBAT_FIELDS if event["point"]["source"] == "save_run" else ())
+    else:
+        extra = REQUIRED_OUT_OF_COMBAT_FIELDS
+    return REQUIRED_CAPTURE_FIELDS + extra
+
+
+def has_field(event: dict[str, Any], path: str) -> bool:
+    node: Any = event
+    for part in path.split("/"):
+        if not isinstance(node, dict) or part not in node:
+            return False
+        node = node[part]
+    return True
+
+
+def required_missing(rec: dict[str, Any], hst: dict[str, Any], where: dict[str, Any]) -> Mismatch | None:
+    """必需字段一边或两边没有：报缺项。记录没有的是记录 mod 漏采，要修了重录。"""
+    for path in dict.fromkeys(required_fields(rec) + required_fields(hst)):
+        in_record, in_host = has_field(rec, path), has_field(hst, path)
+        if in_record and in_host:
+            continue
+        who = "两边都没有" if not in_record and not in_host else ("记录没有，记录 mod 漏采了，要修了重录" if not in_record else "宿主没有")
+        return Mismatch(
+            what=f"缺项：必需字段{who}",
+            record_seq=rec["seq"],
+            host_seq=hst["seq"],
+            path=f"/{path}",
+            record="（有）" if in_record else "（缺）",
+            host="（有）" if in_host else "（缺）",
+            **where,
+        )
+    return None
+
+
 def compare_actions(record: list[dict[str, Any]], host: list[dict[str, Any]], sides: tuple[Side, Side], result: Result) -> Mismatch | None:
-    """动作事件按动作编号对上，比内容；一边有、另一边没有的也是不一致。"""
+    """动作事件按动作编号对上，比内容；一边有、另一边没有，或者同一个动作事件出现两次，都是不一致。"""
     record_side, host_side = sides
-    host_by_key = {(e["kind"], e["action"]["id"]): e for e in host}
+    host_by_key: dict[tuple[str, int], dict[str, Any]] = {}
+    for hst in host:
+        key = (hst["kind"], hst["action"]["id"])
+        if key in host_by_key:
+            return Mismatch(what="宿主的这个动作事件出现了两次", host_seq=hst["seq"], **host_side.locate(hst))
+        host_by_key[key] = hst
     seen = set()
     for rec in record:
         key = (rec["kind"], rec["action"]["id"])
+        if key in seen:
+            return Mismatch(what="记录里这个动作事件出现了两次", record_seq=rec["seq"], **record_side.locate(rec))
         seen.add(key)
         hst = host_by_key.get(key)
         if hst is None:
@@ -356,9 +525,60 @@ def compare_actions(record: list[dict[str, Any]], host: list[dict[str, Any]], si
             return field_mismatch(difference, rec, hst, record_side.locate(rec))
         result.actions += 1
     for hst in host:
-        if (hst["kind"], hst["action"]["id"]) not in seen:
-            return Mismatch(what="宿主多了这个动作事件", host_seq=hst["seq"], **host_side.locate(hst))
+        if (hst["kind"], hst["action"]["id"]) in seen:
+            continue
+        if result.after_window(hst):
+            result.beyond.append(f"宿主第 {hst['seq']} 号 {point_name(hst)}")
+            continue
+        return Mismatch(what="宿主多了这个动作事件", host_seq=hst["seq"], **host_side.locate(hst))
     return None
+
+
+def compare_offers(record: list[dict[str, Any]], host: list[dict[str, Any]], sides: tuple[Side, Side], result: Result, unanswered: set[int]) -> Mismatch | None:
+    """选牌时摆出的牌：按先后逐个对位比。"""
+    record_side, host_side = sides
+    for index, rec in enumerate(record):
+        if index >= len(host):
+            if rec["seq"] in unanswered:
+                result.uncovered.append(f"第 {rec['seq']} 号 {CHOICE_OFFER}")
+                continue
+            return Mismatch(what="宿主少了这次选牌时摆出的牌", record_seq=rec["seq"], **record_side.locate(rec))
+        hst = host[index]
+        difference = first_difference(normalize(rec, record_side.local_player), normalize(hst, host_side.local_player))
+        if difference is not None:
+            return field_mismatch(difference, rec, hst, record_side.locate(rec))
+        result.count(rec, record_side)
+    for hst in host[len(record) :]:
+        if result.after_window(hst):
+            result.beyond.append(f"宿主第 {hst['seq']} 号 {CHOICE_OFFER}")
+            continue
+        return Mismatch(what="宿主多了一次选牌时摆出的牌", host_seq=hst["seq"], **host_side.locate(hst))
+    return None
+
+
+def offers_of(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """记录里选牌界面摆出的牌，写成与宿主一侧 choice_offer 同样的形式。
+    只给了牌堆和过滤条件的界面取过滤后可选的牌（eligible），其余取界面收到的牌。
+    选牌奖励界面第一次打开时会用同一组牌再刷新一次（RefreshOptions），不算又摆了一次。"""
+    offers: list[dict[str, Any]] = []
+    for event in of_kinds(events, {"choice_options"}):
+        args = event.get("args") or {}
+        cards = event["eligible"] if "eligible" in event else args.get("cards", args.get("options"))
+        if event.get("method") == "RefreshOptions" and offers and offers[-1]["cards"] == cards:
+            continue
+        offers.append({"seq": event["seq"], "kind": "choice_offer", "cards": cards})
+    return offers
+
+
+def occasion_label(event: dict[str, Any]) -> str:
+    kind = event["kind"]
+    if kind == "capture":
+        return f"比对点 {event['point']['source']}"
+    if kind == "decision":
+        return f"决策 {event['action']['type']}"
+    if kind == "choice_request":
+        return f"选牌 {event['method']}"
+    return kind
 
 
 def alignment_key(event: dict[str, Any]) -> tuple[Any, ...]:
@@ -426,7 +646,9 @@ def normalize(event: dict[str, Any], local: int | None) -> Any:
         if "map_point_history" in run_save:
             run_save["map_point_history"] = [
                 [
-                    {**entry, "player_stats": [{k: v for k, v in stats.items() if k not in HISTORY_STATS_EXCLUDED} for stats in entry.get("player_stats", [])]}
+                    {**entry, "player_stats": [{k: v for k, v in stats.items() if k not in HISTORY_STATS_EXCLUDED} for stats in entry["player_stats"]]}
+                    if "player_stats" in entry
+                    else entry
                     for entry in act
                 ]
                 for act in run_save["map_point_history"]
@@ -459,7 +681,22 @@ def _unset_caches(record: dict[str, Any], host: dict[str, Any]) -> set[str]:
     unset = {key for key in LAZY_CACHE_FIELDS if key in record and key in host and (record[key] is None or host[key] is None)}
     if record.get(STAR_COST_FLAG) is False or host.get(STAR_COST_FLAG) is False:
         unset |= {STAR_COST_FLAG, STAR_COST_VALUE}
+    if ENERGY_COST in record and ENERGY_COST in host and (record[ENERGY_COST] is None) != (host[ENERGY_COST] is None):
+        card = record if record[ENERGY_COST] is not None else host
+        if _fresh_energy_cost(card):
+            unset.add(ENERGY_COST)
     return unset
+
+
+def _fresh_energy_cost(card: dict[str, Any]) -> bool:
+    cost = card[ENERGY_COST]
+    return (
+        isinstance(cost, dict)
+        and cost.get("_base") == card.get("CanonicalEnergyCost")
+        and cost.get("_localModifiers") == []
+        and cost.get("_capturedXValue") == 0
+        and cost.get("WasJustUpgraded") is False
+    )
 
 
 class _Missing:

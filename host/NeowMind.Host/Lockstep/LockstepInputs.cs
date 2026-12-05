@@ -14,6 +14,7 @@ using MegaCrit.Sts2.Core.Runs;
 using NeowMind.Host.Observation;
 using NeowMind.Host.Session;
 using NeowMind.Protocol;
+using NeowMind.Recorder.Capture;
 
 namespace NeowMind.Host.Lockstep;
 
@@ -216,6 +217,17 @@ internal sealed class LockstepInputs(LockstepRecord record) : IDecisionSource
     private int StartSelection(DecisionPoint point, RecordedInput input, Player me)
     {
         SelectionState selection = point.Selection!;
+        // 游戏交给选择器的选项，就是实机上选牌界面摆出来的牌；记下来与记录里界面摆出的比。
+        Hooks?.Note("choice_offer", w =>
+        {
+            w.WritePropertyName("cards");
+            w.WriteStartArray();
+            foreach (CardModel option in selection.Options)
+            {
+                StateDump.Write(w, option, expandModels: true);
+            }
+            w.WriteEndArray();
+        });
         List<CardModel> cards = ChosenCards(input, selection, me);
         _planLabel = cards.Count == 0 ? "不选" : string.Join(", ", cards.Select(static c => c.Id.ToString()));
         if (cards.Count == 0)
