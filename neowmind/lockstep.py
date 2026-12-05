@@ -123,7 +123,7 @@ LAZY_CACHE_FIELDS = {
 # 卡的星费：第一次读时从模型拷来并置标志（_starCostSet）。一边标志还没置时这两项都不比。
 STAR_COST_FLAG, STAR_COST_VALUE = "_starCostSet", "_baseStarCost"
 # 卡的费用对象：第一次读费用时按模型的费用新建（规则改费时也会直接换一个）。一边还没建（null）时，
-# 另一边要是刚建出来的样子（基础费用等于模型费用、没有临时改动、没刚升级）才算相同。
+# 另一边要是刚建出来的样子才算相同，见 _fresh_energy_cost。
 ENERGY_COST = "_energyCost"
 
 # 指向玩家的这几个键：值是玩家的网络编号，单人局里就是平台账号 ID。按"是不是本地玩家"比，不比数值。
@@ -298,26 +298,33 @@ def cut_of(window: Window, host_end: dict[str, Any]) -> int:
 
 @dataclass
 class Side:
-    """一边的事件流：本地玩家的编号；每个事件之前最后执行完的动作；每个事件所在的位置（它自己或此前最近一个带位置的事件）。"""
+    """一边的事件流：本地玩家的编号；每个事件之前最后执行完的动作；每个事件所在的位置（它自己或此前最近一个带位置的事件）
+    和战斗状态（它自己或此前最近一个带联机快照的比对点）。"""
 
     local_player: int | None
     last_executed: dict[int, int | None]
     context: dict[int, dict[str, Any] | None]
+    state: dict[int, dict[str, Any] | None]
 
     @classmethod
     def of(cls, events: list[dict[str, Any]]) -> Side:
         last: int | None = None
         latest: dict[str, Any] | None = None
+        latest_state: dict[str, Any] | None = None
         before: dict[int, int | None] = {}
         context: dict[int, dict[str, Any] | None] = {}
+        state: dict[int, dict[str, Any] | None] = {}
         for event in events:
             before[event["seq"]] = last
             if "location" in event:
                 latest = event
+            if "net_state" in event:
+                latest_state = event
             context[event["seq"]] = latest
+            state[event["seq"]] = latest_state
             if event["kind"] == "action_executed":
                 last = event["action"]["id"]
-        return cls(local_player_id(events), before, context)
+        return cls(local_player_id(events), before, context, state)
 
     def action_id(self, event: dict[str, Any]) -> int | None:
         """动作序号：时点所在的动作；时点不在某个动作上时（回合阶段、存档），是此前最后执行完的动作。"""
@@ -337,7 +344,7 @@ class Side:
 
     def locate(self, event: dict[str, Any]) -> dict[str, Any]:
         where = self.where(event)
-        return {"point": point_name(event), "action_id": self.action_id(event), "phase": phase_of(where) if where else None}
+        return {"point": point_name(event), "action_id": self.action_id(event), "phase": phase_of(where, self.state.get(event["seq"])) if where else None}
 
 
 def compare(record: list[dict[str, Any]], host: list[dict[str, Any]]) -> Result:
@@ -362,7 +369,7 @@ def compare(record: list[dict[str, Any]], host: list[dict[str, Any]]) -> Result:
     unanswered = {o["seq"] for o in record_offers if not any(seq > o["seq"] for seq in results)}
     # 比对点先比：后面几项用它对上的位置判断宿主多出来的事件是不是在有效范围之后。
     found = [compare_ordered(of_kinds(in_window, ORDERED_KINDS), of_kinds(host, ORDERED_KINDS), sides, result)]
-    found.append(compare_actions(of_kinds(in_window, ACTION_KINDS), of_kinds(host, ACTION_KINDS), sides, result))
+    found += compare_actions(of_kinds(in_window, ACTION_KINDS), of_kinds(host, ACTION_KINDS), sides, result)
     found.append(compare_offers(record_offers, of_kinds(host, {CHOICE_OFFER}), sides, result, unanswered))
     mismatches = [m for m in found if m is not None]
     if mismatches:
@@ -502,36 +509,45 @@ def required_missing(rec: dict[str, Any], hst: dict[str, Any], where: dict[str, 
     return None
 
 
-def compare_actions(record: list[dict[str, Any]], host: list[dict[str, Any]], sides: tuple[Side, Side], result: Result) -> Mismatch | None:
-    """动作事件按动作编号对上，比内容；一边有、另一边没有，或者同一个动作事件出现两次，都是不一致。"""
+def compare_actions(record: list[dict[str, Any]], host: list[dict[str, Any]], sides: tuple[Side, Side], result: Result) -> list[Mismatch]:
+    """动作事件按动作编号对上，比内容；一边有、另一边没有，或者同一个动作事件出现两次，都是不一致。
+    各类问题各取第一处，由调用方从中取最早的。"""
     record_side, host_side = sides
+    found: list[Mismatch] = []
     host_by_key: dict[tuple[str, int], dict[str, Any]] = {}
     for hst in host:
         key = (hst["kind"], hst["action"]["id"])
-        if key in host_by_key:
-            return Mismatch(what="宿主的这个动作事件出现了两次", host_seq=hst["seq"], **host_side.locate(hst))
-        host_by_key[key] = hst
+        if key not in host_by_key:
+            host_by_key[key] = hst
+        elif not found:
+            found.append(Mismatch(what="宿主的这个动作事件出现了两次", host_seq=hst["seq"], **host_side.locate(hst)))
     seen = set()
     for rec in record:
         key = (rec["kind"], rec["action"]["id"])
-        if key in seen:
-            return Mismatch(what="记录里这个动作事件出现了两次", record_seq=rec["seq"], **record_side.locate(rec))
-        seen.add(key)
         hst = host_by_key.get(key)
+        if key in seen:
+            found.append(Mismatch(what="记录里这个动作事件出现了两次", record_seq=rec["seq"], **record_side.locate(rec)))
+            break
+        seen.add(key)
         if hst is None:
-            return Mismatch(what="宿主没有这个动作事件", record_seq=rec["seq"], **record_side.locate(rec))
+            found.append(Mismatch(what="宿主没有这个动作事件", record_seq=rec["seq"], **record_side.locate(rec)))
+            break
         difference = first_difference(normalize(rec, record_side.local_player), normalize(hst, host_side.local_player))
         if difference is not None:
-            return field_mismatch(difference, rec, hst, record_side.locate(rec))
+            found.append(field_mismatch(difference, rec, hst, record_side.locate(rec)))
+            break
         result.actions += 1
-    for hst in host:
-        if (hst["kind"], hst["action"]["id"]) in seen:
-            continue
-        if result.after_window(hst):
-            result.beyond.append(f"宿主第 {hst['seq']} 号 {point_name(hst)}")
-            continue
-        return Mismatch(what="宿主多了这个动作事件", host_seq=hst["seq"], **host_side.locate(hst))
-    return None
+    else:
+        # 记录这边全对上了，宿主这边没被对上的才是多出来的。
+        for hst in host:
+            if (hst["kind"], hst["action"]["id"]) in seen:
+                continue
+            if result.after_window(hst):
+                result.beyond.append(f"宿主第 {hst['seq']} 号 {point_name(hst)}")
+                continue
+            found.append(Mismatch(what="宿主多了这个动作事件", host_seq=hst["seq"], **host_side.locate(hst)))
+            break
+    return found
 
 
 def compare_offers(record: list[dict[str, Any]], host: list[dict[str, Any]], sides: tuple[Side, Side], result: Result, unanswered: set[int]) -> Mismatch | None:
@@ -611,14 +627,16 @@ def point_name(event: dict[str, Any]) -> str:
     return kind
 
 
-def phase_of(event: dict[str, Any]) -> str | None:
-    """阶段：位置（幕、层、房间），战斗中另加回合数和玩家所处的回合阶段。"""
-    location = event.get("location")
-    if location is None:
-        return None
+def phase_of(where: dict[str, Any], state: dict[str, Any] | None) -> str:
+    """阶段：位置（幕、层、房间）；战斗中另加回合数和玩家所处的回合阶段，取自同一层此前最近一个带联机快照的比对点。"""
+    location = where["location"]
     text = f"第 {location['act']} 幕第 {location['act_floor']} 层 {location.get('room')}"
-    players = (event.get("net_state") or {}).get("Players") or []
-    if event.get("in_combat") and players:
+    if state is None or not state.get("in_combat"):
+        return text
+    if (state["location"].get("act"), state["location"].get("act_floor")) != (location.get("act"), location.get("act_floor")):
+        return text
+    players = state["net_state"].get("Players") or []
+    if players:
         text += f"，第 {players[0].get('turnNumber')} 回合 {players[0].get('phase')}"
     return text
 
@@ -689,10 +707,13 @@ def _unset_caches(record: dict[str, Any], host: dict[str, Any]) -> set[str]:
 
 
 def _fresh_energy_cost(card: dict[str, Any]) -> bool:
+    """费用对象还是刚建出来的样子：基础费用等于它建出来时记下的费用（Canonical，X 费牌为 0），
+    这份费用就是这张卡的模型费用（X 费牌除外），没有临时改动、没刚升级。"""
     cost = card[ENERGY_COST]
     return (
         isinstance(cost, dict)
-        and cost.get("_base") == card.get("CanonicalEnergyCost")
+        and cost.get("_base") == cost.get("Canonical")
+        and (cost.get("CostsX") is True or cost.get("Canonical") == card.get("CanonicalEnergyCost"))
         and cost.get("_localModifiers") == []
         and cost.get("_capturedXValue") == 0
         and cost.get("WasJustUpgraded") is False

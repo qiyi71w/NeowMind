@@ -71,7 +71,7 @@ def make_host(record: list[dict[str, Any]], *, reason: str = "coverage_end", nex
         {"seq": -1, "kind": "host_run_started", "local_net_id": 1},
     ]
     for event in record:
-        if event["kind"] in ("capture", "action_enqueued", "action_executed"):
+        if event["kind"] in ("capture", "decision", "action_enqueued", "action_executed"):
             copied = copy.deepcopy(event)
             copied.pop("run")
             copied.pop("ms")
@@ -253,6 +253,46 @@ def test_host_without_its_card_offer_fails() -> None:
     mismatch = lockstep.compare(record, host).mismatch
     assert mismatch is not None
     assert (mismatch.what, mismatch.record_seq) == ("宿主少了这次选牌时摆出的牌", 9)
+
+
+def test_later_host_duplicate_does_not_hide_an_earlier_action_difference() -> None:
+    record = make_record()
+    host = make_host(record)
+    at(host, 4)["action"]["state"] = "Canceled"
+    host.insert(host.index(at(host, 7)) + 1, {**copy.deepcopy(at(host, 7)), "seq": 7.5})
+    mismatch = lockstep.compare(record, host).mismatch
+    assert mismatch is not None
+    assert (mismatch.record_seq, mismatch.path) == (4, "/action/state")
+
+
+def test_action_after_a_decision_keeps_the_turn_and_phase() -> None:
+    record = make_record()
+    decision = {
+        "seq": 4.5,
+        "kind": "decision",
+        "run": 0,
+        "ms": 0,
+        "action": {"type": "EndPlayerTurnAction", "id": 3},
+        "location": {"act": 0, "act_floor": 2, "map_coord": None, "room": "CombatRoom"},
+    }
+    record.insert(record.index(at(record, 5)), decision)
+    host = make_host(record)
+    at(host, 5)["action"]["owner"] = 2
+    mismatch = lockstep.compare(record, host).mismatch
+    assert mismatch is not None
+    assert (mismatch.record_seq, mismatch.phase) == (5, "第 0 幕第 2 层 CombatRoom，第 1 回合 Play")
+
+
+@pytest.mark.parametrize(("base", "passes"), [(0, True), (1, False)])
+def test_x_cost_card_with_a_freshly_built_cost_matches_one_not_built_yet(base: int, passes: bool) -> None:
+    record = make_record()
+    at(record, 9)["args"]["cards"] = [{"$type": "Cascade", "Id": "CARD.CASCADE", "CanonicalEnergyCost": -1, "_energyCost": None}]
+    host = make_host(record)
+    at(host, 9)["cards"][0]["_energyCost"] = {"_base": base, "Canonical": 0, "CostsX": True, "_localModifiers": [], "_capturedXValue": 0, "WasJustUpgraded": False}
+    result = lockstep.compare(record, host)
+    assert result.passed is passes
+    if not passes:
+        assert result.mismatch.path == "/cards/0/_energyCost"
 
 
 def test_refresh_at_first_open_is_not_a_second_offer() -> None:
