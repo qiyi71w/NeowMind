@@ -240,6 +240,7 @@ internal sealed class ObservationEncoder(Vocabulary vocabulary)
     public void EncodeSelection(DecisionPoint point, RunState run, Player me, SelectionState selection)
     {
         Begin(point, Occasion.CardSelection, run, me, selection);
+        point.Selection = selection;
         SelectionRequest request = selection.Request;
         point.Globals[GlobalField.SelectionSource] = SourceOf(request);
         point.Globals[GlobalField.SelectionPurpose] = (int)request.Purpose;
@@ -339,6 +340,7 @@ internal sealed class ObservationEncoder(Vocabulary vocabulary)
     public void EncodeRewards(DecisionPoint point, RunState run, Player me, RewardsSet set)
     {
         Begin(point, Occasion.Rewards, run, me, selection: null);
+        point.Rewards = set;
         foreach (Reward reward in set.Rewards)
         {
             if (reward.SuccessfullySelected)

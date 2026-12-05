@@ -1,0 +1,334 @@
+using System.IO.Compression;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json.Nodes;
+
+namespace NeowMind.Host.Lockstep;
+
+/// <summary>记录里玩家的一个输入是哪一种。</summary>
+internal enum InputKind
+{
+    /// <summary>排进动作队列的动作：出牌、结束回合、用药水、丢药水、投票选地图点。</summary>
+    QueuedAction,
+
+    /// <summary>选事件选项。</summary>
+    EventOption,
+
+    /// <summary>一次选牌或选牌奖励的结果。</summary>
+    Choice,
+
+    /// <summary>领一组奖励里的一项。</summary>
+    RewardSelect,
+
+    /// <summary>跳过一组奖励。</summary>
+    RewardSkip,
+
+    /// <summary>这个宿主构建还不会重走的输入（商店、休息点、宝箱、换幕、小游戏等）。</summary>
+    Unsupported,
+}
+
+/// <summary>对拍记录里玩家的一个输入。</summary>
+internal sealed class RecordedInput
+{
+    public required long Seq { get; init; }
+
+    /// <summary>事件种类，例如 <c>action_enqueued</c>、<c>event_option</c>。</summary>
+    public required string EventKind { get; init; }
+
+    public required InputKind Kind { get; init; }
+
+    public required JsonObject Event { get; init; }
+
+    /// <summary>排进队列的动作：类型名。</summary>
+    public string? ActionType { get; init; }
+
+    /// <summary>排进队列的动作：游戏用于联机的动作形式。</summary>
+    public JsonObject? NetAction { get; init; }
+
+    /// <summary>
+    /// 排进队列的动作：记录方排它进去时如果还有动作没执行完，这里是它之前最后一个宿主也会产生的事件的键
+    /// （见 <see cref="LockstepRecord.AnchorKey" />），宿主走到同一个事件时就把它排进去；游戏空闲时排进去的是 null，宿主在决策点上走。
+    /// </summary>
+    public string? Anchor { get; init; }
+
+    /// <summary>选牌：发起这次选牌的方法名（最近一个 <c>choice_request</c>）；选牌奖励没有。</summary>
+    public string? ChoiceMethod { get; init; }
+
+    /// <summary>领奖励：最近一次摆出的那组奖励的各项。</summary>
+    public JsonArray? OfferedRewards { get; init; }
+
+    public string Describe() => ActionType == null ? $"第 {Seq} 号事件（{EventKind}）" : $"第 {Seq} 号事件（{EventKind} {ActionType}）";
+}
+
+/// <summary>
+/// 一份对拍记录：记录 mod 写下的事件流和开局时档案的副本。宿主只读其中重走要用的部分：
+/// 游戏身份、开局参数、档案、玩家的各个输入。比对由比对程序做。
+/// </summary>
+internal sealed class LockstepRecord
+{
+    public const string EventsFile = "events.jsonl.gz";
+    public const string ProfileCopyDir = "profile_at_launch";
+
+    /// <summary>档案副本里账号目录的前缀；去掉它就是宿主存储里的路径。</summary>
+    private const string AccountPrefix = "default/1/";
+
+    private LockstepRecord()
+    {
+    }
+
+    public required string GameVersion { get; init; }
+
+    public required string MainAssemblySha256 { get; init; }
+
+    public required string Seed { get; init; }
+
+    public required int Ascension { get; init; }
+
+    public required string Character { get; init; }
+
+    /// <summary>开局时的档案：宿主存储里的相对路径到内容。</summary>
+    public required SortedDictionary<string, string> ProfileFiles { get; init; }
+
+    /// <summary>档案各文件的 SHA-256，路径同 <see cref="ProfileFiles" />。</summary>
+    public required SortedDictionary<string, string> ProfileSha256 { get; init; }
+
+    /// <summary>第 0 局里序号小于截止序号的输入，按发生的先后。</summary>
+    public required IReadOnlyList<RecordedInput> Inputs { get; init; }
+
+    /// <summary>
+    /// 读一份对拍记录。
+    /// </summary>
+    /// <param name="recordDir">记录 mod 的输出目录（里面有 <c>events.jsonl.gz</c> 和 <c>profile_at_launch/</c>）。</param>
+    /// <param name="untilSeq">只取序号小于它的输入：比对程序按有效范围（调试命令、退到主菜单之前）给。</param>
+    public static LockstepRecord Load(string recordDir, long untilSeq)
+    {
+        List<JsonObject> events = ReadEvents(Path.Combine(recordDir, EventsFile));
+        JsonObject launch = events.FirstOrDefault(e => Kind(e) == "launch")
+            ?? throw Refuse("记录里没有 launch 事件。");
+        JsonObject started = events.FirstOrDefault(e => Kind(e) == "run_started" && Run(e) == 0)
+            ?? throw Refuse("记录里第 0 局没有开局（run_started）。");
+        if (started["from_save"]?.GetValue<bool>() != false)
+        {
+            throw Refuse("记录里第 0 局是从存档继续的，不比。");
+        }
+
+        JsonObject game = launch["game"]!.AsObject();
+        string version = game["version"]!.GetValue<string>();
+        string assembly = game["main_assembly_sha256"]!.GetValue<string>();
+        if (version != GameIdentity.Version || assembly != GameIdentity.MainAssemblySha256)
+        {
+            throw Refuse(
+                "记录与宿主加载的不是同一份游戏，拒绝比。\n"
+                + $"  游戏版本 记录 {version}，宿主 {GameIdentity.Version}\n"
+                + $"  主程序集 SHA-256 记录 {assembly}，宿主 {GameIdentity.MainAssemblySha256}");
+        }
+
+        (SortedDictionary<string, string> profile, SortedDictionary<string, string> profileSha) = ReadProfile(recordDir, launch);
+        return new LockstepRecord
+        {
+            GameVersion = version,
+            MainAssemblySha256 = assembly,
+            Seed = started["seed"]!.GetValue<string>(),
+            Ascension = started["ascension"]!.GetValue<int>(),
+            Character = started["character"]!.GetValue<string>(),
+            ProfileFiles = profile,
+            ProfileSha256 = profileSha,
+            Inputs = CollectInputs(events, untilSeq),
+        };
+    }
+
+    /// <summary>
+    /// 能在两边对上的事件的键。宿主的挂钩在同样的时点产生同样的键（<see cref="LockstepHooks" />）。
+    /// </summary>
+    public static string AnchorKey(string kind, long id) => $"{kind}:{id}";
+
+    // 玩家的输入，以及排进队列的动作是不是在游戏忙着的时候排进去的。
+    private static List<RecordedInput> CollectInputs(List<JsonObject> events, long untilSeq)
+    {
+        var inputs = new List<RecordedInput>();
+        // 已排进队列、还没执行完的动作。战斗里每个比对时点按那一刻的队列重新取，被取消的动作不会一直留着。
+        var pending = new HashSet<long>();
+        string? lastAnchor = null;
+        string? choiceMethod = null;
+        JsonArray? offeredRewards = null;
+        int saves = 0;
+        foreach (JsonObject e in events)
+        {
+            long seq = e["seq"]!.GetValue<long>();
+            if (Run(e) != 0 || seq >= untilSeq)
+            {
+                continue;
+            }
+            string kind = Kind(e);
+            switch (kind)
+            {
+                case "action_enqueued":
+                {
+                    JsonObject action = e["action"]!.AsObject();
+                    long id = action["id"]!.GetValue<long>();
+                    string type = action["type"]!.GetValue<string>();
+                    if (action["player_driven"]!.GetValue<bool>() && type != "MoveToMapCoordAction")
+                    {
+                        inputs.Add(new RecordedInput
+                        {
+                            Seq = seq,
+                            EventKind = kind,
+                            Kind = InputKind.QueuedAction,
+                            Event = e,
+                            ActionType = type,
+                            NetAction = action["net_action"]?.AsObject(),
+                            Anchor = pending.Count > 0 ? lastAnchor : null,
+                        });
+                    }
+                    pending.Add(id);
+                    lastAnchor = AnchorKey("enqueued", id);
+                    break;
+                }
+                case "decision":
+                    lastAnchor = AnchorKey("started", e["action"]!["id"]!.GetValue<long>());
+                    break;
+                case "action_resumed":
+                    lastAnchor = AnchorKey("resumed", e["action"]!["id"]!.GetValue<long>());
+                    break;
+                case "action_executed":
+                {
+                    long id = e["action"]!["id"]!.GetValue<long>();
+                    pending.Remove(id);
+                    lastAnchor = AnchorKey("executed", id);
+                    break;
+                }
+                case "capture":
+                {
+                    JsonObject point = e["point"]!.AsObject();
+                    lastAnchor = point["source"]!.GetValue<string>() switch
+                    {
+                        "checksum" => AnchorKey("checksum", point["checksum_id"]!.GetValue<long>()),
+                        "action_boundary" => AnchorKey("boundary", point["action_id"]!.GetValue<long>()),
+                        _ => AnchorKey("save", saves++),
+                    };
+                    if (e["extra"]?["action_queues"] is JsonObject queues)
+                    {
+                        pending = PendingIn(queues);
+                    }
+                    break;
+                }
+                case "choice_request":
+                    choiceMethod = e["method"]!.GetValue<string>();
+                    break;
+                case "rewards_offered":
+                    offeredRewards = e["set"]!["Rewards"]!.AsArray();
+                    break;
+                case "event_option":
+                    inputs.Add(new RecordedInput { Seq = seq, EventKind = kind, Kind = InputKind.EventOption, Event = e });
+                    break;
+                case "choice_result":
+                    inputs.Add(new RecordedInput { Seq = seq, EventKind = kind, Kind = InputKind.Choice, Event = e, ChoiceMethod = choiceMethod });
+                    choiceMethod = null;
+                    break;
+                case "reward_select":
+                    inputs.Add(new RecordedInput { Seq = seq, EventKind = kind, Kind = InputKind.RewardSelect, Event = e, OfferedRewards = offeredRewards });
+                    break;
+                case "reward_skip":
+                    inputs.Add(new RecordedInput { Seq = seq, EventKind = kind, Kind = InputKind.RewardSkip, Event = e });
+                    break;
+                case "rest_option" or "treasure_pick" or "act_ready" or "merchant_purchase" or "merchant_card_removal"
+                    or "minigame_tool" or "minigame_click":
+                    inputs.Add(new RecordedInput { Seq = seq, EventKind = kind, Kind = InputKind.Unsupported, Event = e });
+                    break;
+            }
+        }
+        return inputs;
+    }
+
+    // 队列里还没执行完的动作。正在执行、执行到最后一刻的动作状态已是 Finished。
+    private static HashSet<long> PendingIn(JsonObject queues)
+    {
+        var pending = new HashSet<long>();
+        foreach (JsonNode? queue in queues["_actionQueues"]?.AsArray() ?? [])
+        {
+            foreach (JsonNode? action in queue?["actions"]?.AsArray() ?? [])
+            {
+                string? state = action?["State"]?.GetValue<string>();
+                if (action?["Id"] is JsonValue id && state is not ("Finished" or "Canceled"))
+                {
+                    pending.Add(id.GetValue<long>());
+                }
+            }
+        }
+        return pending;
+    }
+
+    private static (SortedDictionary<string, string> Files, SortedDictionary<string, string> Sha256) ReadProfile(string recordDir, JsonObject launch)
+    {
+        var files = new SortedDictionary<string, string>(StringComparer.Ordinal);
+        var hashes = new SortedDictionary<string, string>(StringComparer.Ordinal);
+        foreach (JsonNode? entry in launch["profile_copy"]!.AsArray())
+        {
+            string path = entry!["path"]!.GetValue<string>();
+            string expected = entry["sha256"]!.GetValue<string>();
+            if (!path.StartsWith(AccountPrefix, StringComparison.Ordinal))
+            {
+                throw Refuse($"档案副本里有账号目录之外的文件 {path}。");
+            }
+            string file = Path.Combine(recordDir, ProfileCopyDir, path);
+            if (!File.Exists(file))
+            {
+                throw Refuse($"档案副本缺文件 {path}。");
+            }
+            byte[] bytes = File.ReadAllBytes(file);
+            string actual = Convert.ToHexStringLower(SHA256.HashData(bytes));
+            if (actual != expected)
+            {
+                throw Refuse($"档案副本 {path} 的 SHA-256 是 {actual}，记录里写的是 {expected}。");
+            }
+            string relative = path[AccountPrefix.Length..];
+            files[relative] = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true).GetString(bytes);
+            hashes[relative] = actual;
+        }
+        if (files.Count == 0)
+        {
+            throw Refuse("记录里没有开局时的档案。");
+        }
+        return (files, hashes);
+    }
+
+    /// <summary>
+    /// 读事件流。记录 mod 每行刷新一次、从不写 gzip 的结尾，所以读到最后一个刷新点为止；
+    /// 不完整的最后一行（游戏在写的时候被关掉）不要。
+    /// </summary>
+    private static List<JsonObject> ReadEvents(string path)
+    {
+        using var buffer = new MemoryStream();
+        using (FileStream file = File.OpenRead(path))
+        using (var gzip = new GZipStream(file, CompressionMode.Decompress))
+        {
+            byte[] chunk = new byte[1 << 16];
+            try
+            {
+                int read;
+                while ((read = gzip.Read(chunk, 0, chunk.Length)) > 0)
+                {
+                    buffer.Write(chunk, 0, read);
+                }
+            }
+            catch (Exception e) when (e is InvalidDataException or EndOfStreamException)
+            {
+                // 没有 gzip 结尾：已解出的内容都在 buffer 里。
+            }
+        }
+        var events = new List<JsonObject>();
+        ReadOnlySpan<byte> text = buffer.GetBuffer().AsSpan(0, (int)buffer.Length);
+        while (text.IndexOf((byte)'\n') is int end and >= 0)
+        {
+            events.Add(JsonNode.Parse(text[..end])!.AsObject());
+            text = text[(end + 1)..];
+        }
+        return events;
+    }
+
+    private static string Kind(JsonObject e) => e["kind"]!.GetValue<string>();
+
+    private static long Run(JsonObject e) => e["run"]?.GetValue<long>() ?? -1;
+
+    private static HostFailure Refuse(string message) => new(ExitCode.LockstepRecord, message);
+}

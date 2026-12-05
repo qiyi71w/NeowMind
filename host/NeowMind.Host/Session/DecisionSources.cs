@@ -1,3 +1,4 @@
+using NeowMind.Host.Observation;
 using NeowMind.Protocol;
 
 namespace NeowMind.Host.Session;
@@ -7,7 +8,7 @@ internal sealed class ChannelDecisionSource(Channel channel) : IDecisionSource
 {
     private readonly byte[] _reply = new byte[Wire.ActionBytes];
 
-    public int Choose(int step, ReadOnlySpan<byte> frame, IReadOnlyList<int> keptCandidates)
+    public int Choose(int step, ReadOnlySpan<byte> frame, IReadOnlyList<int> keptCandidates, DecisionPoint point)
     {
         channel.Send(MessageType.Step, frame);
         try
@@ -34,7 +35,7 @@ internal sealed class ChannelDecisionSource(Channel channel) : IDecisionSource
 /// <summary>动作来自一份对局记录。</summary>
 internal sealed class RecordDecisionSource(RecordedRun recorded) : IDecisionSource
 {
-    public int Choose(int step, ReadOnlySpan<byte> frame, IReadOnlyList<int> keptCandidates)
+    public int Choose(int step, ReadOnlySpan<byte> frame, IReadOnlyList<int> keptCandidates, DecisionPoint point)
     {
         if (step >= recorded.Choices.Count)
         {

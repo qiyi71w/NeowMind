@@ -7,6 +7,7 @@ using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Runs;
 using NeowMind.Host.Engine;
 using NeowMind.Host.Game;
+using NeowMind.Host.Lockstep;
 using NeowMind.Host.Observation;
 using NeowMind.Host.Session;
 using NeowMind.Protocol;
@@ -32,6 +33,8 @@ internal static class Commands
                 return Serve(gameDir, arguments);
             case "replay":
                 return Replay(gameDir, arguments);
+            case "lockstep":
+                return Lockstep(gameDir, arguments);
             case "write-profile":
             {
                 string output = arguments.Required("--out");
@@ -193,6 +196,110 @@ internal static class Commands
         Console.WriteLine(
             $"replay_identical steps={result.Outcome.Steps} end_reason={RunRecord.EndReasonName(result.Outcome.EndReason)} record_sha256={Convert.ToHexStringLower(SHA256.HashData(result.Record))}");
         return 0;
+    }
+
+    // 对拍重走：载入对拍记录里的档案，照记录里玩家的每一个输入走；在记录 mod 采集的同样时点采宿主一侧的状态，交给比对程序。
+    private static int Lockstep(string gameDir, Arguments arguments)
+    {
+        string recordDir = arguments.Required("--record");
+        string untilText = arguments.Required("--until-seq");
+        string? captureOut = arguments.Optional("--capture-out");
+        string? framesOut = arguments.Optional("--frames-out");
+        arguments.RequireAllUsed();
+        if (!long.TryParse(untilText, NumberStyles.None, CultureInfo.InvariantCulture, out long untilSeq))
+        {
+            throw new HostFailure(ExitCode.Usage, "参数 --until-seq 要是非负整数。");
+        }
+
+        LockstepRecord record = LockstepRecord.Load(recordDir, untilSeq);
+        GameRuntime runtime = GameRuntime.Start(gameDir, languageOverride: null, record.ProfileFiles);
+        Vocabulary vocabulary = Vocabulary.Build(runtime.Pack);
+        SelectionProbe.Install();
+        CharacterModel character = ModelDb.AllCharacters.FirstOrDefault(candidate => candidate.Id.ToString() == record.Character)
+            ?? throw new HostFailure(ExitCode.LockstepRecord, $"对拍记录里的角色 {record.Character} 不是一个可选的角色。");
+        RunSession session = new(runtime, vocabulary, Wire.DefaultEntityLimit, Wire.DefaultCandidateLimit);
+
+        using CaptureLog? log = captureOut == null ? null : new CaptureLog(captureOut);
+        LockstepInputs inputs = new(record) { ApplyQueued = session.ApplyQueued };
+        LockstepHooks hooks = LockstepHooks.Install(log, inputs.OnAnchor);
+        inputs.Hooks = hooks;
+        hooks.Note("host_lockstep", w =>
+        {
+            w.WritePropertyName("game");
+            w.WriteStartObject();
+            w.WriteString("version", GameIdentity.Version);
+            w.WriteString("steam_build_id", GameIdentity.SteamBuildId);
+            w.WriteString("main_assembly_sha256", GameIdentity.MainAssemblySha256);
+            w.WriteEndObject();
+            w.WritePropertyName("profile_sha256");
+            w.WriteStartObject();
+            foreach ((string path, string sha) in record.ProfileSha256)
+            {
+                w.WriteString(path, sha);
+            }
+            w.WriteEndObject();
+            w.WriteString("language", runtime.Language);
+            w.WriteString("seed", record.Seed);
+            w.WriteNumber("ascension", record.Ascension);
+            w.WriteString("character", record.Character);
+            w.WriteNumber("until_seq", untilSeq);
+        });
+
+        string manifestSha = FixedProfile.Sha256(FixedProfile.BuildManifest(runtime.ProfileFiles));
+        RunHeader header = Header(vocabulary, Wire.DefaultEntityLimit, Wire.DefaultCandidateLimit, record.Seed, record.Ascension, character, int.MaxValue) with
+        {
+            ProfileName = manifestSha == FixedProfile.ManifestSha256 ? FixedProfile.Name : "lockstep-record-profile",
+            ProfileProgressSha256 = FixedProfile.Sha256(runtime.ProfileFiles[FixedProfile.ProgressPath]),
+            ProfileManifestSha256 = manifestSha,
+        };
+        string reason;
+        string? message = null;
+        int steps = 0;
+        try
+        {
+            RunResult result = session.Play(header, character, runId: 0, inputs, expectedRecord: null, lockstep: false);
+            reason = RunRecord.EndReasonName(result.Outcome.EndReason);
+            steps = result.Outcome.Steps;
+        }
+        catch (HostFailure failure) when (inputs.Exhausted)
+        {
+            reason = "record_end";
+            message = failure.Message;
+        }
+        catch (HostFailure failure)
+        {
+            reason = "failure";
+            message = failure.Message;
+            FinishLockstep(hooks, inputs, framesOut, reason, message, steps);
+            throw;
+        }
+        FinishLockstep(hooks, inputs, framesOut, reason, message, steps);
+        Console.WriteLine($"lockstep_end reason={reason} next_record_seq={inputs.Next?.Seq.ToString(CultureInfo.InvariantCulture) ?? "-"}");
+        return 0;
+    }
+
+    private static void FinishLockstep(LockstepHooks hooks, LockstepInputs inputs, string? framesOut, string reason, string? message, int steps)
+    {
+        hooks.Note("host_end", w =>
+        {
+            w.WriteString("reason", reason);
+            w.WriteString("message", message);
+            w.WriteNumber("steps", steps);
+            if (inputs.Next is { } next)
+            {
+                w.WriteNumber("next_record_seq", next.Seq);
+                w.WriteString("next_record_kind", next.EventKind);
+            }
+            else
+            {
+                w.WriteNull("next_record_seq");
+                w.WriteNull("next_record_kind");
+            }
+        });
+        if (framesOut != null)
+        {
+            File.WriteAllText(framesOut, inputs.Frames);
+        }
     }
 
     // 核对用：开一局，停在 Neow 给出选项的地方，把选项键和游戏这时写下的存档存出来，与实机留下的比。

@@ -17,13 +17,15 @@ namespace NeowMind.Host.Game;
 internal sealed class GameRuntime
 {
     private readonly MemorySaveStore _store;
+    private readonly IReadOnlyDictionary<string, string> _profileFiles;
 
-    private GameRuntime(MainLoop loop, MemorySaveStore store, PackFile pack, FixedProfile profile, string language)
+    private GameRuntime(MainLoop loop, MemorySaveStore store, PackFile pack, FixedProfile profile, IReadOnlyDictionary<string, string> profileFiles, string language)
     {
         Loop = loop;
         _store = store;
         Pack = pack;
         Profile = profile;
+        _profileFiles = profileFiles;
         Language = language;
     }
 
@@ -33,16 +35,20 @@ internal sealed class GameRuntime
 
     public FixedProfile Profile { get; }
 
-    /// <summary>宿主读的本地化表是哪种语言。来自固定档案的设置，除非启动时另行指定。</summary>
+    /// <summary>宿主读的本地化表是哪种语言。来自每局载入的档案的设置，除非启动时另行指定。</summary>
     public string Language { get; }
+
+    /// <summary>每局开局前载入的档案：固定档案，或对拍重走时记录里带的那一份。路径到内容。</summary>
+    public IReadOnlyDictionary<string, string> ProfileFiles => _profileFiles;
 
     /// <summary>
     /// 启动游戏的规则部分。顺序是手工排的：游戏自己的一次性初始化会加载资源，宿主不调它，
     /// 只按同样的先后调其中规则要用的几步。
     /// </summary>
     /// <param name="gameDir">固定版本副本的游戏目录。</param>
-    /// <param name="languageOverride">核对用：不读固定档案设置里的语言，改读这一种。</param>
-    public static GameRuntime Start(string gameDir, string? languageOverride)
+    /// <param name="languageOverride">核对用：不读档案设置里的语言，改读这一种。</param>
+    /// <param name="profileFiles">对拍重走用：每局载入这一份档案（含设置），而不是固定档案。固定档案照样生成和核对。</param>
+    public static GameRuntime Start(string gameDir, string? languageOverride, IReadOnlyDictionary<string, string>? profileFiles = null)
     {
         EngineTable.Install();
         MainLoop loop = new();
@@ -60,10 +66,10 @@ internal sealed class GameRuntime
         SaveManager saves = new(store, forceSynchronous: true);
         SaveManager.MockInstanceForTesting(saves);
 
-        store.Reset(FixedProfile.BuildEarlyFiles(saves));
-        Require(saves.InitSettingsData().Success, "固定档案的 settings.save");
+        store.Reset(profileFiles ?? FixedProfile.BuildEarlyFiles(saves));
+        Require(saves.InitSettingsData().Success, "档案的 settings.save");
         saves.InitProfileId();
-        Require(saves.InitPrefsData().Success, "固定档案的 prefs.save");
+        Require(saves.InitPrefsData().Success, "档案的 prefs.save");
         if (languageOverride != null)
         {
             saves.SettingsSave.Language = languageOverride;
@@ -87,7 +93,7 @@ internal sealed class GameRuntime
         ActionTypes.Initialize();
 
         FixedProfile profile = FixedProfile.Generate(saves);
-        GameRuntime runtime = new(loop, store, pack, profile, language);
+        GameRuntime runtime = new(loop, store, pack, profile, profileFiles ?? profile.Files, language);
         runtime.ReloadProfile();
         loop.Drain();
         runtime.ThrowIfGameLoggedErrors("启动");
@@ -95,12 +101,12 @@ internal sealed class GameRuntime
     }
 
     /// <summary>
-    /// 每局开局前调用：把存储换回固定档案的四个文件，再按游戏自己的载入路径（迁移管理器、校验）载入。
+    /// 每局开局前调用：把存储换回档案的那几个文件，再按游戏自己的载入路径（迁移管理器、校验）载入。
     /// 上一局对档案的改写（局数、统计）和留下的局内存档随之丢掉。语言在进程启动时已经定下，不再重读。
     /// </summary>
     public void ReloadProfile()
     {
-        ReloadProfileFrom(Profile.Files);
+        ReloadProfileFrom(_profileFiles);
     }
 
     /// <summary>核对用：其余三个文件不变，只把 <c>progress.save</c> 换成给定内容后载入。</summary>
@@ -126,8 +132,8 @@ internal sealed class GameRuntime
         SaveManager saves = SaveManager.Instance;
         _store.Reset(files);
         saves.InitProfileId();
-        Require(saves.InitPrefsData().Success, "固定档案的 prefs.save");
-        Require(saves.InitProgressData().Success, "固定档案的 progress.save");
+        Require(saves.InitPrefsData().Success, "档案的 prefs.save");
+        Require(saves.InitProgressData().Success, "档案的 progress.save");
     }
 
     private static void Require(bool loaded, string what)

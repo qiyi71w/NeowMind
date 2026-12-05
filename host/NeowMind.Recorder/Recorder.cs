@@ -276,37 +276,17 @@ internal sealed class Recorder
 
     private void OnChecksum(NetChecksumData data, string context, NetFullCombatState fullState)
     {
-        WriteCapture(
-            point =>
-            {
-                point.WriteString("source", "checksum");
-                point.WriteString("context", context);
-                point.WriteNumber("checksum_id", data.id);
-                point.WriteNumber("checksum", data.checksum);
-                WriteNullableNumber(point, "action_id", fullState.lastExecutedActionId);
-                WriteNullableNumber(point, "hook_id", fullState.lastExecutedHookId);
-            },
-            fullState,
-            preFinishedRoom: null);
+        WriteCapture(point => CaptureEvents.WriteChecksumPoint(point, context, data.id, data.checksum, fullState), fullState, preFinishedRoom: null);
     }
 
     // 游戏不给"结束玩家回合"和"准备进入敌方回合"两个动作发逐动作校验，这两个点自己采。
     private void OnActionFinishing(GameAction action)
     {
-        if (_run == null || !CombatManager.Instance.IsInProgress || action is not (EndPlayerTurnAction or ReadyToBeginEnemyTurnAction))
+        if (_run == null || !CombatManager.Instance.IsInProgress || !CaptureEvents.IsBoundaryAction(action))
         {
             return;
         }
-        WriteCapture(
-            point =>
-            {
-                point.WriteString("source", "action_boundary");
-                point.WriteString("context", action.GetType().Name);
-                WriteNullableNumber(point, "action_id", action.Id);
-                point.WriteString("action_type", action.GetType().Name);
-            },
-            NetFullCombatState.FromRun(_run, action),
-            preFinishedRoom: null);
+        WriteCapture(point => CaptureEvents.WriteBoundaryPoint(point, action), NetFullCombatState.FromRun(_run, action), preFinishedRoom: null);
     }
 
     /// <summary>游戏存档的那一刻（进地图点、战斗胜利后、事件房）：采存档原文和其余状态。</summary>
@@ -316,59 +296,13 @@ internal sealed class Recorder
         {
             return;
         }
-        WriteCapture(
-            point =>
-            {
-                point.WriteString("source", "save_run");
-                point.WriteString("pre_finished_room", preFinishedRoom?.GetType().Name);
-            },
-            NetFullCombatState.FromRun(_run, null),
-            preFinishedRoom,
-            forceRunSave: true);
+        WriteCapture(point => CaptureEvents.WriteSavePoint(point, preFinishedRoom), NetFullCombatState.FromRun(_run, null), preFinishedRoom, forceRunSave: true);
     }
 
     private void WriteCapture(Action<Utf8JsonWriter> point, NetFullCombatState netState, MegaCrit.Sts2.Core.Rooms.AbstractRoom? preFinishedRoom, bool forceRunSave = false)
     {
         RunState run = _run ?? throw new InvalidOperationException("比对时点出现在开局之前。");
-        bool inCombat = CombatManager.Instance.IsInProgress;
-        Write("capture", w =>
-        {
-            w.WritePropertyName("point");
-            w.WriteStartObject();
-            point(w);
-            w.WriteEndObject();
-            w.WriteBoolean("in_combat", inCombat);
-            WriteLocation(w, run);
-            w.WritePropertyName("net_state");
-            RuleState.WriteNetState(w, netState);
-            w.WritePropertyName("extra");
-            RuleState.WriteExtra(w, run);
-            // 战斗外的时点另带整局状态（存档原文）。战斗内整局状态不变，联机快照已含随机流。
-            if (forceRunSave || !inCombat)
-            {
-                w.WritePropertyName("run_save");
-                RuleState.WriteRunSave(w, RunManager.Instance.ToSave(preFinishedRoom));
-            }
-        });
-    }
-
-    private static void WriteLocation(Utf8JsonWriter w, RunState run)
-    {
-        w.WritePropertyName("location");
-        w.WriteStartObject();
-        w.WriteNumber("act", run.CurrentActIndex);
-        w.WriteNumber("act_floor", run.ActFloor);
-        w.WritePropertyName("map_coord");
-        if (run.CurrentMapCoord is MapCoord coord)
-        {
-            WriteCoord(w, coord);
-        }
-        else
-        {
-            w.WriteNullValue();
-        }
-        w.WriteString("room", run.CurrentRoom?.GetType().Name);
-        w.WriteEndObject();
+        Write("capture", w => CaptureEvents.WriteCapture(w, run, point, netState, preFinishedRoom, forceRunSave));
     }
 
     // ---------- 动作和决策 ----------
@@ -379,7 +313,7 @@ internal sealed class Recorder
         {
             w.WriteBoolean("in_combat", CombatManager.Instance.IsInProgress);
             w.WritePropertyName("action");
-            WriteAction(w, action, full: true);
+            CaptureEvents.WriteAction(w, action, full: true);
         });
     }
 
@@ -387,7 +321,7 @@ internal sealed class Recorder
     // 不算决策的两种：玩家投票选地图点后游戏自动排进来的移动；选牌暂停之后恢复执行的动作（单独记成 action_resumed）。
     private void OnBeforeActionExecuted(GameAction action)
     {
-        if (!ActionQueueSet.IsGameActionPlayerDriven(action) || action is MoveToMapCoordAction)
+        if (!CaptureEvents.IsDecision(action))
         {
             return;
         }
@@ -397,38 +331,12 @@ internal sealed class Recorder
             {
                 w.WriteBoolean("in_combat", CombatManager.Instance.IsInProgress);
                 w.WritePropertyName("action");
-                WriteAction(w, action, full: false);
+                CaptureEvents.WriteAction(w, action, full: false);
             });
             return;
         }
         RunState? run = _run;
-        Write("decision", w =>
-        {
-            w.WriteBoolean("in_combat", CombatManager.Instance.IsInProgress);
-            w.WritePropertyName("action");
-            WriteAction(w, action, full: false);
-            if (run == null)
-            {
-                return;
-            }
-            WriteLocation(w, run);
-            Player? player = run.GetPlayer(action.OwnerId);
-            if (player != null)
-            {
-                w.WritePropertyName("player_options");
-                RuleState.WritePlayerOptions(w, player);
-            }
-            if (action is VoteForMapCoordAction)
-            {
-                w.WritePropertyName("map_options");
-                WriteMapOptions(w);
-            }
-            if (action is PickRelicAction)
-            {
-                w.WritePropertyName("relic_options");
-                StateDump.Write(w, RunManager.Instance.TreasureRoomRelicSynchronizer.CurrentRelics, expandModels: true);
-            }
-        });
+        Write("decision", w => CaptureEvents.WriteDecision(w, action, run, WriteMapOptions));
     }
 
     /// <summary>不经动作队列的决策（事件、休息点、奖励、宝箱、商店）发生时，本地玩家此刻的可选项（主要是药水）。</summary>
@@ -448,7 +356,7 @@ internal sealed class Recorder
         {
             w.WriteBoolean("in_combat", CombatManager.Instance.IsInProgress);
             w.WritePropertyName("action");
-            WriteAction(w, action, full: false);
+            CaptureEvents.WriteAction(w, action, full: false);
         });
     }
 
@@ -461,32 +369,6 @@ internal sealed class Recorder
             w.WritePropertyName("result");
             StateDump.Write(w, result);
         });
-    }
-
-    private static void WriteAction(Utf8JsonWriter w, GameAction action, bool full)
-    {
-        w.WriteStartObject();
-        w.WriteString("type", action.GetType().Name);
-        WriteNullableNumber(w, "id", action.Id);
-        w.WriteNumber("owner", action.OwnerId);
-        w.WriteString("action_type", action.ActionType.ToString());
-        w.WriteString("state", action.State.ToString());
-        w.WriteBoolean("player_driven", ActionQueueSet.IsGameActionPlayerDriven(action));
-        if (action is GenericHookGameAction hook)
-        {
-            w.WriteNumber("hook_id", hook.HookId);
-        }
-        if (full)
-        {
-            if (action is not GenericHookGameAction && action.RecordableToReplay)
-            {
-                w.WritePropertyName("net_action");
-                StateDump.Write(w, action.ToNetAction());
-            }
-            w.WritePropertyName("fields");
-            StateDump.Write(w, action);
-        }
-        w.WriteEndObject();
     }
 
     // 地图上此刻能点的点：读地图界面上各点的状态，即玩家实际能点的那些。
@@ -516,7 +398,7 @@ internal sealed class Recorder
                 }
                 w.WriteStartObject();
                 w.WritePropertyName("coord");
-                WriteCoord(w, node.Point.coord);
+                CaptureEvents.WriteCoord(w, node.Point.coord);
                 w.WriteString("point_type", node.Point.PointType.ToString());
                 w.WriteString("node", node.GetType().Name);
                 w.WriteEndObject();
@@ -554,26 +436,6 @@ internal sealed class Recorder
     }
 
     // ---------- 小工具 ----------
-
-    public static void WriteCoord(Utf8JsonWriter w, MapCoord coord)
-    {
-        w.WriteStartObject();
-        w.WriteNumber("col", coord.col);
-        w.WriteNumber("row", coord.row);
-        w.WriteEndObject();
-    }
-
-    public static void WriteNullableNumber(Utf8JsonWriter w, string name, uint? value)
-    {
-        if (value is uint v)
-        {
-            w.WriteNumber(name, v);
-        }
-        else
-        {
-            w.WriteNull(name);
-        }
-    }
 
     private static void WriteFiles(Utf8JsonWriter w, List<CopiedFile> files)
     {

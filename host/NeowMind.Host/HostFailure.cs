@@ -34,6 +34,9 @@ internal enum ExitCode
 
     /// <summary>按对局记录重走时，结果与记录不同。</summary>
     ReplayMismatch = 10,
+
+    /// <summary>对拍记录不能拿来重走：与宿主加载的不是同一份游戏，或者记录本身不完整。</summary>
+    LockstepRecord = 11,
 }
 
 /// <summary>让宿主带着指定退出码结束的错误。消息写到标准错误。</summary>
