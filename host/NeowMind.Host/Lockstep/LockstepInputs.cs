@@ -111,6 +111,7 @@ internal sealed class LockstepInputs(LockstepRecord record) : IDecisionSource
             InputKind.EventOption when point.Occasion == Occasion.EventOption => FindEventOption(point, input),
             InputKind.Choice when point.Occasion == Occasion.CardSelection => StartSelection(point, input, me),
             InputKind.Choice when point.Occasion == Occasion.CardReward => FindCardReward(point, input),
+            InputKind.Choice when point.Occasion == Occasion.Bundle => FindBundle(point, input),
             InputKind.RewardSelect when point.Occasion == Occasion.Rewards => FindReward(point, input),
             InputKind.RewardSkip when point.Occasion == Occasion.Rewards => Find(point, static b => b.Kind == BindingKind.LeaveRewards, "跳过这组奖励"),
             InputKind.Unsupported => throw Mismatch($"记录的下一个输入是{input.Describe()}，这个宿主构建还不会重走它；宿主此刻在场合 {point.Occasion} 的决策点上。"),
@@ -312,6 +313,18 @@ internal sealed class LockstepInputs(LockstepRecord record) : IDecisionSource
         return n < cards
             ? Find(point, b => b.Kind == BindingKind.PickRewardCard && b.Index == n, $"奖励里的第 {n} 张牌")
             : Find(point, b => b.Kind == BindingKind.PickRewardAlternative && b.Index == n - cards, $"奖励里的第 {n - cards} 个替代选项");
+    }
+
+    // 整包选牌的结果是所选那一包的下标。
+    private static int FindBundle(DecisionPoint point, RecordedInput input)
+    {
+        JsonObject result = input.Event["result"]!.AsObject();
+        if (result["indexes"] is not JsonArray { Count: 1 } indexes)
+        {
+            throw Mismatch($"{input.Describe()}不是整包选牌的单选结果。");
+        }
+        int n = indexes[0]!.GetValue<int>();
+        return Find(point, b => b.Kind == BindingKind.PickBundle && b.Index == n, $"第 {n} 包");
     }
 
     // 领的那一项在最近摆出的那组奖励里的位置：与摆出时的字段逐个相同（"已领走"除外）的那一项。

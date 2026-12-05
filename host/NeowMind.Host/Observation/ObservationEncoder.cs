@@ -335,6 +335,51 @@ internal sealed class ObservationEncoder(Vocabulary vocabulary)
     }
 
     /// <summary>
+    /// 整包选牌：几包牌里选一包，一包是一个选项、一个候选动作。包里的牌是这个选项的成员：
+    /// 公开状态相同的并成一条带张数，按只由公开状态算出的键排序；同一张卡可以分别出现在两包里。
+    /// 选项本身没有自己的编号（给 1，未知），哪一包靠它的成员分清。
+    /// </summary>
+    public void EncodeBundles(DecisionPoint point, RunState run, Player me, IReadOnlyList<IReadOnlyList<CardModel>> bundles)
+    {
+        Begin(point, Occasion.Bundle, run, me, selection: null);
+        point.Globals[GlobalField.SelectionSource] = Wire.UnknownId;
+        point.Globals[GlobalField.SelectionPurpose] = (int)SelectionPurpose.Obtain;
+        point.Globals[GlobalField.SelectionMin] = 1;
+        point.Globals[GlobalField.SelectionMax] = 1;
+        for (int i = 0; i < bundles.Count; i++)
+        {
+            EntityDraft option = new(EntityKind.Option, Wire.UnknownId, Zone.Offered);
+            SetNoCard(ref option);
+            SetNoOptionNumbers(ref option);
+            int optionIndex = point.Entities.Count;
+            point.Entities.Add(option);
+
+            _pileScratch.Clear();
+            foreach (CardModel card in bundles[i])
+            {
+                _pileScratch.Add((CardKey.Of(vocabulary, card, selectable: false, playedThisTurn: Wire.Absent), card));
+            }
+            _pileScratch.Sort(static (a, b) => a.Key.CompareTo(b.Key));
+            for (int j = 0; j < _pileScratch.Count;)
+            {
+                (CardKey key, CardModel first) = _pileScratch[j];
+                EntityDraft member = new(EntityKind.OptionMember, key.Card, Zone.Offered, owner: optionIndex, auxiliaryId: key.Enchantment);
+                SetCard(ref member, first);
+                int count = 0;
+                for (; j < _pileScratch.Count && _pileScratch[j].Key == key; j++)
+                {
+                    count++;
+                }
+                member.Values[EntityValue.MemberCount] = count;
+                point.Entities.Add(member);
+            }
+            point.Add(
+                new CandidateDraft(CandidateCategory.PickOption, optionIndex),
+                new Binding(BindingKind.PickBundle, $"bundle {i} [{string.Join(",", bundles[i].Select(static card => $"{card.Id}+{card.CurrentUpgradeLevel}"))}]", Index: i));
+        }
+    }
+
+    /// <summary>
     /// 一组奖励里还没拿的各项。选牌奖励在点开之前不显示是哪几张牌，这里也只给它的种类。
     /// </summary>
     public void EncodeRewards(DecisionPoint point, RunState run, Player me, RewardsSet set)

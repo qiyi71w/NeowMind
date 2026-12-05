@@ -66,6 +66,16 @@ internal static class Commands
                 {
                     Console.WriteLine(intervention);
                 }
+                Console.WriteLine($"换回实机分支的 {RealBranches.Applied.Count} 处：");
+                foreach (string branch in RealBranches.Applied)
+                {
+                    Console.WriteLine($"  {branch}");
+                }
+                Console.WriteLine($"换成宿主替身的界面入口 {ScreenStandIns.Applied.Count} 个：");
+                foreach (string screen in ScreenStandIns.Applied)
+                {
+                    Console.WriteLine($"  {screen}");
+                }
                 Console.WriteLine($"引擎函数表共 {EngineTable.SlotCount} 个入口，有真实现的 {EngineTable.ImplementedSlots.Count} 个：");
                 foreach (string slot in EngineTable.ImplementedSlots)
                 {
@@ -75,6 +85,13 @@ internal static class Commands
             }
             case "check-start":
                 return CheckStart(gameDir, arguments);
+            case "check-branch":
+            {
+                // 核对用：在布置好的局面里走到一处换回实机分支的地方，打印看得到的事实。布置的办法只在这个子命令里。
+                string site = arguments.Required("--site");
+                arguments.RequireAllUsed();
+                return RealBranchChecks.Run(gameDir, site);
+            }
             case "check-engine-fault":
             {
                 // 核对用：故意调一个宿主没有实现的、有返回值的引擎方法。进程应当在这里以错误退出，走不到下一行。
