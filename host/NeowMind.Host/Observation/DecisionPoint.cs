@@ -23,6 +23,7 @@ internal enum BindingKind
     Travel,
     TakeReward,
     LeaveRewards,
+    PickBundle,
 }
 
 /// <summary>

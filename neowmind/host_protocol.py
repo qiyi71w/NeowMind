@@ -15,7 +15,7 @@ from enum import IntEnum
 from pathlib import Path
 
 MAGIC = 0x484D574E
-FORMAT_VERSION = 2
+FORMAT_VERSION = 3
 
 GLOBAL_FIELD_COUNT = 40
 ENTITY_FIELD_COUNT = 20

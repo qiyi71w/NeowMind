@@ -10,7 +10,7 @@ public static class Wire
     public const uint Magic = 0x484D574E;
 
     /// <summary>格式版本。填进空位也加 1：同一局面的帧内容变了，旧的对局记录要用对应版本的宿主重走。</summary>
-    public const ushort FormatVersion = 2;
+    public const ushort FormatVersion = 3;
 
     /// <summary>消息头的字节数：魔数、格式版本、消息种类、载荷字节数、序号。</summary>
     public const int HeaderBytes = 16;
@@ -87,6 +87,9 @@ public enum Occasion
 
     /// <summary>一组奖励：一次拿一项，或者带着没拿的离开。</summary>
     Rewards = 6,
+
+    /// <summary>格式版本 3 追加：整包选牌，几包里选一包。每包是一个选项，包里的牌是它的选项成员。</summary>
+    Bundle = 7,
 }
 
 /// <summary>实体记录的种类。充能球、星、友方生物只占编号，本格式版本不写它们的编码。</summary>

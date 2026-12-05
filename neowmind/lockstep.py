@@ -103,11 +103,6 @@ ENVELOPE_EXCLUDED = {
     "run": "这次启动里的第几局（宿主一侧只有一局）",
 }
 MAP_OPTION_EXCLUDED = {"node": "地图界面上节点的类型，宿主没有界面"}
-HISTORY_STATS_EXCLUDED = {
-    "current_gold": "对局历史里离开这个地图点时的金币快照，只给对局历史界面和统计用，规则不读",
-    "current_hp": "对局历史里离开这个地图点时的生命快照，同上",
-    "max_hp": "对局历史里离开这个地图点时的最大生命快照，同上",
-}
 
 # 任何位置都不比的字段。
 DROPPED_KEYS = {"_previewValue": "数值变量的预览值：画牌面和说明文字时算的，只给文字格式化用，规则结算不读"}
@@ -660,18 +655,7 @@ def normalize(event: dict[str, Any], local: int | None) -> Any:
     if "point" in body:
         body["point"] = {**body["point"], "context": normalize_text(body["point"].get("context"))}
     if "run_save" in body:
-        run_save = {key: value for key, value in body["run_save"].items() if key not in RUN_SAVE_EXCLUDED}
-        if "map_point_history" in run_save:
-            run_save["map_point_history"] = [
-                [
-                    {**entry, "player_stats": [{k: v for k, v in stats.items() if k not in HISTORY_STATS_EXCLUDED} for stats in entry["player_stats"]]}
-                    if "player_stats" in entry
-                    else entry
-                    for entry in act
-                ]
-                for act in run_save["map_point_history"]
-            ]
-        body["run_save"] = run_save
+        body["run_save"] = {key: value for key, value in body["run_save"].items() if key not in RUN_SAVE_EXCLUDED}
     if "map_options" in body:
         body["map_options"] = [{k: v for k, v in option.items() if k not in MAP_OPTION_EXCLUDED} for option in body["map_options"]]
     return _scrub(body, local)

@@ -58,7 +58,10 @@ internal sealed class GameRuntime
         Interventions.Apply(gameDir, pack);
 
         // 发行版从不打开这个开关。它让规则跳过界面节点、资源加载和各种等待。
+        // 它还换掉了几处规则分支：这些地方换回实机那一支，要打开界面的由宿主替玩家回答。
         TestMode.IsOn = true;
+        RealBranches.Apply();
+        ScreenStandIns.Install();
 
         // 存档走宿主自己的内存存储；路径按"加载了 mod"的布局，与固定档案在实机一侧的文件布局相同。
         UserDataPathProvider.IsRunningModded = true;

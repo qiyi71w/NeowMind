@@ -53,8 +53,9 @@ internal sealed record RunResult(Outcome Outcome, byte[] Record, byte[]? Lockste
 /// <summary>
 /// 打一局：开局，在每个决策点编码、取一个动作、交给游戏执行，直到结局。
 /// 这个宿主构建覆盖到第一场战斗结束：Neow 的选项和它引出的选牌、地图上的第一步、第一场战斗。
+/// 游戏打开奖励界面和整包选牌的界面时（见 <see cref="ScreenStandIns" />），也由这一局替玩家回答。
 /// </summary>
-internal sealed class RunSession
+internal sealed class RunSession : IPlayerAtScreens
 {
     private readonly GameRuntime _runtime;
     private readonly MainLoop _loop;
@@ -132,10 +133,11 @@ internal sealed class RunSession
         RunManager manager = RunManager.Instance;
         CombatManager.Instance.CombatEnded += OnCombatEnded;
         CombatManager.Instance.CombatSetUp += OnCombatSetUp;
+        // 停下之后，游戏里已经打开、还在等玩家的界面（例如没领完的奖励）要由这一局给现成的答案才能结束，所以收尾完才撤下。
+        ScreenStandIns.Current = this;
         try
         {
             (_run, _me) = RunStarter.Start(_loop, header.Seed, header.Ascension, character);
-            RewardsSet.testSelector = OfferRewards;
             // 登记成"本地玩家的选择器"：游戏走的是实机上本地玩家选牌的那一支（领选择编号、通知选择开始和结束），
             // 只是不建界面、改问这里。登记成另一种选择器时游戏整个跳过这些步骤，选择编号就与实机不同了。
             using (CardSelectCmd.UseSelector(_selector, localOnly: true))
@@ -146,7 +148,6 @@ internal sealed class RunSession
         finally
         {
             _source.Stopped();
-            RewardsSet.testSelector = null;
             CombatManager.Instance.CombatEnded -= OnCombatEnded;
             CombatManager.Instance.CombatSetUp -= OnCombatSetUp;
             _encoder.StopWatching();
@@ -155,6 +156,7 @@ internal sealed class RunSession
                 manager.CleanUp();
             }
             _loop.Drain();
+            ScreenStandIns.Current = null;
         }
         _runtime.ThrowIfGameLoggedErrors("收尾");
         if (_vocabulary.UnknownLookups > 0)
@@ -305,7 +307,7 @@ internal sealed class RunSession
 
     /// <summary>
     /// 一步：装帧，截断前只有一个候选就自己走，否则问动作来源；记进对局记录。
-    /// 选牌、选牌奖励和一组奖励是游戏在自己的一次调用里面等答案的，所以这里出了错不能直接抛：
+    /// 选牌、选牌奖励、一组奖励和整包选牌是游戏在自己的一次调用里面等答案的，所以这里出了错不能直接抛：
     /// 记下来、给游戏一个现成的答案让那次调用返回，由最外层的循环再抛。触到步数上限时同样处理。
     /// 停下之后游戏里发生的事不进帧、对局记录和结局。
     /// </summary>
@@ -467,35 +469,62 @@ internal sealed class RunSession
     }
 
     /// <summary>
-    /// 游戏给出一组奖励时问的函数（测试开关下游戏不建奖励界面，改问这里）。
-    /// 与界面上一样：一次拿一项，拿完为止；允许跳过时可以带着没拿的离开。每次都等游戏空下来再问，和玩家在界面上点一样。
+    /// 游戏把一组奖励交给了奖励界面（实机分支，见 <see cref="ScreenStandIns" />）。游戏不等界面，交出奖励就去等这组奖励领完；
+    /// 这里像玩家在界面上那样一次领一项，领完为止，允许跳过时可以带着没拿的离开。每次都等游戏空下来再问。
+    /// 战斗和宝箱之后的奖励在界面上离开时点的是"继续"；这个构建在问到那一组之前就以覆盖终点结束了。
     /// </summary>
+    void IPlayerAtScreens.RewardsShown(RewardsSet set)
+    {
+        _ = OfferRewards(set);
+    }
+
     private async Task OfferRewards(RewardsSet set)
     {
         RewardsSetSynchronizer synchronizer = RunManager.Instance.RewardsSetSynchronizer;
-        while (!synchronizer.IsRewardsSetCompleted(set))
+        try
         {
-            await _loop.WhenIdle();
-            BeforeEncoding();
-            _encoder.EncodeRewards(_point, _run, _me, set);
-            Binding binding = Decide(_point);
-            if (binding.Kind != BindingKind.TakeReward || _failure != null || _outcome != null)
+            while (!synchronizer.IsRewardsSetCompleted(set))
             {
-                synchronizer.SkipLocalRewardsSet();
-                return;
-            }
-            // 选牌奖励在测试开关下只问"另一种"选择器（实机上它问奖励界面）。只在领这一项时登记，选择器被问到时就撤掉，
-            // 免得别的选牌也走那一支。
-            _cardRewardScope = binding.Reward is CardReward ? CardSelectCmd.PushSelector(_selector) : null;
-            try
-            {
-                await synchronizer.SelectLocalReward(binding.Reward!);
-            }
-            finally
-            {
-                EndCardRewardScope();
+                await _loop.WhenIdle();
+                BeforeEncoding();
+                _encoder.EncodeRewards(_point, _run, _me, set);
+                Binding binding = Decide(_point);
+                if (binding.Kind != BindingKind.TakeReward || _failure != null || _outcome != null)
+                {
+                    synchronizer.SkipLocalRewardsSet();
+                    return;
+                }
+                // 选牌奖励在测试开关下只问"另一种"选择器（实机上它问奖励界面）。只在领这一项时登记，选择器被问到时就撤掉，
+                // 免得别的选牌也走那一支。
+                _cardRewardScope = binding.Reward is CardReward ? CardSelectCmd.PushSelector(_selector) : null;
+                try
+                {
+                    await synchronizer.SelectLocalReward(binding.Reward!);
+                }
+                finally
+                {
+                    EndCardRewardScope();
+                }
             }
         }
+        catch (Exception e)
+        {
+            // 没有人等这个任务：游戏在等这组奖励领完。出了错先记下来，再让这组奖励结束，免得游戏一直等；由最外层的循环报出来。
+            Fail(e as HostFailure ?? new HostFailure(ExitCode.Unexpected, $"领奖励时游戏出错：{e}"));
+            if (!synchronizer.IsRewardsSetCompleted(set))
+            {
+                synchronizer.SkipLocalRewardsSet();
+            }
+        }
+    }
+
+    /// <summary>整包选牌的界面打开了（实机分支）：几包里选一包，和别的决策同一个入口。</summary>
+    async Task<int> IPlayerAtScreens.ChooseBundle(IReadOnlyList<IReadOnlyList<CardModel>> bundles)
+    {
+        await _loop.WhenIdle();
+        BeforeEncoding();
+        _encoder.EncodeBundles(_point, _run, _me, bundles);
+        return Decide(_point).Index;
     }
 
     private void EndCardRewardScope()
