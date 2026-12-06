@@ -95,6 +95,16 @@ public class ScenarioTests
     // ---------- 第一幕的房间和场合 ----------
 
     [Fact]
+    public void 开战时的效果打死了全部敌人_不等玩家的回合直接到战斗奖励()
+    {
+        JsonObject facts = Check("won-before-first-turn");
+
+        Assert.Equal("Rewards", facts["first_occasion"]!.GetValue<string>());
+        Assert.Equal(0, Int(facts["combat_frames"]));
+        Assert.Equal("step_limit", facts["end_reason"]!.GetValue<string>());
+    }
+
+    [Fact]
     public void 宝箱先开箱再拿一件遗物或者跳过_之后去地图_额度用完时箱子不开()
     {
         JsonObject facts = Check("treasure");

@@ -47,6 +47,7 @@ internal static class ScenarioChecks
         ["whole-run"] = scenario => WholeRun(scenario, ascension: 0),
         ["whole-run-a10"] = scenario => WholeRun(scenario, ascension: 10),
         ["crystal-sphere"] = CrystalSphereRuns,
+        ["won-before-first-turn"] = WonBeforeFirstTurn,
         ["treasure"] = Treasure,
         ["shop"] = Shop,
         ["rest-site"] = RestSiteOptions,
@@ -193,6 +194,23 @@ internal static class ScenarioChecks
         }
         facts.AddRange(run.Outcome!.Facts.Select(static fact => (-1, fact)));
         return facts;
+    }
+
+    // 开战时的效果打死了全部敌人：拿着 FestivePopper（第一回合开始时对全部敌人造成伤害）进普通战斗，敌人的生命压到 1。
+    // 战斗在玩家第一次能出牌之前就打赢了，也在游戏发进房间的通知之前；宿主不等玩家的回合，直接到战斗奖励。
+    private static JsonObject WonBeforeFirstTurn(Scenario scenario)
+    {
+        SubRun run = scenario.Play("popper", static (s, _) =>
+        {
+            Obtain<FestivePopper>(s);
+            Enter(s, RoomType.Monster);
+        }, [], stepLimit: 3, weakEnemies: true);
+        return new JsonObject
+        {
+            ["end_reason"] = RunRecord.EndReasonName(run.Outcome!.EndReason),
+            ["first_occasion"] = run.Frames[0].Occasion.ToString(),
+            ["combat_frames"] = run.Frames.Count(static frame => frame.Occasion == Occasion.Combat),
+        };
     }
 
     // 宝箱：一局拿箱里的遗物，一局跳过；再一局进房时步数额度已经用完，箱子不该被打开。

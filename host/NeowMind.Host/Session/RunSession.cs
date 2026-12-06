@@ -876,9 +876,11 @@ internal sealed class RunSession : IPlayerAtScreens
     }
 
     // 一个房间结束了：记下这一刻的整局状态摘要（游戏已经把它退出房间栈）。核对不上时这一局停下（重走时）。
+    // 上一场战斗的"已结束"在这里清掉（下一场战斗摆好时也清）：走进下一个战斗房间、战斗还没摆好时，要等到轮到玩家出牌。
     private void OnRoomExited()
     {
         ClearRoomState();
+        _combatEnded = false;
         RoomType exited = _rooms[^1];
         _rooms.RemoveAt(_rooms.Count - 1);
         if (_roomStates == null || Stopped)
@@ -895,10 +897,10 @@ internal sealed class RunSession : IPlayerAtScreens
         }
     }
 
-    // 进出房间时清掉只对当前房间有效的状态。上一场战斗的"已结束"也清掉：走进下一个战斗房间、战斗还没摆好时，要等到轮到玩家出牌。
+    // 进出房间时清掉只对当前房间有效的状态。战斗的"已结束"进房间时不清：游戏先摆好战斗、开战，再发进房间的通知，
+    // 开战时的效果打死了全部敌人时，战斗在这个通知之前就结束了。
     private void ClearRoomState()
     {
-        _combatEnded = false;
         _roomDone = false;
         _restChosen = false;
         _treasure = TreasureStage.Closed;
