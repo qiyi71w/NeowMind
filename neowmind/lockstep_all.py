@@ -19,7 +19,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 from neowmind import lockstep
 
@@ -414,15 +414,23 @@ def report(passed: dict[str, Any], outcomes: list[Compared]) -> str:
 OUT_OPTION = "--out"
 
 
+class _OutOnlyParser(argparse.ArgumentParser):
+    """只认 --out 的旁路解析器；解析不了时报 ValueError，不退出进程。"""
+
+    def error(self, message: str) -> NoReturn:
+        raise ValueError(message)
+
+
 def requested_outs(argv: list[str]) -> list[Path]:
-    """命令里明确写出的每个 --out 路径（`--out 路径` 或 `--out=路径`），不管别的参数写没写对。"""
-    outs = []
-    for index, token in enumerate(argv):
-        if token == OUT_OPTION and index + 1 < len(argv) and not argv[index + 1].startswith("-"):
-            outs.append(Path(argv[index + 1]))
-        elif token.startswith(OUT_OPTION + "="):
-            outs.append(Path(token.removeprefix(OUT_OPTION + "=")))
-    return outs
+    """命令里明确写出的每个 --out 路径，按命令行解析的同一套规则认（不认缩写、`--` 之后的不算、以 - 开头的值照同样的规矩），
+    不管别的参数写没写对。"""
+    parser = _OutOnlyParser(add_help=False, allow_abbrev=False)
+    parser.add_argument(OUT_OPTION, nargs="?", action="append", default=[])
+    try:
+        known, _ = parser.parse_known_args(argv)
+    except ValueError:
+        return []
+    return [Path(value) for value in known.out if value]
 
 
 def clear_old_pass_record(out: Path) -> str | None:
@@ -447,6 +455,17 @@ def clear_old_pass_record(out: Path) -> str | None:
     return None
 
 
+def clear_old_pass_records(outs: list[Path]) -> bool:
+    """清掉每个 --out 处旧的通过记录；有一处不动或删不掉时报出理由，返回 False。"""
+    cleared = True
+    for out in outs:
+        reason = clear_old_pass_record(out)
+        if reason is not None:
+            print(f"拒绝比：{reason}", file=sys.stderr)
+            cleared = False
+    return cleared
+
+
 def capture_name(index: int, role: str) -> str:
     """第 index 份记录（从 0 数）的宿主一侧比对输入的文件名。"""
     return f"{index:02d}-{role}.host.jsonl"
@@ -461,20 +480,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--trial", type=Path, nargs="+", required=True, help="保留下来的试录（记录 mod 的输出目录），只比到第一场战斗结束")
     parser.add_argument(OUT_OPTION, type=Path, required=True, help="通过记录（JSON）；那里原有的通过记录开始重比时就删掉")
     parser.add_argument("--keep-captures", type=Path, help="把每份记录的宿主一侧比对输入存到这个目录")
-    # 旧的通过记录先删掉，命令写错、缺参数而拒绝比时也一样（命令里明确写出的每个 --out）：这次没有全部通过时，
-    # 这个位置上不留通过记录。只是看帮助时不动。
+    # 旧的通过记录先删掉（命令里明确写出的每个 --out），命令写错、缺参数而拒绝比时也一样：这次没有全部通过时，
+    # 这些位置上不留通过记录。只是看帮助时不动。
+    outs = requested_outs(argv)
     try:
         args = parser.parse_args(argv)
     except SystemExit as refused:
         if refused.code != 0:
-            for out in requested_outs(argv):
-                reason = clear_old_pass_record(out)
-                if reason is not None:
-                    print(f"拒绝比：{reason}", file=sys.stderr)
+            clear_old_pass_records(outs)
         raise
-    reason = clear_old_pass_record(args.out)
-    if reason is not None:
-        print(f"拒绝比：{reason}", file=sys.stderr)
+    if not clear_old_pass_records(outs):
         return 2
     inputs = [(TRIAL, path) for path in args.trial] + [(FORMAL, path) for path in args.formal]
     if args.keep_captures is not None and args.out.resolve() in {(args.keep_captures / capture_name(index, role)).resolve() for index, (role, _) in enumerate(inputs)}:
@@ -538,8 +553,17 @@ def main(argv: list[str] | None = None) -> int:
         "formal_rooms": rooms_total(formal),
         "coverage": coverage_of(outcomes),
     }
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text(json.dumps(passed, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    # 只新建：开始时已经清掉旧的通过记录，这时那里有了东西（例如大小写不同、同一个落盘文件的一份比对输入）就不覆盖它。
+    try:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        with args.out.open("x", encoding="utf-8") as written:
+            written.write(json.dumps(passed, ensure_ascii=False, indent=2) + "\n")
+    except FileExistsError:
+        print(f"拒绝比：{args.out} 处已有别的东西（开始重比时还没有）；不覆盖它，通过记录没写。", file=sys.stderr)
+        return 2
+    except OSError as error:
+        print(f"拒绝比：通过记录写不进 {args.out}：{error}", file=sys.stderr)
+        return 2
     print(report(passed, outcomes), end="")
     met = passed["hard_floor"]["met"]
     print(f"全部通过；硬下限{'达到' if met else '没达到'}；通过记录写在 {args.out}。", file=sys.stderr)

@@ -186,7 +186,7 @@ def test_the_same_record_given_twice_is_refused(tmp_path: Path) -> None:
         assert not out.exists()
 
 
-def test_a_refused_command_line_leaves_no_pass_record_behind(tmp_path: Path) -> None:
+def test_a_refused_command_line_leaves_no_pass_record_behind(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     formal = store(tmp_path / "formal-01" / "record", make_events([(0, "monster", "CombatRoom")]))
     host = fake_host(tmp_path)
     out = run(tmp_path, host, [formal])[1]
@@ -211,6 +211,22 @@ def test_a_refused_command_line_leaves_no_pass_record_behind(tmp_path: Path) -> 
         lockstep_all.main(["--help", "--out", str(out)])
     assert helped.value.code == 0
     assert out.read_text(encoding="utf-8") == stale
+    # 以 - 开头的值照命令行的规矩算 --out 的路径；`--` 之后的不是 --out。
+    monkeypatch.chdir(tmp_path)
+    dash, archive = Path("-1"), tmp_path / "archive.json"
+    for path in (dash, archive):
+        path.write_text(stale, encoding="utf-8")
+    with pytest.raises(SystemExit) as refused:
+        lockstep_all.main([*given, "--out", "-1", "--", "--out", str(archive)])
+    assert refused.value.code == 2
+    assert not dash.exists()
+    assert archive.read_text(encoding="utf-8") == stale
+    # 命令写对了、之后因为记录不在而拒绝比：写出的每个 --out 处都不留旧的通过记录。
+    first, second = tmp_path / "a.json", tmp_path / "b.json"
+    for path in (first, second):
+        path.write_text(stale, encoding="utf-8")
+    assert lockstep_all.main(["--host", str(host), "--formal", str(tmp_path / "missing"), "--trial", trial, "--out", str(first), "--out", str(second)]) == 2
+    assert not first.exists() and not second.exists()
 
 
 def what_is_at(path: Path) -> tuple[int, Any] | None:
@@ -267,6 +283,19 @@ def test_out_cannot_be_a_capture_the_run_keeps(tmp_path: Path) -> None:
 
     assert code == 2
     assert not out.exists()
+
+
+def test_the_pass_record_is_created_never_overwritten(tmp_path: Path) -> None:
+    # captures 还不存在：开始时 captures/../notes.json 处看不到东西；重比中建了 captures，写通过记录时那里是使用者的 notes.json。
+    formal = store(tmp_path / "formal-01" / "record", make_events([(0, "monster", "CombatRoom")]))
+    notes = tmp_path / "notes.json"
+    notes.write_bytes(b"my notes")
+    captures = tmp_path / "captures"
+
+    code = lockstep_all.main(["--host", str(fake_host(tmp_path)), "--formal", str(formal), "--trial", str(a_trial(tmp_path)), "--out", str(captures / ".." / "notes.json"), "--keep-captures", str(captures)])
+
+    assert code == 2
+    assert notes.read_bytes() == b"my notes"
 
 
 @pytest.mark.parametrize("stream", [None, b"not gzip", gzip.compress(b'{"seq": 0, "kind": "launch"}\n{"seq": 1,\n')], ids=["missing", "not-gzip", "line-not-json"])
