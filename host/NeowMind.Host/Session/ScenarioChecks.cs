@@ -46,6 +46,7 @@ internal static class ScenarioChecks
         ["rest-site"] = RestSiteOptions,
         ["potions"] = Potions,
         ["discard-costs"] = DiscardCosts,
+        ["draw-pile-twins"] = DrawPileTwins,
         ["bundle-groups"] = BundleGroups,
         ["capacity-fits"] = CapacityFits,
         ["capacity-truncates"] = CapacityTruncates,
@@ -156,23 +157,27 @@ internal static class ScenarioChecks
         };
     }
 
-    // 休息点的各个选项：原版有的两项，加上遗物和牌带来的六项（联机才有的修补除外），每项一局。
+    // 休息点的各种选项：种类从本机生成的词表里取（联机才有的修补除外），每种一局。原版就有的休息、升级不用布置，
+    // 其余的靠遗物或牌带出来，布置写在下面；词表里多出一种没有布置的，它不会出现，核对就会失败。
     private static JsonObject RestSiteOptions(Scenario scenario)
     {
-        (string Option, Action<RunSession> Setup)[] options =
-        [
-            ("HEAL", static _ => { }),
-            ("SMITH", static _ => { }),
-            ("LIFT", static s => Obtain<Girya>(s)),
-            ("COOK", static s => Obtain<MeatCleaver>(s)),
-            ("DIG", static s => Obtain<Shovel>(s)),
-            ("KINDLE", static s => Obtain<PumpkinCandle>(s)),
-            ("CLONE", static s => Obtain<PaelsGrowth>(s)),
-            ("HATCH", static s => s.RunGame(CardPileCmd.Add(s.CurrentRun.CreateCard<ByrdonisEgg>(s.Me), PileType.Deck), "牌组里放一张拜多尼斯蛋")),
-        ];
-        JsonObject facts = [];
-        foreach ((string option, Action<RunSession> setup) in options)
+        Dictionary<string, Action<RunSession>> setups = new(StringComparer.Ordinal)
         {
+            [nameof(LiftRestSiteOption)] = static s => Obtain<Girya>(s),
+            [nameof(CookRestSiteOption)] = static s => Obtain<MeatCleaver>(s),
+            [nameof(DigRestSiteOption)] = static s => Obtain<Shovel>(s),
+            [nameof(KindleRestSiteOption)] = static s => Obtain<PumpkinCandle>(s),
+            [nameof(CloneRestSiteOption)] = static s => Obtain<PaelsGrowth>(s),
+            [nameof(HatchRestSiteOption)] = static s => s.RunGame(CardPileCmd.Add(s.CurrentRun.CreateCard<ByrdonisEgg>(s.Me), PileType.Deck), "牌组里放一张拜多尼斯蛋"),
+        };
+        JsonObject facts = [];
+        foreach (string kind in scenario.Vocabulary.SubclassNames<RestSiteOption>())
+        {
+            if (kind == nameof(MendRestSiteOption))
+            {
+                continue;
+            }
+            Action<RunSession> setup = setups.GetValueOrDefault(kind, static _ => { });
             // 游戏自己报出每次点选项的结果：做成了没有。
             List<string> succeeded = [];
             void Note(RestSiteOption chosen, bool success, ulong player)
@@ -183,19 +188,21 @@ internal static class ScenarioChecks
                 }
             }
             RestSiteSynchronizer? synchronizer = null;
-            SubRun run = scenario.Play(option, (s, _) =>
+            SubRun run = scenario.Play(kind, (s, _) =>
             {
                 setup(s);
                 synchronizer = RunManager.Instance.RestSiteSynchronizer;
                 synchronizer.AfterPlayerOptionChosen += Note;
                 Enter(s, RoomType.RestSite);
-            }, [Label($"rest_option {option}")], stepLimit: 8, avoid: Label("cancel"));
+            }, [binding => binding.RestOption?.GetType().Name == kind], stepLimit: 8, avoid: Label("cancel"));
             synchronizer!.AfterPlayerOptionChosen -= Note;
             SeenFrame frame = run.Frames.First(static frame => frame.Occasion == Occasion.RestSite);
-            facts[option] = new JsonObject
+            Binding chosen = frame.Bindings[frame.Chosen];
+            facts[kind] = new JsonObject
             {
                 ["offered"] = Labels(frame),
-                ["chosen"] = frame.Bindings[frame.Chosen].Label,
+                ["chosen"] = chosen.Label,
+                ["chosen_kind"] = chosen.RestOption?.GetType().Name,
                 ["succeeded"] = new JsonArray(succeeded.Select(static id => (JsonNode)id).ToArray()),
                 ["then"] = new JsonArray(run.Frames.SkipWhile(f => f != frame).Skip(1).Select(static f => (JsonNode)$"{f.Occasion} {f.Bindings[f.Chosen].Label}").ToArray()),
             };
@@ -299,6 +306,60 @@ internal static class ScenarioChecks
             ["permuted_draw_order_differs"] = !cheapPair.DrawOrder.SequenceEqual(permutedPair.DrawOrder),
             ["permuted_frame_identical"] = selection.Frame.AsSpan().SequenceEqual(permutedSelection.Frame),
             ["permuted_candidate_order_identical"] = selection.Kept.Select(k => selection.Bindings[k].Label).SequenceEqual(permutedSelection.Kept.Select(k => permutedSelection.Bindings[k].Label)),
+        };
+    }
+
+    // 第一行的抽牌堆一侧：抽牌堆里两张同样的牌（同一张卡，本场都没改过），手里放一张从抽牌堆选一张攻击牌进手牌的牌，打出它，
+    // 选第一个指向这两张的候选动作。两局只对调这两张在隐藏的抽牌顺序里的先后。
+    private static JsonObject DrawPileTwins(Scenario scenario)
+    {
+        (SubRun Run, Twins Twins) Pick(string label, bool firstOnTop)
+        {
+            Twins twins = new();
+            SubRun run = scenario.Play(label, (s, _) =>
+            {
+                Enter(s, RoomType.Monster);
+                s.Settle();
+                CombatState combat = CombatManager.Instance.DebugOnlyGetState()!;
+                s.RunGame(CardPileCmd.Add(combat.CreateCard<SecretWeapon>(s.Me), PileType.Hand), "手里放一张秘密武器");
+                twins.First = combat.CreateCard<PerfectedStrike>(s.Me);
+                twins.Second = combat.CreateCard<PerfectedStrike>(s.Me);
+                s.RunGame(CardPileCmd.Add(twins.First, PileType.Draw), "抽牌堆底放一张");
+                s.RunGame(CardPileCmd.Add(twins.Second, PileType.Draw), "抽牌堆底再放一张同样的");
+                // 两张都挪到堆顶，后挪的在最上面：两局只有这两张的先后不同，堆里别的牌和它们的顺序都一样。
+                CardPile draw = s.Me.PlayerCombatState!.DrawPile;
+                draw.MoveToTopInternal(firstOnTop ? twins.Second : twins.First);
+                draw.MoveToTopInternal(firstOnTop ? twins.First : twins.Second);
+                twins.OnTop = twins.Name(draw.Cards[0]);
+            }, [static binding => binding.Kind == BindingKind.PlayCard && binding.Card is SecretWeapon, binding => binding.Kind == BindingKind.PickCard && twins.Name(binding.Card) != null], stepLimit: 2);
+            return (run, twins);
+        }
+
+        (SubRun firstRun, Twins firstTwins) = Pick("first-on-top", firstOnTop: true);
+        (SubRun secondRun, Twins secondTwins) = Pick("second-on-top", firstOnTop: false);
+        SeenFrame firstSelection = firstRun.Frames.Single(static frame => frame.Occasion == Occasion.CardSelection);
+        SeenFrame secondSelection = secondRun.Frames.Single(static frame => frame.Occasion == Occasion.CardSelection);
+        return new JsonObject
+        {
+            ["first_on_top"] = TwinFacts(firstRun, firstTwins, firstSelection),
+            ["second_on_top"] = TwinFacts(secondRun, secondTwins, secondSelection),
+            ["frame_identical"] = firstSelection.Frame.AsSpan().SequenceEqual(secondSelection.Frame),
+            ["candidate_order_identical"] = firstSelection.Kept.Select(k => firstSelection.Bindings[k].Label).SequenceEqual(secondSelection.Kept.Select(k => secondSelection.Bindings[k].Label)),
+        };
+    }
+
+    // 一局里指向那两张的候选动作：指向几条记录、按候选动作的先后各绑哪一张；选的是哪张，进了手牌的是哪张。
+    private static JsonObject TwinFacts(SubRun run, Twins twins, SeenFrame selection)
+    {
+        int[] kept = selection.Kept.Where(k => twins.Name(selection.Bindings[k].Card) != null).ToArray();
+        CardModel? inHand = run.Me.PlayerCombatState!.Hand.Cards.FirstOrDefault(card => twins.Name(card) != null);
+        return new JsonObject
+        {
+            ["on_top"] = twins.OnTop,
+            ["records"] = kept.Select(k => selection.Candidates[k].First).Distinct().Count(),
+            ["bound"] = new JsonArray(kept.Select(k => (JsonNode)twins.Name(selection.Bindings[k].Card)!).ToArray()),
+            ["chosen"] = twins.Name(selection.Bindings[selection.Chosen].Card),
+            ["in_hand"] = inHand == null ? null : twins.Name(inHand),
         };
     }
 
@@ -806,6 +867,18 @@ internal static class ScenarioChecks
         public CardModel Dear { get; set; } = null!;
 
         public List<string> DrawOrder { get; set; } = [];
+    }
+
+    private sealed class Twins
+    {
+        public CardModel First { get; set; } = null!;
+
+        public CardModel Second { get; set; } = null!;
+
+        /// <summary>布置完时抽牌堆顶是哪一张。</summary>
+        public string? OnTop { get; set; }
+
+        public string? Name(CardModel? card) => card == null ? null : card == First ? "first" : card == Second ? "second" : null;
     }
 
     private sealed class BundleOutcome

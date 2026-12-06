@@ -36,6 +36,11 @@ internal sealed class ObservationEncoder(Vocabulary vocabulary)
     private static readonly AccessTools.FieldRef<SpecialCardReward, CardModel?> SpecialCard =
         AccessTools.FieldRefAccess<SpecialCardReward, CardModel?>("_card");
 
+    // 这场战斗建出的全部牌，按建出的先后（开战时按牌组的先后复制进来，在洗牌之前；之后按生成的先后）：游戏没有公开的读法。
+    // 只用来给公开状态相同的几张定绑定的先后，不进帧。
+    private static readonly AccessTools.FieldRef<CombatState, List<CardModel>> CombatCards =
+        AccessTools.FieldRefAccess<CombatState, List<CardModel>>("_allCards");
+
     // 有记录的生物和它的记录下标，按记录的先后：玩家，然后是活着的敌人。
     private readonly List<(Creature Creature, int Entity)> _creatures = [];
     private readonly Dictionary<CardModel, int> _cardIndex = [];
@@ -45,6 +50,7 @@ internal sealed class ObservationEncoder(Vocabulary vocabulary)
     private readonly Dictionary<CardModel, int> _lastPlayThisTurn = [];
     private readonly Dictionary<Creature, int> _attackedThisTurn = [];
     private readonly List<(CardKey Key, CardModel Card)> _pileScratch = [];
+    private readonly List<(int Entity, int Created, CardModel Card)> _pickScratch = [];
     private readonly Dictionary<MapPoint, int> _mapPointIndex = [];
 
     // 跟踪从抽牌堆出来的牌（见 WatchCombat）。_ambiguous 是玩家分不清"本回合打出过没有"的牌，
@@ -289,21 +295,25 @@ internal sealed class ObservationEncoder(Vocabulary vocabulary)
 
         // 游戏让玩家分别点的每一张各出一个候选，绑定到它自己的那张；公开状态相同、并在一条牌堆记录里的几张
         // 指向同一条记录，帧里不给它们造出区别。
-        // 候选按所指记录的下标排，指向同一条记录的保持游戏给的先后：抽牌堆的可选牌是按堆里的顺序稳定排序的。
-        int first = point.Candidates.Count;
+        // 候选按所指记录的下标排。指向同一条记录的几张不沿用游戏给的先后（抽牌堆的可选牌是按堆里的顺序稳定排序的），
+        // 按与堆里顺序无关的先后排：战斗中是这场战斗建出它们的先后，不在战斗中是牌组里的先后。
+        IReadOnlyList<CardModel> created = CurrentCombat() is { } combat ? CombatCards(combat) : me.Deck.Cards;
+        _pickScratch.Clear();
         foreach (CardModel card in selection.Options)
         {
-            int entity = _cardIndex[card];
-            if (selection.Picked.Contains(card))
+            if (!selection.Picked.Contains(card))
             {
-                continue;
+                _pickScratch.Add((_cardIndex[card], IndexOf(created, card), card));
             }
+        }
+        _pickScratch.Sort(static (a, b) => a.Entity != b.Entity ? a.Entity.CompareTo(b.Entity) : a.Created.CompareTo(b.Created));
+        foreach ((int entity, _, CardModel card) in _pickScratch)
+        {
             EntityDraft record = point.Entities[entity];
             point.Add(
                 new CandidateDraft(CandidateCategory.PickCard, entity),
                 new Binding(BindingKind.PickCard, $"pick {card.Id}+{card.CurrentUpgradeLevel} {record.Zone}#{entity}", Card: card));
         }
-        SortByFirstPointer(point, first);
     }
 
     /// <summary>选牌奖励：选一张，或选一个替代选项（跳过等）。</summary>
@@ -1050,25 +1060,16 @@ internal sealed class ObservationEncoder(Vocabulary vocabulary)
         return $"{creature.Monster.Id}[{position}]";
     }
 
-    // 稳定排序：第一个指针相同的候选保持原来的先后。
-    private static void SortByFirstPointer(DecisionPoint point, int start)
+    private static int IndexOf(IReadOnlyList<CardModel> cards, CardModel card)
     {
-        int count = point.Candidates.Count - start;
-        if (count < 2)
+        for (int i = 0; i < cards.Count; i++)
         {
-            return;
+            if (ReferenceEquals(cards[i], card))
+            {
+                return i;
+            }
         }
-        (CandidateDraft Candidate, Binding Binding, int Order)[] sorted = new (CandidateDraft, Binding, int)[count];
-        for (int i = 0; i < count; i++)
-        {
-            sorted[i] = (point.Candidates[start + i], point.Bindings[start + i], i);
-        }
-        Array.Sort(sorted, static (a, b) => a.Candidate.First != b.Candidate.First ? a.Candidate.First.CompareTo(b.Candidate.First) : a.Order.CompareTo(b.Order));
-        for (int i = 0; i < count; i++)
-        {
-            point.Candidates[start + i] = sorted[i].Candidate;
-            point.Bindings[start + i] = sorted[i].Binding;
-        }
+        return -1;
     }
 
     /// <summary>牌堆记录的分组键，也是排序键。</summary>

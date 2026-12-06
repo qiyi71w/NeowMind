@@ -40,8 +40,11 @@ OCCASIONS = (
     "boss_won",
 )
 
-# 休息点原版会给的各个选项（联机才有的 MEND 除外）。
-REST_OPTIONS = ("HEAL", "SMITH", "LIFT", "COOK", "DIG", "KINDLE", "CLONE", "HATCH")
+# 词表里休息点选项的种类按类名登记（``enum:RestSiteOption.<类名>``）；类名去掉这个后缀、转成大写，就是走向文件里的选项编号。
+_REST_KIND_PREFIX = "enum:RestSiteOption."
+_REST_KIND_SUFFIX = "RestSiteOption"
+# 联机才有的休息点选项：宿主只打单人局，走不到。
+_MULTIPLAYER_REST_OPTIONS = frozenset({"MEND"})
 
 _COMBAT_ROOMS = {"Monster", "Elite", "Boss"}
 _NESTED_OCCASIONS = {"CardSelection", "Bundle", "CardReward", "Rewards"}
@@ -132,21 +135,38 @@ def count_traces(paths: Iterable[Path]) -> Counter[str]:
     return total
 
 
-def missing(counts: Counter[str]) -> list[str]:
-    """清单里一次也没走到的项。"""
-    required = [f"room:{room}" for room in ROOMS] + list(OCCASIONS) + [f"rest:{option}" for option in REST_OPTIONS]
+def rest_options(vocabulary_lines: Iterable[str]) -> list[str]:
+    """休息点各选项的编号：从本机生成的词表（``write-tables`` 写的 ``vocabulary.txt``）里取，联机才有的除外。"""
+    options = []
+    for line in vocabulary_lines:
+        if line.startswith(_REST_KIND_PREFIX):
+            option = line.removeprefix(_REST_KIND_PREFIX).removesuffix(_REST_KIND_SUFFIX).upper()
+            if option not in _MULTIPLAYER_REST_OPTIONS:
+                options.append(option)
+    return options
+
+
+def missing(counts: Counter[str], rest_option_ids: Iterable[str]) -> list[str]:
+    """清单里一次也没走到的项。``rest_option_ids`` 是休息点各选项的编号（见 ``rest_options``）。"""
+    required = [f"room:{room}" for room in ROOMS] + list(OCCASIONS) + [f"rest:{option}" for option in rest_option_ids]
     return [item for item in required if counts[item] == 0]
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="统计宿主走向文件里每种房间和决策场合走到的次数")
+    parser.add_argument(
+        "--vocabulary", type=Path, required=True, help="neowmind-host write-tables 写的 vocabulary.txt，休息点有哪些选项从这里取"
+    )
     parser.add_argument("trace_dirs", nargs="+", type=Path, help="放走向文件（*.trace）的目录，或者单个走向文件")
     arguments = parser.parse_args(argv)
+    options = rest_options(arguments.vocabulary.read_text(encoding="utf-8").splitlines())
+    if not options:
+        parser.error(f"{arguments.vocabulary} 里没有休息点选项，不是 write-tables 写的词表")
     paths: list[Path] = []
     for entry in arguments.trace_dirs:
         paths.extend(sorted(entry.glob("*.trace")) if entry.is_dir() else [entry])
     counts = count_traces(paths)
-    print(json.dumps({"runs": len(paths), "counts": dict(sorted(counts.items())), "missing": missing(counts)}, ensure_ascii=False, indent=1))
+    print(json.dumps({"runs": len(paths), "counts": dict(sorted(counts.items())), "missing": missing(counts, options)}, ensure_ascii=False, indent=1))
     return 0
 
 

@@ -1,4 +1,4 @@
-from neowmind.act_one_coverage import count_trace, missing
+from neowmind.act_one_coverage import count_trace, missing, rest_options
 
 TRACE = """\
 step 0 Event EventOption choice option NEOW.pages.INITIAL.options.NEW_LEAF
@@ -22,6 +22,14 @@ step 13 Shop Map auto travel 3,4
 room RestSite RestSite depth 1 act 0 floor 4
 step 14 RestSite RestSite choice rest_option SMITH
 end Death act 0 floor 4
+"""
+
+VOCABULARY = """\
+enum:RestSiteOption.HealRestSiteOption
+enum:RestSiteOption.MendRestSiteOption
+enum:RestSiteOption.SmithRestSiteOption
+enum:RewardType.Gold
+model:CARD.STRIKE_IRONCLAD
 """
 
 
@@ -63,10 +71,15 @@ end StepLimit act 0 floor 3
     assert (counts["discard_potion"], counts["use_potion"], counts["card_pick"]) == (1, 1, 1)
 
 
+def test_rest_options_come_from_the_vocabulary_without_the_multiplayer_one():
+    # 类名去掉后缀、转成大写就是走向文件里的选项编号；联机才有的 MEND 不算。
+    assert rest_options(VOCABULARY.splitlines()) == ["HEAL", "SMITH"]
+
+
 def test_missing_lists_every_item_never_reached():
     counts = count_trace(TRACE.splitlines())
 
-    gaps = missing(counts)
+    gaps = missing(counts, rest_options(VOCABULARY.splitlines()))
 
     assert "room:Boss" in gaps and "boss_won" in gaps and "rest:HEAL" in gaps
     assert "room:Shop" not in gaps and "potion_replace" not in gaps and "rest:SMITH" not in gaps

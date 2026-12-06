@@ -186,6 +186,14 @@ internal sealed class Vocabulary
         return Lookup(1, $"{typeof(TBase).Name}.{instance.GetType().Name}");
     }
 
+    /// <summary>按类名登记的种类里 <typeparamref name="TBase" /> 下面的各个类名，按名字的序数排。</summary>
+    public IEnumerable<string> SubclassNames<TBase>()
+        where TBase : class
+    {
+        string prefix = typeof(TBase).Name + ".";
+        return _ids[1].Keys.Where(name => name.StartsWith(prefix, StringComparison.Ordinal)).Select(name => name[prefix.Length..]).Order(StringComparer.Ordinal);
+    }
+
     public int EventOption(string textKey) => Lookup(2, textKey);
 
     public int MonsterMove(ModelId monster, string stateId)

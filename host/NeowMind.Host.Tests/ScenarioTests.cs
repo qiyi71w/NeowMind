@@ -83,14 +83,18 @@ public class ScenarioTests
     {
         JsonObject facts = Check("rest-site");
 
-        foreach (string option in (string[])["HEAL", "SMITH", "LIFT", "COOK", "DIG", "KINDLE", "CLONE", "HATCH"])
+        // 种类从本机生成的词表里取（联机才有的除外）：原版的两种之外，还有靠遗物和牌带出来的。
+        Assert.True(facts.Count > 2, facts.ToJsonString());
+        foreach ((string kind, JsonNode? option) in facts)
         {
-            Assert.Contains($"rest_option {option}", Strings(facts[option]!["offered"]));
-            Assert.Equal($"rest_option {option}", facts[option]!["chosen"]!.GetValue<string>());
-            Assert.Contains(option, Strings(facts[option]!["succeeded"]));
+            string chosen = option!["chosen"]!.GetValue<string>();
+            Assert.Equal(kind, option["chosen_kind"]?.GetValue<string>());
+            Assert.Contains(chosen, Strings(option["offered"]));
+            Assert.StartsWith("rest_option ", chosen, StringComparison.Ordinal);
+            Assert.Contains(chosen["rest_option ".Length..], Strings(option["succeeded"]));
         }
         // 锻造要选一张牌。
-        Assert.StartsWith("CardSelection pick ", Strings(facts["SMITH"]!["then"])[0], StringComparison.Ordinal);
+        Assert.StartsWith("CardSelection pick ", Strings(facts["SmithRestSiteOption"]!["then"])[0], StringComparison.Ordinal);
     }
 
     [Fact]
@@ -143,6 +147,28 @@ public class ScenarioTests
         Assert.True(Bool(facts["permuted_draw_order_differs"]));
         Assert.True(Bool(facts["permuted_frame_identical"]));
         Assert.True(Bool(facts["permuted_candidate_order_identical"]));
+    }
+
+    [Fact]
+    public void 第一行_抽牌堆里两张同样的牌只对调隐藏的先后_帧和候选顺序不变_每个候选绑的还是同一张()
+    {
+        JsonObject facts = Check("draw-pile-twins");
+
+        JsonNode firstOnTop = facts["first_on_top"]!;
+        JsonNode secondOnTop = facts["second_on_top"]!;
+        Assert.Equal(("first", "second"), (firstOnTop["on_top"]!.GetValue<string>(), secondOnTop["on_top"]!.GetValue<string>()));
+        Assert.True(Bool(facts["frame_identical"]));
+        Assert.True(Bool(facts["candidate_order_identical"]));
+        foreach (JsonNode run in (JsonNode[])[firstOnTop, secondOnTop])
+        {
+            // 两张并在一条牌堆记录里，各有一个候选动作；选的那个绑的哪张，进手牌的就是哪张。
+            Assert.Equal(1, Int(run["records"]));
+            Assert.Equal(["first", "second"], Strings(run["bound"]).Order().ToArray());
+            Assert.Equal(run["chosen"]!.GetValue<string>(), run["in_hand"]!.GetValue<string>());
+        }
+        // 第几个候选动作绑哪一张不随堆里的先后变：两局都选第一个，拿到的是同一张。
+        Assert.Equal(Strings(firstOnTop["bound"]), Strings(secondOnTop["bound"]));
+        Assert.Equal(firstOnTop["chosen"]!.GetValue<string>(), secondOnTop["chosen"]!.GetValue<string>());
     }
 
     [Fact]
