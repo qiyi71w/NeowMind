@@ -505,8 +505,11 @@ def main(argv: list[str] | None = None) -> int:
         with written:
             written.write(json.dumps(passed, ensure_ascii=False, indent=2) + "\n")
     except OSError as error:
-        args.out.unlink(missing_ok=True)
         print(f"拒绝比：通过记录写不进 {args.out}：{error}", file=sys.stderr)
+        try:
+            args.out.unlink(missing_ok=True)
+        except OSError as cleanup:
+            print(f"刚建的 {args.out} 也删不掉，里面不是完整的通过记录：{cleanup}", file=sys.stderr)
         return 2
     print(report(passed, outcomes), end="")
     met = passed["hard_floor"]["met"]

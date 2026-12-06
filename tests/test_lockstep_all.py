@@ -276,10 +276,8 @@ def test_the_pass_record_is_created_never_overwritten(tmp_path: Path) -> None:
     assert notes.read_bytes() == b"my notes"
 
 
-def test_a_write_that_fails_leaves_nothing_at_out(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    # 磁盘满：新建了通过记录、往里写时出错。那里不留半截，空间够了以后同一个 --out 照样能写。
-    formal = store(tmp_path / "formal-01" / "record", make_events([(0, "monster", "CombatRoom")]))
-    host = fake_host(tmp_path)
+def fail_writing_the_pass_record(monkeypatch: pytest.MonkeyPatch) -> None:
+    """磁盘满：新建通过记录（独占创建）照常成功，往里写时出错。"""
     opening = Path.open
 
     class DiskFull:
@@ -300,11 +298,31 @@ def test_a_write_that_fails_leaves_nothing_at_out(tmp_path: Path, monkeypatch: p
         return DiskFull(file) if mode == "x" else file
 
     monkeypatch.setattr(Path, "open", open_on_full_disk)
+
+
+def test_a_write_that_fails_leaves_nothing_at_out(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # 写时出错：那里不留半截，空间够了以后同一个 --out 照样能写。
+    formal = store(tmp_path / "formal-01" / "record", make_events([(0, "monster", "CombatRoom")]))
+    host = fake_host(tmp_path)
+    fail_writing_the_pass_record(monkeypatch)
     code, out = run(tmp_path, host, [formal])
     assert (code, out.exists()) == (2, False)
 
     monkeypatch.undo()
     assert run(tmp_path, host, [formal])[0] == lockstep_all.EXIT_FLOOR_NOT_MET
+
+
+def test_a_write_that_fails_on_a_volume_gone_read_only_is_still_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # 写时出错后卷变成只读，刚建的文件也删不掉：照样按拒绝比退出，不当成有记录不一致。
+    formal = store(tmp_path / "formal-01" / "record", make_events([(0, "monster", "CombatRoom")]))
+    fail_writing_the_pass_record(monkeypatch)
+
+    def read_only(path: Path, missing_ok: bool = False) -> None:
+        raise OSError(errno.EROFS, os.strerror(errno.EROFS))
+
+    monkeypatch.setattr(Path, "unlink", read_only)
+
+    assert run(tmp_path, fake_host(tmp_path), [formal])[0] == 2
 
 
 @pytest.mark.parametrize("stream", [None, b"not gzip", gzip.compress(b'{"seq": 0, "kind": "launch"}\n{"seq": 1,\n')], ids=["missing", "not-gzip", "line-not-json"])
