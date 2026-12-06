@@ -2,6 +2,8 @@
 
 import gzip
 import json
+import os
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -189,12 +191,18 @@ def test_a_refused_command_line_leaves_no_pass_record_behind(tmp_path: Path) -> 
     host = fake_host(tmp_path)
     out = run(tmp_path, host, [formal])[1]
     stale = out.read_text(encoding="utf-8")
-    trial = str(a_trial(tmp_path))
-    # 沿用没有 --trial 的旧命令；--trial 后面没给记录；--host 没给值，后面跟着 --help。
-    for argv in (["--host", str(host), "--formal", str(formal)], ["--host", str(host), "--formal", str(formal), "--trial"], ["--formal", str(formal), "--trial", trial, "--host", "--help"]):
+    trial, given = str(a_trial(tmp_path)), ["--host", str(host), "--formal", str(formal)]
+    # 沿用没有 --trial 的旧命令；--trial 后面没给记录；--host 没给值、后面跟着 --help；末尾多一个没给值的 --out。
+    for argv in (
+        [*given, "--out", str(out)],
+        [*given, "--trial", "--out", str(out)],
+        ["--formal", str(formal), "--trial", trial, "--host", "--help", "--out", str(out)],
+        [*given, "--trial", trial, "--out", str(out), "--out"],
+        [*given, "--trial", trial, f"--out={out}", "--out", "--help"],
+    ):
         out.write_text(stale, encoding="utf-8")
         with pytest.raises(SystemExit) as refused:
-            lockstep_all.main([*argv, "--out", str(out)])
+            lockstep_all.main(argv)
         assert refused.value.code == 2
         assert not out.exists()
     # 只是看帮助：不动。
@@ -205,19 +213,60 @@ def test_a_refused_command_line_leaves_no_pass_record_behind(tmp_path: Path) -> 
     assert out.read_text(encoding="utf-8") == stale
 
 
-def test_an_out_path_that_is_not_a_pass_record_is_left_alone(tmp_path: Path) -> None:
-    # --out 误指到一份对拍记录的事件流：命令写对、写错都拒绝比，记录一个字节都不动。
+def what_is_at(path: Path) -> tuple[int, Any] | None:
+    """路径上是什么：种类，以及文件的字节或链接指向哪里；什么都没有时是 None。"""
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return None
+    content = path.read_bytes() if stat.S_ISREG(mode) else os.readlink(path) if stat.S_ISLNK(mode) else None
+    return stat.S_IFMT(mode), content
+
+
+@pytest.mark.parametrize("kind", ["record", "fifo", "dangling-link", "unreadable"])
+def test_an_out_path_that_is_not_a_pass_record_is_left_alone(tmp_path: Path, kind: str) -> None:
+    # --out 处是别的东西：命令写对、写错都拒绝比，那里的东西原样留着，也不建链接指向的文件。
     formal = store(tmp_path / "formal-01" / "record", make_events([(0, "monster", "CombatRoom")]))
-    stream = formal / lockstep.EVENTS_FILE
-    original = stream.read_bytes()
     host = fake_host(tmp_path)
+    locked = tmp_path / "locked"
+    if kind == "record":
+        out = formal / lockstep.EVENTS_FILE  # 误指到一份对拍记录的事件流
+    elif kind == "fifo":
+        out = tmp_path / "pipe"
+        os.mkfifo(out)
+    elif kind == "dangling-link":
+        out = tmp_path / "link"
+        out.symlink_to(tmp_path / "nowhere.json")
+    else:
+        if os.geteuid() == 0:
+            pytest.skip("root 看得了没有权限的目录")
+        locked.mkdir()
+        out = locked / "pass.json"
+    before = what_is_at(out)
+    if kind == "unreadable":
+        locked.chmod(0)
+    try:
+        assert lockstep_all.main(["--host", str(host), "--formal", str(formal), "--trial", str(a_trial(tmp_path)), "--out", str(out)]) == 2
+        with pytest.raises(SystemExit) as refused:
+            lockstep_all.main(["--host", str(host), "--formal", str(formal), "--out", str(out)])
+        assert refused.value.code == 2
+    finally:
+        if locked.exists():
+            locked.chmod(0o755)
 
-    assert lockstep_all.main(["--host", str(host), "--formal", str(formal), "--trial", str(a_trial(tmp_path)), "--out", str(stream)]) == 2
-    with pytest.raises(SystemExit) as refused:
-        lockstep_all.main(["--host", str(host), "--formal", str(formal), "--out", str(stream)])
+    assert what_is_at(out) == before
+    assert not (tmp_path / "nowhere.json").exists()
 
-    assert refused.value.code == 2
-    assert stream.read_bytes() == original
+
+def test_out_cannot_be_a_capture_the_run_keeps(tmp_path: Path) -> None:
+    formal = store(tmp_path / "formal-01" / "record", make_events([(0, "monster", "CombatRoom")]))
+    captures = tmp_path / "captures"
+    out = captures / lockstep_all.capture_name(0, lockstep_all.TRIAL)
+
+    code = lockstep_all.main(["--host", str(fake_host(tmp_path)), "--formal", str(formal), "--trial", str(a_trial(tmp_path)), "--out", str(out), "--keep-captures", str(captures)])
+
+    assert code == 2
+    assert not out.exists()
 
 
 @pytest.mark.parametrize("stream", [None, b"not gzip", gzip.compress(b'{"seq": 0, "kind": "launch"}\n{"seq": 1,\n')], ids=["missing", "not-gzip", "line-not-json"])
