@@ -6,6 +6,7 @@ using MegaCrit.Sts2.Core.Combat;
 using MegaCrit.Sts2.Core.Entities.Cards;
 using MegaCrit.Sts2.Core.Entities.Creatures;
 using MegaCrit.Sts2.Core.Entities.Players;
+using MegaCrit.Sts2.Core.Events.Custom.CrystalSphereEvent;
 using MegaCrit.Sts2.Core.GameActions.Multiplayer;
 using MegaCrit.Sts2.Core.Map;
 using MegaCrit.Sts2.Core.Models;
@@ -70,6 +71,41 @@ internal sealed class LockstepInputs(LockstepRecord record) : IDecisionSource
         NoteFrame(step, auto: true, point, chosen, frame);
     }
 
+    /// <summary>
+    /// Crystal Sphere 小游戏：照记录里玩家点的那一格和当时的工具点。点之前两边看得到的盘面（还剩几次、哪些格子遮着）要相同。
+    /// </summary>
+    public CrystalSphereMove CrystalSphere(int step, CrystalSphereMinigame game)
+    {
+        RecordedInput input = Next ?? throw Exhaust("Crystal Sphere 小游戏里等点击");
+        if (input.Kind != InputKind.MinigameClick)
+        {
+            throw Mismatch($"记录的下一个输入是{input.Describe()}，宿主此刻在 Crystal Sphere 小游戏里等点击。");
+        }
+        JsonObject click = input.Event;
+        int remaining = click["divination_count"]!.GetValue<int>();
+        HashSet<(int, int)> hidden = click["hidden_cells"]!.AsArray().Select(static cell => (cell![0]!.GetValue<int>(), cell[1]!.GetValue<int>())).ToHashSet();
+        bool sameBoard = remaining == game.DivinationCount;
+        CrystalSphereCell[,] cells = game.cells;
+        for (int x = 0; x < cells.GetLength(0) && sameBoard; x++)
+        {
+            for (int y = 0; y < cells.GetLength(1) && sameBoard; y++)
+            {
+                sameBoard = cells[x, y].IsHidden == hidden.Contains((x, y));
+            }
+        }
+        if (!sameBoard)
+        {
+            throw Mismatch($"{input.Describe()}点之前记录方的盘面（还剩 {remaining} 次、{hidden.Count} 格遮着）与宿主的（还剩 {game.DivinationCount} 次）不同。");
+        }
+        CrystalSphereMove move = new(
+            Enum.Parse<CrystalSphereMinigame.CrystalSphereToolType>(click["tool"]!.GetValue<string>()),
+            click["x"]!.GetValue<int>(),
+            click["y"]!.GetValue<int>());
+        _next++;
+        NoteInput(input, "minigame", step, move.Label);
+        return move;
+    }
+
     public void Stopped()
     {
         _stopped = true;
@@ -97,7 +133,7 @@ internal sealed class LockstepInputs(LockstepRecord record) : IDecisionSource
             return Find(point, expected, $"记录里选牌的下一步（{_planLabel}）");
         }
 
-        RecordedInput input = Next ?? throw Exhaust(point);
+        RecordedInput input = Next ?? throw Exhaust($"场合 {point.Occasion} 的决策点上");
         if (input.Kind == InputKind.QueuedAction && input.Anchor != null)
         {
             throw Mismatch($"记录在宿主对应的时点 {input.Anchor} 之后、游戏还没空下来时排进了 {input.ActionType}（{input.Describe()}），宿主没有走到那个时点就停在了决策点（场合 {point.Occasion}）上。");
@@ -407,10 +443,10 @@ internal sealed class LockstepInputs(LockstepRecord record) : IDecisionSource
         });
     }
 
-    private HostFailure Exhaust(DecisionPoint point)
+    private HostFailure Exhaust(string where)
     {
         Exhausted = true;
-        return new HostFailure(ExitCode.Ok, $"对拍记录在有效范围里没有下一个输入了；宿主停在场合 {point.Occasion} 的决策点上。");
+        return new HostFailure(ExitCode.Ok, $"对拍记录在有效范围里没有下一个输入了；宿主停在{where}。");
     }
 
     private static RunState Run() => RunManager.Instance.DebugOnlyGetState() ?? throw new HostFailure(ExitCode.Unexpected, "没有进行中的一局。");

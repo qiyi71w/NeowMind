@@ -75,12 +75,23 @@ internal sealed class RunRecord
             $"step {step} {(auto ? "auto" : "client")} {candidates} {chosen} {Convert.ToHexStringLower(frameSha256)} {label}"));
     }
 
+    /// <summary>
+    /// 记 Crystal Sphere 小游戏里的一次点击。它不发给客户端（训练和评测里由写死的规则代打），仍是一个模拟步。
+    /// 截断前的候选动作个数是格子数，选的是第几格；帧哈希换成点之前看得到的盘面的哈希。
+    /// </summary>
+    public void MinigameStep(int step, int cells, int chosen, ReadOnlySpan<byte> boardSha256, string label)
+    {
+        Append(string.Create(CultureInfo.InvariantCulture, $"step {step} minigame {cells} {chosen} {Convert.ToHexStringLower(boardSha256)} {label}"));
+    }
+
     public void Outcome(Outcome outcome)
     {
         Append(string.Create(
             CultureInfo.InvariantCulture,
-            $"outcome {EndReasonName(outcome.EndReason)} hp={outcome.Hp} max_hp={outcome.MaxHp} steps={outcome.Steps} client_decisions={outcome.ClientDecisions} act_index={outcome.ActIndex} total_floor={outcome.TotalFloor} act_floor={outcome.ActFloor} overflow_frames={outcome.OverflowFrames} max_entities={outcome.MaxEntitiesBeforeTruncation} max_candidates={outcome.MaxCandidatesBeforeTruncation}"));
+            $"outcome {EndReasonName(outcome.EndReason)} hp={outcome.Hp} max_hp={outcome.MaxHp} steps={outcome.Steps} client_decisions={outcome.ClientDecisions} act_index={outcome.ActIndex} total_floor={outcome.TotalFloor} act_floor={outcome.ActFloor} entered_second_act={Flag(outcome.EnteredSecondAct)} entered_third_act={Flag(outcome.EnteredThirdAct)} reached_final_boss={Flag(outcome.ReachedFinalBoss)} overflow_frames={outcome.OverflowFrames} max_entities={outcome.MaxEntitiesBeforeTruncation} max_candidates={outcome.MaxCandidatesBeforeTruncation} crystal_sphere_encounters={outcome.CrystalSphereEncounters} crystal_sphere_curses={outcome.CrystalSphereCurses} elites_fought={string.Join(',', outcome.ElitesFought)} elites_won={string.Join(',', outcome.ElitesWon)}"));
     }
+
+    private static int Flag(bool value) => value ? 1 : 0;
 
     public byte[] ToBytes()
     {
@@ -98,7 +109,6 @@ internal sealed class RunRecord
             EndReason.Victory => "victory",
             EndReason.Death => "death",
             EndReason.StepLimit => "step_limit",
-            EndReason.CoverageEnd => "coverage_end",
             _ => throw new ArgumentOutOfRangeException(nameof(reason), reason, "这一局还没有结局。"),
         };
     }

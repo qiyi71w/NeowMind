@@ -123,15 +123,24 @@ internal sealed class Vocabulary
             }
         }
 
-        // 事件选项键：事件自己的表里每个 "….options.<名字>.title" 去掉 ".title"；
+        // 事件选项键：事件自己的表里每个 "….options.<名字>.title" 去掉 ".title"；只有描述没有标题的（DollRoom 拿玩偶的选项，
+        // 标题是遗物名）取 "….options.<名字>.description" 去掉 ".description"，见 ObservationEncoder.OptionIdentity。
         // 先古之民给遗物的选项不在表里，从它们列出的全部可能选项里取。
         foreach (string table in (ReadOnlySpan<string>)["events", "ancients"])
         {
             foreach (string key in TableKeys(pack, table))
             {
-                if (key.EndsWith(".title", StringComparison.Ordinal) && key.Contains(".options.", StringComparison.Ordinal))
+                if (!key.Contains(".options.", StringComparison.Ordinal))
+                {
+                    continue;
+                }
+                if (key.EndsWith(".title", StringComparison.Ordinal))
                 {
                     entries[2].Add(key[..^".title".Length]);
+                }
+                else if (key.EndsWith(".description", StringComparison.Ordinal))
+                {
+                    entries[2].Add(key[..^".description".Length]);
                 }
             }
         }

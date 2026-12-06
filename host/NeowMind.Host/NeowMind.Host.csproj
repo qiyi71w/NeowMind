@@ -40,4 +40,23 @@
     <Compile Include="../NeowMind.Recorder/Capture/*.cs" LinkBase="Lockstep/Capture" />
   </ItemGroup>
 
+  <!-- 置换检查的通过记录要绑在构建这个宿主的那份源码上：每次构建完在输出目录里写下这时的 commit，以及工作区有没有改动（含未跟踪文件）。
+       只写在程序集旁边的文本文件里，程序集本身仍不带提交号（见 Directory.Build.props）。问不到 git 时 commit 写 unknown，置换检查不写通过记录。 -->
+  <Target Name="WriteBuildSource" AfterTargets="Build">
+    <Exec Command="git rev-parse HEAD" ConsoleToMSBuild="true" IgnoreExitCode="true" IgnoreStandardErrorWarningFormat="true" StandardOutputImportance="low" StandardErrorImportance="low">
+      <Output TaskParameter="ConsoleOutput" PropertyName="BuildSourceCommit" />
+      <Output TaskParameter="ExitCode" PropertyName="BuildSourceCommitExit" />
+    </Exec>
+    <Exec Command="git status --porcelain --untracked-files=normal" ConsoleToMSBuild="true" IgnoreExitCode="true" IgnoreStandardErrorWarningFormat="true" StandardOutputImportance="low" StandardErrorImportance="low">
+      <Output TaskParameter="ConsoleOutput" ItemName="BuildSourceChanges" />
+      <Output TaskParameter="ExitCode" PropertyName="BuildSourceStatusExit" />
+    </Exec>
+    <PropertyGroup>
+      <BuildSourceCommit Condition="'$(BuildSourceCommitExit)' != '0' Or '$(BuildSourceStatusExit)' != '0'">unknown</BuildSourceCommit>
+      <BuildSourceDirty>false</BuildSourceDirty>
+      <BuildSourceDirty Condition="'@(BuildSourceChanges->Count())' != '0'">true</BuildSourceDirty>
+    </PropertyGroup>
+    <WriteLinesToFile File="$(OutDir)build-source.txt" Lines="commit $(BuildSourceCommit);dirty $(BuildSourceDirty)" Overwrite="true" WriteOnlyWhenDifferent="true" />
+  </Target>
+
 </Project>

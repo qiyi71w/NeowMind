@@ -1,9 +1,13 @@
 using System.Runtime.CompilerServices;
 using HarmonyLib;
+using MegaCrit.Sts2.Core.Events.Custom.CrystalSphereEvent;
 using MegaCrit.Sts2.Core.Models;
+using MegaCrit.Sts2.Core.Models.Events;
+using MegaCrit.Sts2.Core.Nodes.Events.Custom.CrystalSphere;
 using MegaCrit.Sts2.Core.Nodes.Screens;
 using MegaCrit.Sts2.Core.Nodes.Screens.CardSelection;
 using MegaCrit.Sts2.Core.Rewards;
+using MegaCrit.Sts2.Core.Runs;
 
 namespace NeowMind.Host.Game;
 
@@ -19,6 +23,12 @@ internal interface IPlayerAtScreens
 
     /// <summary>整包选牌：玩家选了第几包。</summary>
     Task<int> ChooseBundle(IReadOnlyList<IReadOnlyList<CardModel>> bundles);
+
+    /// <summary>
+    /// Crystal Sphere 小游戏的界面打开了。实机上玩家在界面上选工具（<c>SetTool</c>）、点格子（<c>CellClicked</c>），
+    /// 占卜次数用完时小游戏自己结束、发奖励；游戏不等这块界面，等的是小游戏结束。
+    /// </summary>
+    void CrystalSphereShown(CrystalSphereMinigame game);
 }
 
 /// <summary>
@@ -47,6 +57,10 @@ internal static class ScreenStandIns
             "NChooseABundleSelectionScreen.ShowScreen：只记下这几包，给游戏一个不带引擎对象的替身");
         Replace(harmony, AccessTools.Method(typeof(NChooseABundleSelectionScreen), nameof(NChooseABundleSelectionScreen.CardsSelected)), nameof(BundleSelected),
             "NChooseABundleSelectionScreen.CardsSelected：玩家选的那一包");
+        Replace(harmony, AccessTools.Method(typeof(NCrystalSphereScreen), nameof(NCrystalSphereScreen.ShowScreen)), nameof(ShowCrystalSphere),
+            "NCrystalSphereScreen.ShowScreen：玩家一格格点到占卜次数用完（训练和评测里由写死的规则代打，对拍时照记录里的点击）；返回值游戏不用");
+        Replace(harmony, AccessTools.Method(typeof(Trial), "DoubleDown"), nameof(ConfirmAbandon),
+            "Trial.DoubleDown：原版弹出确认放弃这一局的弹窗；替身照弹窗上点\"确认\"走（RunManager.Abandon，玩家死亡）。点\"取消\"回到同一页，等于没选这一项");
     }
 
     private static void Replace(Harmony harmony, System.Reflection.MethodBase? original, string replacement, string description)
@@ -79,6 +93,21 @@ internal static class ScreenStandIns
         GC.SuppressFinalize(screen);
         Bundles(screen) = bundles;
         __result = screen;
+        return false;
+    }
+
+    private static bool ShowCrystalSphere(CrystalSphereMinigame grid, ref NCrystalSphereScreen? __result)
+    {
+        Player("Crystal Sphere 小游戏的界面").CrystalSphereShown(grid);
+        __result = null;
+        return false;
+    }
+
+    // 选了这一项，就是在确认弹窗上点了"确认"：走弹窗"确认"按钮调的同一个入口（单人局里放弃这一局，杀死玩家）。
+    private static bool ConfirmAbandon(ref Task __result)
+    {
+        RunManager.Instance.Abandon();
+        __result = Task.CompletedTask;
         return false;
     }
 

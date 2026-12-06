@@ -5,8 +5,8 @@ using Xunit;
 namespace NeowMind.Host.Tests;
 
 /// <summary>
-/// 第一幕里随机打不到的房间、场合和选项，以及动作表示的验收（选牌按实例绑定、整包选、容量截断）：在布置好的局面里经和 serve 同一个会话打，
-/// 看到的事实由 <c>neowmind-host check-scenario</c> 打印。布置清单见设计文档"第一幕的覆盖"一节。
+/// 随机打不到的地方（后两幕、换幕、各幕 Boss 和通关、Crystal Sphere、第一幕里少见的房间、场合和选项），以及动作表示的验收（选牌按实例绑定、整包选、容量截断）：
+/// 在布置好的局面里经和 serve 同一个会话打，看到的事实由 <c>neowmind-host check-scenario</c> 打印。布置清单见设计文档"覆盖"一节。
 /// </summary>
 public class ScenarioTests
 {
@@ -23,20 +23,85 @@ public class ScenarioTests
 
     private static bool Bool(JsonNode? node) => node!.GetValue<bool>();
 
+    private static int[] Ints(JsonNode? node) => node!.AsArray().Select(static item => item!.GetValue<int>()).ToArray();
+
+    // ---------- 整局 ----------
+
+    [Fact]
+    public void 进阶0打得过一切时打完三幕_打赢最后一幕的Boss时同时报这个Boss和通关()
+    {
+        AssertWholeRun(Check("whole-run"), bossesInLastAct: 1);
+    }
+
+    [Fact]
+    public void 进阶10最后一幕打赢第一个Boss只报这个Boss_接着打赢第二个才通关()
+    {
+        JsonObject facts = Check("whole-run-a10");
+
+        AssertWholeRun(facts, bossesInLastAct: 2);
+        // 第一个 Boss 的事实在之后的一帧里报出，不是结局；这一局又走了好些步，到第二个 Boss 打赢才结束。
+        JsonNode first = facts["defeated_bosses"]!.AsArray()[^2]!;
+        Assert.True(Int(first["step"]) >= 0);
+        Assert.True(Int(facts["last_step_seen"]) > Int(first["step"]));
+    }
+
+    private static void AssertWholeRun(JsonObject facts, int bossesInLastAct)
+    {
+        Assert.Equal("victory", facts["end_reason"]!.GetValue<string>());
+        Assert.Equal(2, Int(facts["act_index"]));
+        Assert.True(Bool(facts["entered_second_act"]));
+        Assert.True(Bool(facts["entered_third_act"]));
+        Assert.True(Bool(facts["reached_final_boss"]));
+        // 打赢的 Boss 依次是各幕定好的 Boss，每幕一个，最后一幕有第二个时接着是它；最后一个随通关在结局里报出。
+        JsonArray bosses = facts["defeated_bosses"]!.AsArray();
+        Assert.Equal(Strings(facts["expected_bosses"]), bosses.Select(static boss => boss!["encounter"]!.GetValue<string>()).ToArray());
+        int[] expectedActs = [0, 1, .. Enumerable.Repeat(2, bossesInLastAct)];
+        Assert.Equal(expectedActs, bosses.Select(static boss => Int(boss!["act"])).ToArray());
+        Assert.Equal(-1, Int(bosses[^1]!["step"]));
+        Assert.Equal(1, Int(facts["outcome_boss_facts"]));
+        // 从一场精英战开始，打得过一切：各幕打过的精英都打赢了。
+        Assert.True(Ints(facts["elites_fought"])[0] >= 1);
+        Assert.Equal(Ints(facts["elites_fought"]), Ints(facts["elites_won"]));
+        JsonObject occasions = facts["occasions"]!.AsObject();
+        Assert.All(["Combat", "Map", "Rewards", "CardReward"], occasion => Assert.True(occasions.ContainsKey(occasion), occasion));
+    }
+
+    [Fact]
+    public void CrystalSphere由写死的规则点完_每次点击计一步_遇到次数和揭开的诅咒记进结局_照记录重走相同_额度用完时触顶()
+    {
+        JsonObject facts = Check("crystal-sphere");
+
+        foreach ((string label, int divinations) in (ReadOnlySpan<(string, int)>)[("uncover", 3), ("payment", 6), ("curse", 6)])
+        {
+            JsonObject run = facts[label]!.AsObject();
+            Assert.Equal(1, Int(run["encounters"]));
+            string[] clicks = Strings(run["clicks"]);
+            Assert.Equal(divinations, clicks.Length);
+            Assert.All(clicks, static click => Assert.StartsWith("crystal_sphere Big ", click, StringComparison.Ordinal));
+            Assert.Equal(clicks.Length, clicks.Distinct().Count());
+            Assert.Equal(Int(run["doubts_gained"]), Int(run["curses"]));
+            Assert.True(Bool(run["replay_identical"]));
+        }
+        // 规则只看哪些格子遮着：同一个种子里占卜次数少的那一局是多的那一局的开头；换一个种子（藏的东西不同，这一局揭开了诅咒），点的格子也完全一样。
+        Assert.Equal(Strings(facts["payment"]!["clicks"])[..3], Strings(facts["uncover"]!["clicks"]));
+        Assert.Equal(Strings(facts["payment"]!["clicks"]), Strings(facts["curse"]!["clicks"]));
+        Assert.Equal(1, Int(facts["curse"]!["curses"]));
+        JsonObject limited = facts["limit"]!.AsObject();
+        Assert.Equal("step_limit", limited["end_reason"]!.GetValue<string>());
+        Assert.Equal(Int(limited["step_limit"]), Int(limited["steps"]));
+        Assert.Equal(2, Int(limited["clicks"]));
+    }
+
     // ---------- 第一幕的房间和场合 ----------
 
     [Fact]
-    public void 打得过一切时从精英战打到Boss_精英战记进结局_打赢Boss是覆盖终点()
+    public void 开战时的效果打死了全部敌人_不等玩家的回合直接到战斗奖励()
     {
-        JsonObject facts = Check("act");
+        JsonObject facts = Check("won-before-first-turn");
 
-        Assert.Equal("coverage_end", facts["end_reason"]!.GetValue<string>());
-        Assert.True(Int(facts["elites_fought"]) >= 1);
-        Assert.Equal(Int(facts["elites_fought"]), Int(facts["elites_won"]));
-        Assert.Equal(1, Int(facts["defeated_boss_facts"]));
-        Assert.True(Bool(facts["boss_is_act_boss"]));
-        JsonObject occasions = facts["occasions"]!.AsObject();
-        Assert.All(["Combat", "Map", "Rewards", "CardReward"], occasion => Assert.True(occasions.ContainsKey(occasion), occasion));
+        Assert.Equal("Rewards", facts["first_occasion"]!.GetValue<string>());
+        Assert.Equal(0, Int(facts["combat_frames"]));
+        Assert.Equal("step_limit", facts["end_reason"]!.GetValue<string>());
     }
 
     [Fact]

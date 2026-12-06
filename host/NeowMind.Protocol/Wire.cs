@@ -10,7 +10,7 @@ public static class Wire
     public const uint Magic = 0x484D574E;
 
     /// <summary>格式版本。填进空位也加 1：同一局面的帧内容变了，旧的对局记录要用对应版本的宿主重走。</summary>
-    public const ushort FormatVersion = 4;
+    public const ushort FormatVersion = 5;
 
     /// <summary>消息头的字节数：魔数、格式版本、消息种类、载荷字节数、序号。</summary>
     public const int HeaderBytes = 16;
@@ -186,9 +186,6 @@ public enum EndReason
 
     /// <summary>触顶：到了开局时给的单局步数上限。</summary>
     StepLimit = 3,
-
-    /// <summary>走到了这个宿主构建还没覆盖的地方。格式版本 1 的宿主在第一场战斗结束时报这一种，格式版本 4 的在第一幕 Boss 战打赢时报。</summary>
-    CoverageEnd = 4,
 }
 
 /// <summary>宿主停下的原因。</summary>

@@ -117,15 +117,16 @@ def test_frame_is_split_into_globals_facts_entities_and_candidates():
 
 def test_outcome_fields_are_read_from_their_offsets():
     connection, host = connect(hello_payload())
-    head = [4, 36, 80, 20, 17, 0, 2, 2, 0, 1, 0, 1, 74, 6, 2, 1, 1, 2, 3, 1, 1, 0]
+    head = [3, 36, 80, 20, 17, 0, 2, 2, 0, 1, 0, 1, 74, 6, 2, 1, 1, 2, 3, 1, 1, 0]
     payload = struct.pack("<Q22i", 77, *head) + struct.pack("<i", 1) + struct.pack("<24i", 1, 0, 2, *[0] * 21) + bytes(range(32))
     host.sendall(message(protocol.MessageType.OUTCOME, 1, payload.ljust(256, b"\0")))
 
     outcome = connection.receive()
 
     assert isinstance(outcome, protocol.Outcome)
-    assert (outcome.run_id, outcome.end_reason) == (77, protocol.EndReason.COVERAGE_END)
+    assert (outcome.run_id, outcome.end_reason) == (77, protocol.EndReason.STEP_LIMIT)
     assert (outcome.hp, outcome.max_hp, outcome.steps, outcome.client_decisions) == (36, 80, 20, 17)
+    assert (outcome.crystal_sphere_encounters, outcome.crystal_sphere_curses) == (2, 1)
     assert (outcome.entered_second_act, outcome.entered_third_act, outcome.reached_final_boss) == (False, True, False)
     assert (outcome.overflow_frames, outcome.max_entities_before_truncation, outcome.max_candidates_before_truncation) == (1, 74, 6)
     assert (outcome.elites_fought, outcome.elites_won) == ((1, 2, 3), (1, 1, 0))
@@ -174,7 +175,7 @@ def test_random_policy_plays_through_the_real_host_and_repeats_exactly(tmp_path)
     second = play("b")
 
     assert [outcome.end_reason for outcome in first] and all(
-        outcome.end_reason in (protocol.EndReason.COVERAGE_END, protocol.EndReason.DEATH) for outcome in first
+        outcome.end_reason in (protocol.EndReason.VICTORY, protocol.EndReason.DEATH, protocol.EndReason.STEP_LIMIT) for outcome in first
     )
     assert all(0 < outcome.client_decisions <= outcome.steps for outcome in first)
     # 同样的种子、进阶和策略随机数，两个宿主进程各打一遍，对局记录逐字节相同。

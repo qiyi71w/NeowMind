@@ -128,10 +128,11 @@ public class HostProcessTests
     }
 
     [Fact]
-    public void 经协议连打几局_每局在新进程里按记录重走逐字节相同()
+    public void 经协议连打几局_每局在新进程里按记录重走逐字节相同_房间结束时的状态摘要也相同()
     {
         using TemporaryDirectory work = new();
         string records = Path.Combine(work.Path, "records");
+        string states = Path.Combine(work.Path, "states");
         (string Seed, int Ascension)[] runs = [("YJEEMT76YSMP", 0), ("CC42XL1NNTZM", 10), ("YJEEMT76YSMP", 0)];
         string[][] expectedFirstOptions =
         [
@@ -140,7 +141,7 @@ public class HostProcessTests
             ["BOOMING_CONCH", "NEOWS_TORMENT", "SILKEN_TRESS"],
         ];
 
-        using HostSession session = HostSession.Start(work.Path, ["--record-dir", records]);
+        using HostSession session = HostSession.Start(work.Path, ["--record-dir", records, "--state-dir", states]);
         Hello hello = session.Hello;
         Assert.Equal((Wire.DefaultEntityLimit, Wire.DefaultCandidateLimit), (hello.EntityLimit, hello.CandidateLimit));
         Assert.Equal(("zhs", "v0.111.1", "full-unlock-v0.111.1-r1"), (hello.Language, hello.GameVersion, hello.ProfileName));
@@ -175,7 +176,7 @@ public class HostProcessTests
                 return ((frame.Globals[GlobalField.Step] * 7) + 3) % frame.Globals[GlobalField.CandidateCount];
             });
             Assert.Equal(frames, outcome.ClientDecisions);
-            Assert.Contains(outcome.EndReason, new[] { EndReason.CoverageEnd, EndReason.Death });
+            Assert.Contains(outcome.EndReason, new[] { EndReason.Victory, EndReason.Death, EndReason.StepLimit });
             outcomes.Add(outcome);
         }
         session.Close();
@@ -200,9 +201,17 @@ public class HostProcessTests
             Assert.Contains("profile_name full-unlock-v0.111.1-r1", lines);
             Assert.Contains($"profile_progress_sha256 {ProfileProgressSha256}", lines);
 
-            HostRun replay = HostRun.Execute(["replay", "--record", record]);
+            // 状态摘要每个房间结束时一行，最后一行是结局；它读了隐藏状态，不进对局记录。
+            string roomStates = Path.Combine(states, $"run-{run:x16}.states");
+            string[] stateLines = File.ReadAllLines(roomStates);
+            Assert.Equal("neowmind-room-states 1", stateLines[0]);
+            Assert.StartsWith("end ", stateLines[^1], StringComparison.Ordinal);
+            Assert.True(stateLines.Length > 3, "这一局没有走完几个房间");
+
+            HostRun replay = HostRun.Execute(["replay", "--record", record, "--states", roomStates]);
             Assert.True(replay.ExitCode == 0, replay.Error);
             Assert.Contains("replay_identical", replay.Output);
+            Assert.Contains($"room_states_identical rooms={stateLines.Length - 2}", replay.Output);
         }
 
         // 读英文表重走，结果与读简体中文表时逐字节相同。
@@ -220,6 +229,16 @@ public class HostProcessTests
         File.WriteAllText(tampered, string.Join('\n', original) + "\n");
         HostRun mismatch = HostRun.Execute(["replay", "--record", tampered]);
         Assert.Equal(10, mismatch.ExitCode);
+
+        // 状态摘要的某一行被改过时，记录照样重走得出来，摘要那一行报不一致。
+        string tamperedStates = Path.Combine(work.Path, "tampered.states");
+        string[] stateLinesOf10 = File.ReadAllLines(Path.Combine(states, $"run-{1:x16}.states"));
+        int roomLine = Array.FindIndex(stateLinesOf10, static line => line.StartsWith("room 1 ", StringComparison.Ordinal));
+        stateLinesOf10[roomLine] = stateLinesOf10[roomLine][..^1] + (stateLinesOf10[roomLine][^1] == '0' ? '1' : '0');
+        File.WriteAllText(tamperedStates, string.Join('\n', stateLinesOf10) + "\n");
+        HostRun statesMismatch = HostRun.Execute(["replay", "--record", asc10, "--states", tamperedStates]);
+        Assert.Equal(10, statesMismatch.ExitCode);
+        Assert.Contains("房间状态摘要第", statesMismatch.Error);
     }
 
     [Fact]

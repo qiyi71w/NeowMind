@@ -217,24 +217,44 @@ internal sealed class ObservationEncoder(Vocabulary vocabulary)
         for (int i = 0; i < options.Count; i++)
         {
             EventOption option = options[i];
-            EntityDraft entity = new(EntityKind.Option, vocabulary.EventOption(option.TextKey), Zone.Offered, auxiliaryId: eventId);
+            (string key, ModelId? namedRelic) = OptionIdentity(option);
+            EntityDraft entity = new(EntityKind.Option, vocabulary.EventOption(key), Zone.Offered, auxiliaryId: eventId);
             SetNoCard(ref entity);
             entity.Values[EntityValue.OptionAmount] = Wire.Absent;
             entity.Values[EntityValue.OptionLocked] = option.IsLocked ? 1 : 0;
             // 选项声明的伤害和最大生命损失在游戏对象上不是数，只是一个"会不会致死"的判断，这里给不出。
             entity.Values[EntityValue.OptionDeclaredDamage] = Wire.Absent;
             entity.Values[EntityValue.OptionDeclaredMaxHpLoss] = Wire.Absent;
-            entity.Values[EntityValue.OptionNamedRelic] = vocabulary.Model(option.Relic);
+            entity.Values[EntityValue.OptionNamedRelic] = namedRelic is { } relic ? vocabulary.Model(relic) : vocabulary.Model(option.Relic);
             point.Entities.Add(entity);
             if (!option.IsLocked)
             {
                 point.Add(
                     new CandidateDraft(CandidateCategory.PickOption, point.Entities.Count - 1),
-                    new Binding(BindingKind.PickEventOption, $"option {option.TextKey}", Index: i));
+                    new Binding(BindingKind.PickEventOption, namedRelic == null ? $"option {key}" : $"option {key} {namedRelic}", Index: i));
             }
         }
         AddPotionCandidates(point, me, combat: null);
     }
+
+    /// <summary>
+    /// 选项在词表里的键，和它点名的遗物。几乎所有选项的键都是事件表里的键。DollRoom 拿玩偶的选项把遗物名的译文当键（随语言变），
+    /// 标题是遗物表里那件遗物的名字、描述是事件表里的同一条：键取描述的那一条（去掉 ".description"），点名的遗物是标题所指的那一件。
+    /// </summary>
+    private static (string Key, ModelId? NamedRelic) OptionIdentity(EventOption option)
+    {
+        const string descriptionSuffix = ".description";
+        if (option.Title is { LocTable: "relics" } title && RelicsByTitleKey.Value.TryGetValue(title.LocEntryKey, out ModelId? relic)
+            && option.Description is { LocTable: "events" } description && description.LocEntryKey.EndsWith(descriptionSuffix, StringComparison.Ordinal))
+        {
+            return (description.LocEntryKey[..^descriptionSuffix.Length], relic);
+        }
+        return (option.TextKey, null);
+    }
+
+    // 遗物表里每件遗物名字的条目 → 那件遗物。
+    private static readonly Lazy<Dictionary<string, ModelId>> RelicsByTitleKey =
+        new(static () => ModelDb.All.OfType<RelicModel>().ToDictionary(static relic => relic.Title.LocEntryKey, static relic => relic.Id, StringComparer.Ordinal));
 
     /// <summary>在地图上选下一个地图点。</summary>
     public void EncodeMap(DecisionPoint point, RunState run, Player me, IReadOnlyList<MapPoint> travelable)
