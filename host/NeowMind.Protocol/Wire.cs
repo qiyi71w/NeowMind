@@ -10,7 +10,7 @@ public static class Wire
     public const uint Magic = 0x484D574E;
 
     /// <summary>格式版本。填进空位也加 1：同一局面的帧内容变了，旧的对局记录要用对应版本的宿主重走。</summary>
-    public const ushort FormatVersion = 3;
+    public const ushort FormatVersion = 4;
 
     /// <summary>消息头的字节数：魔数、格式版本、消息种类、载荷字节数、序号。</summary>
     public const int HeaderBytes = 16;
@@ -90,6 +90,15 @@ public enum Occasion
 
     /// <summary>格式版本 3 追加：整包选牌，几包里选一包。每包是一个选项，包里的牌是它的选项成员。</summary>
     Bundle = 7,
+
+    /// <summary>格式版本 4 追加：休息点，选一项，或者已经做过一项之后离开。</summary>
+    RestSite = 8,
+
+    /// <summary>格式版本 4 追加：商店，买一件、删一张牌，或者离开。</summary>
+    Shop = 9,
+
+    /// <summary>格式版本 4 追加：宝箱打开之后，拿一件遗物或者跳过。</summary>
+    Treasure = 10,
 }
 
 /// <summary>实体记录的种类。充能球、星、友方生物只占编号，本格式版本不写它们的编码。</summary>
@@ -178,7 +187,7 @@ public enum EndReason
     /// <summary>触顶：到了开局时给的单局步数上限。</summary>
     StepLimit = 3,
 
-    /// <summary>走到了这个宿主构建还没覆盖的地方。格式版本 1 的宿主在第一场战斗结束时报这一种。</summary>
+    /// <summary>走到了这个宿主构建还没覆盖的地方。格式版本 1 的宿主在第一场战斗结束时报这一种，格式版本 4 的在第一幕 Boss 战打赢时报。</summary>
     CoverageEnd = 4,
 }
 

@@ -12,9 +12,10 @@ internal interface IPlayerAtScreens
 {
     /// <summary>
     /// 奖励界面打开了。实机上游戏不等这块界面：交出奖励就去等这组奖励领完。
-    /// 玩家点一项奖励是 <c>RewardsSetSynchronizer.SelectLocalReward</c>；离开一组不终结的奖励是 <c>SkipLocalRewardsSet</c>。
+    /// 玩家点一项奖励是 <c>RewardsSetSynchronizer.SelectLocalReward</c>；离开一组不终结的奖励是 <c>SkipLocalRewardsSet</c>；
+    /// 终结的一组（游戏只对战斗房间的奖励这样标）点"继续"是 <c>RunManager.ProceedFromTerminalRewardsScreen</c>，没领的留到离开房间时由游戏记为跳过。
     /// </summary>
-    void RewardsShown(RewardsSet set);
+    void RewardsShown(RewardsSet set, bool isTerminal);
 
     /// <summary>整包选牌：玩家选了第几包。</summary>
     Task<int> ChooseBundle(IReadOnlyList<IReadOnlyList<CardModel>> bundles);
@@ -64,9 +65,9 @@ internal static class ScreenStandIns
     }
 
     // 实机上界面进场时还把每一项奖励记为见过（档案里的"已发现"）。那一步写在界面自己的代码里，替身不重写它，不记。
-    private static bool ShowRewards(RewardsSet set, ref NRewardsScreen? __result)
+    private static bool ShowRewards(RewardsSet set, bool isTerminal, ref NRewardsScreen? __result)
     {
-        Player("奖励界面").RewardsShown(set);
+        Player("奖励界面").RewardsShown(set, isTerminal);
         __result = null;
         return false;
     }

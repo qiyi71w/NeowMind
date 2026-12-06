@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Net.Sockets;
 using System.Security.Cryptography;
+using System.Text;
 using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.Events;
 using MegaCrit.Sts2.Core.Models;
@@ -76,6 +77,11 @@ internal static class Commands
                 {
                     Console.WriteLine($"  {screen}");
                 }
+                Console.WriteLine($"改成判空调用的界面表现调用 {NullUiCalls.Applied.Count} 处：");
+                foreach (string call in NullUiCalls.Applied)
+                {
+                    Console.WriteLine($"  {call}");
+                }
                 Console.WriteLine($"引擎函数表共 {EngineTable.SlotCount} 个入口，有真实现的 {EngineTable.ImplementedSlots.Count} 个：");
                 foreach (string slot in EngineTable.ImplementedSlots)
                 {
@@ -91,6 +97,14 @@ internal static class Commands
                 string site = arguments.Required("--site");
                 arguments.RequireAllUsed();
                 return RealBranchChecks.Run(gameDir, site);
+            }
+            case "check-scenario":
+            {
+                // 核对用：布置好局面，经和 serve 同一个会话打，打印看得到的事实。布置的办法只在这个子命令里。
+                string scenario = arguments.Required("--scenario");
+                string? traceDir = arguments.Optional("--trace-dir");
+                arguments.RequireAllUsed();
+                return ScenarioChecks.Run(gameDir, scenario, traceDir);
             }
             case "check-engine-fault":
             {
@@ -111,6 +125,7 @@ internal static class Commands
         string socketPath = arguments.Required("--socket");
         string? recordDir = arguments.Optional("--record-dir");
         string? lockstepDir = arguments.Optional("--lockstep-dir");
+        string? traceDir = arguments.Optional("--trace-dir");
         string? language = arguments.Optional("--language");
         int entityLimit = arguments.OptionalInt("--entity-limit", Wire.DefaultEntityLimit);
         int candidateLimit = arguments.OptionalInt("--candidate-limit", Wire.DefaultCandidateLimit);
@@ -121,7 +136,7 @@ internal static class Commands
         ContentTable content = ContentTable.Build(vocabulary);
         SelectionProbe.Install();
         RunSession session = new(runtime, vocabulary, entityLimit, candidateLimit);
-        foreach (string? directory in (ReadOnlySpan<string?>)[recordDir, lockstepDir])
+        foreach (string? directory in (ReadOnlySpan<string?>)[recordDir, lockstepDir, traceDir])
         {
             if (directory != null)
             {
@@ -152,8 +167,10 @@ internal static class Commands
                 }
 
                 RunHeader header = Header(vocabulary, entityLimit, candidateLimit, start.Seed, start.Ascension, character, start.StepLimit);
-                RunResult result = session.Play(header, character, start.RunId, source, expectedRecord: null, lockstep: lockstepDir != null);
                 string name = string.Create(CultureInfo.InvariantCulture, $"run-{start.RunId:x16}");
+                using StreamWriter? trace = traceDir == null ? null : OpenTrace(Path.Combine(traceDir, name + ".trace"));
+                session.Trace = trace;
+                RunResult result = session.Play(header, character, start.RunId, source, expectedRecord: null, lockstep: lockstepDir != null);
                 if (recordDir != null)
                 {
                     WriteRunFile(Path.Combine(recordDir, name + ".record"), result.Record);
@@ -188,8 +205,13 @@ internal static class Commands
     {
         string recordPath = arguments.Required("--record");
         string? lockstepOut = arguments.Optional("--lockstep-out");
+        string? traceOut = arguments.Optional("--trace-out");
         string? language = arguments.Optional("--language");
         arguments.RequireAllUsed();
+        if (traceOut != null && Path.GetFullPath(traceOut) == Path.GetFullPath(recordPath))
+        {
+            throw new HostFailure(ExitCode.Usage, "--trace-out 和 --record 是同一个文件：写走向会盖掉要重走的对局记录。");
+        }
 
         byte[] original = File.ReadAllBytes(recordPath);
         RecordedRun recorded = RecordedRun.Parse(original);
@@ -201,6 +223,8 @@ internal static class Commands
             ?? throw new HostFailure(ExitCode.ReplayMismatch, $"对局记录里的角色 {recorded.Character} 不是一个可选的角色。");
         RunSession session = new(runtime, vocabulary, recorded.EntityLimit, recorded.CandidateLimit);
         RunHeader header = Header(vocabulary, recorded.EntityLimit, recorded.CandidateLimit, recorded.Seed, recorded.Ascension, character, recorded.StepLimit);
+        using StreamWriter? trace = traceOut == null ? null : OpenTrace(traceOut);
+        session.Trace = trace;
         RunResult result = session.Play(header, character, runId: 0, new RecordDecisionSource(recorded), recorded.Lines, lockstep: lockstepOut != null);
         if (!result.Record.AsSpan().SequenceEqual(original))
         {
@@ -408,6 +432,19 @@ internal static class Commands
         }
     }
 
+    // 一局的走向边打边写，出错停下的那一局也留得下来。
+    private static StreamWriter OpenTrace(string path)
+    {
+        try
+        {
+            return new StreamWriter(path, append: false, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false)) { AutoFlush = true, NewLine = "\n" };
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            throw new HostFailure(ExitCode.Unexpected, $"写不了 {path}：{exception.Message}");
+        }
+    }
+
     private static void SendFault(Channel channel, HostFailure failure)
     {
         FaultCode code = failure.Code switch
@@ -428,7 +465,7 @@ internal static class Commands
         }
     }
 
-    private static RunHeader Header(Vocabulary vocabulary, int entityLimit, int candidateLimit, string seed, int ascension, CharacterModel character, int stepLimit)
+    internal static RunHeader Header(Vocabulary vocabulary, int entityLimit, int candidateLimit, string seed, int ascension, CharacterModel character, int stepLimit)
     {
         return new RunHeader
         {

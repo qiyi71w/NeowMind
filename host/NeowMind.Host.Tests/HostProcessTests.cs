@@ -321,6 +321,20 @@ public class HostProcessTests
         Assert.Equal(FaultCode.Protocol, fault.Code);
         Assert.Equal(7, session.WaitForExit());
     }
+
+    [Fact]
+    public void 帧装不下两个完整候选时_宿主报格式容量不足后退出_不接着打下一局()
+    {
+        using TemporaryDirectory work = new();
+        // 实体记录上限只有两条：玩家之外只放得下一个 Neow 选项，第一帧就装不下两个完整的候选。
+        using HostSession session = HostSession.Start(work.Path, ["--entity-limit", "2"]);
+
+        Fault fault = Assert.Throws<HostFaultException>(() => session.Play("YJEEMT76YSMP", 0, Ironclad, stepLimit: 100, runId: 1, static _ => 0)).Fault;
+
+        Assert.Equal(FaultCode.FrameCapacity, fault.Code);
+        Assert.Contains("截断前", fault.Message, StringComparison.Ordinal);
+        Assert.Equal(8, session.WaitForExit());
+    }
 }
 
 /// <summary>宿主停下并发来了原因。</summary>

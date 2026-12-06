@@ -106,6 +106,8 @@ def summary_line(seed: str, ascension: int, run_id: int, outcome: Outcome) -> st
             "client_decisions": outcome.client_decisions,
             "act_index": outcome.act_index,
             "total_floor": outcome.total_floor,
+            "elites_fought": list(outcome.elites_fought),
+            "elites_won": list(outcome.elites_won),
             "overflow_frames": outcome.overflow_frames,
             "max_entities_before_truncation": outcome.max_entities_before_truncation,
             "max_candidates_before_truncation": outcome.max_candidates_before_truncation,
@@ -127,6 +129,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--step-limit", type=int, default=5000)
     parser.add_argument("--record-dir", help="让宿主把每局的对局记录写到这个目录")
     parser.add_argument("--lockstep-dir", help="让宿主把每局的整状态摘要写到这个目录（对拍用，不公开）")
+    parser.add_argument("--trace-dir", help="让宿主把每局的走向（进了哪种房间、每步的场合和动作）写到这个目录，统计用")
     parser.add_argument("--language", help="核对用：让宿主读这种语言的本地化表")
     parser.add_argument("--summary", help="每局摘要写到这个文件，一局一行 JSON；不给就写到标准输出")
     arguments = parser.parse_args(argv)
@@ -134,7 +137,7 @@ def main(argv: list[str] | None = None) -> int:
     seeds = arguments.seeds.split(",") if arguments.seeds else generate_seeds(arguments.seed_count, arguments.batch_seed)
     ascensions = [int(value) for value in arguments.ascensions.split(",")]
     host_command = [arguments.host, "serve"]
-    for option in ("record_dir", "lockstep_dir", "language"):
+    for option in ("record_dir", "lockstep_dir", "trace_dir", "language"):
         value = getattr(arguments, option)
         if value is not None:
             host_command += [f"--{option.replace('_', '-')}", value]

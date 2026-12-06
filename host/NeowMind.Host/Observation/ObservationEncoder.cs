@@ -1,11 +1,14 @@
+using HarmonyLib;
 using MegaCrit.Sts2.Core.Combat;
 using MegaCrit.Sts2.Core.Combat.History;
 using MegaCrit.Sts2.Core.Combat.History.Entries;
 using MegaCrit.Sts2.Core.Entities.CardRewardAlternatives;
 using MegaCrit.Sts2.Core.Entities.Cards;
 using MegaCrit.Sts2.Core.Entities.Creatures;
+using MegaCrit.Sts2.Core.Entities.Merchant;
 using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.Entities.Potions;
+using MegaCrit.Sts2.Core.Entities.RestSite;
 using MegaCrit.Sts2.Core.Events;
 using MegaCrit.Sts2.Core.Localization.DynamicVars;
 using MegaCrit.Sts2.Core.Map;
@@ -29,6 +32,10 @@ namespace NeowMind.Host.Observation;
 /// </summary>
 internal sealed class ObservationEncoder(Vocabulary vocabulary)
 {
+    // 特殊选牌奖励（例如还回被偷的牌）上画着的那张牌：屏幕上显示，游戏对象上没有公开的读法。
+    private static readonly AccessTools.FieldRef<SpecialCardReward, CardModel?> SpecialCard =
+        AccessTools.FieldRefAccess<SpecialCardReward, CardModel?>("_card");
+
     // 有记录的生物和它的记录下标，按记录的先后：玩家，然后是活着的敌人。
     private readonly List<(Creature Creature, int Entity)> _creatures = [];
     private readonly Dictionary<CardModel, int> _cardIndex = [];
@@ -381,8 +388,10 @@ internal sealed class ObservationEncoder(Vocabulary vocabulary)
 
     /// <summary>
     /// 一组奖励里还没拿的各项。选牌奖励在点开之前不显示是哪几张牌，这里也只给它的种类。
+    /// 战斗之后的终结奖励领完了也不自己关：要点"继续"才去地图，所以领完之后照样出这一帧。
+    /// 不许跳过的一组在没领完时没有离开的候选动作。
     /// </summary>
-    public void EncodeRewards(DecisionPoint point, RunState run, Player me, RewardsSet set)
+    public void EncodeRewards(DecisionPoint point, RunState run, Player me, RewardsSet set, bool terminal)
     {
         Begin(point, Occasion.Rewards, run, me, selection: null);
         point.Rewards = set;
@@ -392,17 +401,27 @@ internal sealed class ObservationEncoder(Vocabulary vocabulary)
             {
                 continue;
             }
-            (int id, int amount, bool obtainable) = reward switch
+            (int id, int amount, bool obtainable, CardModel? card) = reward switch
             {
-                RelicReward { Relic: { } relic } => (vocabulary.Model(relic.Id), Wire.Absent, true),
-                // 药水栏满了的时候游戏不让拿，这一项只给记录，不给候选动作。
-                PotionReward { Potion: { } potion } => (vocabulary.Model(potion.Id), Wire.Absent, me.HasOpenPotionSlots),
-                GoldReward gold => (vocabulary.Enum(RewardType.Gold), gold.Amount, true),
-                CardReward => (vocabulary.Enum(RewardType.Card), Wire.Absent, true),
+                RelicReward { Relic: { } relic } => (vocabulary.Model(relic.Id), Wire.Absent, true, null),
+                // 药水栏满了的时候拿不成（游戏判定为栏满，这一项留着），只给记录，不给候选动作：先用掉或丢掉一瓶（下面的药水候选动作），才拿得了。
+                PotionReward { Potion: { } potion } => (vocabulary.Model(potion.Id), Wire.Absent, me.HasOpenPotionSlots, null),
+                GoldReward gold => (vocabulary.Enum(RewardType.Gold), gold.Amount, true, null),
+                CardReward => (vocabulary.Enum(RewardType.Card), Wire.Absent, true, null),
+                CardRemovalReward => (vocabulary.Enum(RewardType.RemoveCard), Wire.Absent, true, null),
+                // 奖励上画着那张牌（例如被偷走后还回来的牌）。
+                SpecialCardReward special when SpecialCard(special) is { } shown => (vocabulary.Model(shown.Id), Wire.Absent, true, shown),
                 _ => throw new HostFailure(ExitCode.Unexpected, $"这个宿主构建还不会编码这一种奖励：{reward.GetType().Name}。"),
             };
-            EntityDraft entity = new(EntityKind.Option, id, Zone.Offered);
-            SetNoCard(ref entity);
+            EntityDraft entity = new(EntityKind.Option, id, Zone.Offered, auxiliaryId: vocabulary.Model(card?.Enchantment));
+            if (card == null)
+            {
+                SetNoCard(ref entity);
+            }
+            else
+            {
+                SetCard(ref entity, card);
+            }
             SetNoOptionNumbers(ref entity);
             entity.Values[EntityValue.OptionAmount] = amount;
             point.Entities.Add(entity);
@@ -413,10 +432,121 @@ internal sealed class ObservationEncoder(Vocabulary vocabulary)
                     new Binding(BindingKind.TakeReward, $"take_reward {vocabulary.Name(id)}", Reward: reward));
             }
         }
-        if (!set.DisallowSkipping)
+        if (!set.DisallowSkipping || set.AllRewardsSuccessfullySelected)
         {
-            point.Add(new CandidateDraft(CandidateCategory.LeaveOrContinue), new Binding(BindingKind.LeaveRewards, "leave_rewards"));
+            point.Add(new CandidateDraft(CandidateCategory.LeaveOrContinue), new Binding(BindingKind.LeaveRewards, terminal ? "proceed" : "leave_rewards"));
         }
+        AddPotionCandidates(point, me, CurrentCombat());
+    }
+
+    /// <summary>
+    /// 休息点：每个选项一条记录，能点的各一个候选。点过一项之后要是还剩选项，可以离开。
+    /// 点不了的选项（例如没有可升级的牌时的锻造）屏幕上照样显示，记为锁住，不给候选。
+    /// </summary>
+    public void EncodeRestSite(DecisionPoint point, RunState run, Player me, IReadOnlyList<RestSiteOption> options, bool canLeave)
+    {
+        Begin(point, Occasion.RestSite, run, me, selection: null);
+        foreach (RestSiteOption option in options)
+        {
+            EntityDraft entity = new(EntityKind.Option, vocabulary.Subclass(option), Zone.Offered);
+            SetNoCard(ref entity);
+            SetNoOptionNumbers(ref entity);
+            entity.Values[EntityValue.OptionLocked] = option.IsEnabled ? 0 : 1;
+            point.Entities.Add(entity);
+            if (option.IsEnabled)
+            {
+                point.Add(
+                    new CandidateDraft(CandidateCategory.PickOption, point.Entities.Count - 1),
+                    new Binding(BindingKind.PickRestOption, $"rest_option {option.OptionId}", RestOption: option));
+            }
+        }
+        if (canLeave)
+        {
+            point.Add(new CandidateDraft(CandidateCategory.LeaveOrContinue), new Binding(BindingKind.LeaveRoom, "leave_rest_site"));
+        }
+        AddPotionCandidates(point, me, combat: null);
+    }
+
+    /// <summary>
+    /// 商店：每件还在卖的商品一条记录，价格放在金额里；牌带它的公开实例状态，删牌是它自己的种类。
+    /// 金币够的各一个候选动作；随时可以离开。药水栏满了时买药水拿不成，只给记录（和奖励里的药水一样）。
+    /// </summary>
+    public void EncodeShop(DecisionPoint point, RunState run, Player me, MerchantInventory inventory)
+    {
+        Begin(point, Occasion.Shop, run, me, selection: null);
+        foreach (MerchantEntry entry in inventory.AllEntries)
+        {
+            if (!entry.IsStocked)
+            {
+                continue;
+            }
+            bool buyable = entry.EnoughGold;
+            EntityDraft entity;
+            string label;
+            switch (entry)
+            {
+                case MerchantCardEntry { CreationResult.Card: { } card }:
+                    entity = new(EntityKind.Option, vocabulary.Model(card.Id), Zone.Offered, auxiliaryId: vocabulary.Model(card.Enchantment));
+                    SetCard(ref entity, card);
+                    label = $"buy_card {card.Id}+{card.CurrentUpgradeLevel}";
+                    break;
+                case MerchantRelicEntry { Model: { } relic }:
+                    entity = new(EntityKind.Option, vocabulary.Model(relic.Id), Zone.Offered);
+                    SetNoCard(ref entity);
+                    label = $"buy_relic {relic.Id}";
+                    break;
+                case MerchantPotionEntry { Model: { } potion }:
+                    entity = new(EntityKind.Option, vocabulary.Model(potion.Id), Zone.Offered);
+                    SetNoCard(ref entity);
+                    label = $"buy_potion {potion.Id}";
+                    buyable &= me.HasOpenPotionSlots;
+                    break;
+                case MerchantCardRemovalEntry:
+                    entity = new(EntityKind.Option, vocabulary.Subclass(entry), Zone.Offered);
+                    SetNoCard(ref entity);
+                    label = "remove_card";
+                    break;
+                default:
+                    throw new HostFailure(ExitCode.Unexpected, $"这个宿主构建还不会编码这一种商品：{entry.GetType().Name}。");
+            }
+            SetNoOptionNumbers(ref entity);
+            entity.Values[EntityValue.OptionAmount] = entry.Cost;
+            point.Entities.Add(entity);
+            if (buyable)
+            {
+                point.Add(
+                    new CandidateDraft(CandidateCategory.PickOption, point.Entities.Count - 1),
+                    new Binding(BindingKind.BuyShopEntry, $"{label} {entry.Cost}", ShopEntry: entry));
+            }
+        }
+        point.Add(new CandidateDraft(CandidateCategory.LeaveOrContinue), new Binding(BindingKind.LeaveRoom, "leave_shop"));
+        AddPotionCandidates(point, me, combat: null);
+    }
+
+    /// <summary>宝箱还关着：原版宝箱房间里"继续"按钮在开箱之前不亮，玩家只能点箱子打开，另外随时可以用药水、丢药水。</summary>
+    public void EncodeClosedChest(DecisionPoint point, RunState run, Player me)
+    {
+        Begin(point, Occasion.Treasure, run, me, selection: null);
+        point.Add(new CandidateDraft(CandidateCategory.Confirm), new Binding(BindingKind.OpenChest, "open_chest"));
+        AddPotionCandidates(point, me, combat: null);
+    }
+
+    /// <summary>宝箱打开之后：箱里的每件遗物一条记录，拿一件或者跳过。</summary>
+    public void EncodeTreasure(DecisionPoint point, RunState run, Player me, IReadOnlyList<RelicModel> relics)
+    {
+        Begin(point, Occasion.Treasure, run, me, selection: null);
+        for (int i = 0; i < relics.Count; i++)
+        {
+            EntityDraft entity = new(EntityKind.Option, vocabulary.Model(relics[i].Id), Zone.Offered);
+            SetNoCard(ref entity);
+            SetNoOptionNumbers(ref entity);
+            point.Entities.Add(entity);
+            point.Add(
+                new CandidateDraft(CandidateCategory.PickOption, point.Entities.Count - 1),
+                new Binding(BindingKind.PickTreasureRelic, $"take_relic {relics[i].Id}", Index: i));
+        }
+        point.Add(new CandidateDraft(CandidateCategory.Skip), new Binding(BindingKind.SkipTreasureRelic, "skip_relic"));
+        AddPotionCandidates(point, me, combat: null);
     }
 
     /// <summary>当前这一幕的全部地图点，按行、列排序：起点、格子里的点、Boss 点。</summary>
@@ -432,6 +562,8 @@ internal sealed class ObservationEncoder(Vocabulary vocabulary)
         return distinct;
     }
 
+    private static CombatState? CurrentCombat() => CombatManager.Instance.IsInProgress ? CombatManager.Instance.DebugOnlyGetState() : null;
+
     // 全局字段，以及各个场合都带的记录。战斗中带战斗里的记录；不在战斗中带牌组和地图。
     private void Begin(DecisionPoint point, Occasion occasion, RunState run, Player me, SelectionState? selection)
     {
@@ -443,7 +575,7 @@ internal sealed class ObservationEncoder(Vocabulary vocabulary)
         _lastPlayThisTurn.Clear();
         _attackedThisTurn.Clear();
 
-        CombatState? combat = CombatManager.Instance.IsInProgress ? CombatManager.Instance.DebugOnlyGetState() : null;
+        CombatState? combat = CurrentCombat();
         PlayerCombatState? fight = combat == null ? null : me.PlayerCombatState;
 
         int[] globals = point.Globals;

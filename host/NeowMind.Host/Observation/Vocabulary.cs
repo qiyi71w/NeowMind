@@ -179,6 +179,13 @@ internal sealed class Vocabulary
 
     public int CardRewardAlternative(string optionId) => Lookup(1, "CardRewardAlternative." + optionId.ToUpperInvariant());
 
+    /// <summary>休息点选项、商店条目这类按类名登记的种类：<c>基类名.类名</c>。</summary>
+    public int Subclass<TBase>(TBase instance)
+        where TBase : class
+    {
+        return Lookup(1, $"{typeof(TBase).Name}.{instance.GetType().Name}");
+    }
+
     public int EventOption(string textKey) => Lookup(2, textKey);
 
     public int MonsterMove(ModelId monster, string stateId)
