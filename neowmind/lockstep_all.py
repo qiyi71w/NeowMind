@@ -48,7 +48,9 @@ class Compared:
 
     role: str
     record_dir: Path
+    events_sha256: str
     events: list[dict[str, Any]]
+    host: list[dict[str, Any]] | None = None
     result: lockstep.Result | None = None
     failure: str | None = None
     exit_code: int = 0
@@ -66,12 +68,17 @@ class Compared:
         cut = self.result.cut_seq()
         return [e for e in self.events if e.get("run") == 0 and e["seq"] < cut]
 
+    def refused(self) -> set[int]:
+        """记录里宿主照着点了、游戏没给的领奖励（宿主一侧记作 refused 的输入），记录里的序号。"""
+        return {e["record_seq"] for e in self.host or [] if e["kind"] == "input" and e.get("how") == "refused"}
 
-def compare_one(role: str, record_dir: Path, host: Path, capture: Path) -> Compared:
-    compared = Compared(role, record_dir, lockstep.read_events(record_dir / lockstep.EVENTS_FILE))
+
+def compare_one(role: str, record_dir: Path, events_sha256: str, host: Path, capture: Path) -> Compared:
+    compared = Compared(role, record_dir, events_sha256, lockstep.read_events(record_dir / lockstep.EVENTS_FILE))
     try:
         window = lockstep.first_combat_window(compared.events) if role == TRIAL else lockstep.window_of(compared.events)
-        compared.result = lockstep.compare(compared.events, lockstep.replay(host, record_dir, window.until_seq, capture), window)
+        compared.host = lockstep.replay(host, record_dir, window.until_seq, capture)
+        compared.result = lockstep.compare(compared.events, compared.host, window)
     except lockstep.RecordError as error:
         compared.failure, compared.exit_code = f"拒绝比：{error}", 2
     except lockstep.HostError as error:
@@ -111,15 +118,24 @@ def add_counts(total: dict[str, int], counts: dict[str, int]) -> dict[str, int]:
     return total
 
 
-def situations(events: list[dict[str, Any]]) -> dict[str, int]:
-    """数"正式对拍局要碰到的情形"里能从事件流判断的部分（细分的计数，汇总成表见 situation_rows）。"""
+def shuffle_counter(capture: dict[str, Any]) -> int | None:
+    """洗牌用的随机流（整局随机流里的 Shuffle）用到第几个数。洗牌会前进它，把牌放到抽牌堆顶之类不会。"""
+    rngs = ((capture.get("net_state") or {}).get("Rng") or {}).get("Rngs") or []
+    return next((rng.get("counter") for name, rng in rngs if name == "Shuffle"), None)
+
+
+def situations(events: list[dict[str, Any]], refused: set[int]) -> dict[str, int]:
+    """数"正式对拍局要碰到的情形"里能从事件流判断的部分（细分的计数，汇总成表见 situation_rows）。
+    refused 是游戏没给的领奖励点击（记录里的序号），不算领到。"""
     counts: dict[str, int] = {}
 
     def add(name: str) -> None:
         counts[name] = counts.get(name, 0) + 1
 
     pending: set[int] = set()  # 玩家排进队列、还没执行完的战斗动作
-    previous: tuple[tuple[int, int], int, dict[str, int]] | None = None  # 上一个战斗中的比对点：哪场战斗（幕、层）、回合、各牌堆张数
+    previous: tuple[tuple[int, int], int, dict[str, int], int | None] | None = None  # 上一个战斗中的比对点：哪场战斗（幕、层）、回合、各牌堆张数、洗牌随机流
+    history_seen: dict[tuple[int, int], int] = {}  # 每场战斗的战斗历史已经看过几条
+    exhausting: dict[tuple[int, int], set[Any]] = {}  # 每场战斗里打完、结果牌堆是消耗堆、还没进消耗堆的牌（联机牌号）
     exhaust_turns: set[tuple[tuple[int, int], int]] = set()
     longest: dict[tuple[int, int], int] = {}  # 每场战斗打到第几回合
     targets: dict[tuple[int, int], set[int]] = {}  # 每场战斗出牌指向过的敌人
@@ -153,16 +169,30 @@ def situations(events: list[dict[str, Any]]) -> dict[str, int]:
                 battle = (location["act"], location["act_floor"])
                 turn = players[0].get("turnNumber") or 0
                 piles = {pile["pileType"]: len(pile["cards"]) for pile in players[0].get("piles") or []}
+                shuffles = shuffle_counter(event)
                 longest[battle] = max(longest.get(battle, 0), turn)
+                # 战斗历史一场战斗里只往后加。打出的牌在"打完"那条之后才按出牌时定好的结果牌堆移走，
+                # 结果牌堆是消耗堆的那张随后被消耗才算（CardModel.OnPlayWrapper）。
+                entries = ((event.get("extra") or {}).get("history") or {}).get("_entries") or []
+                pending_exhaust = exhausting.setdefault(battle, set())
+                for entry in entries[history_seen.get(battle, 0) :]:
+                    card = ((entry.get("CardPlay") or {}).get("Card") or entry.get("Card") or {}).get("combat_card_id")
+                    if entry.get("$type") == "CardPlayFinishedEntry" and entry["CardPlay"].get("ResultPile") == "Exhaust":
+                        pending_exhaust.add(card)
+                    elif entry.get("$type") == "CardExhaustedEntry":
+                        exhaust_turns.add((battle, entry.get("RoundNumber")))
+                        if card in pending_exhaust:
+                            pending_exhaust.discard(card)
+                            add("打出的牌被消耗")
+                history_seen[battle] = len(entries)
                 if previous is not None and previous[0] == battle:
                     before = previous[2]
-                    if piles.get("Exhaust", 0) > before.get("Exhaust", 0):
-                        exhaust_turns.add((battle, turn))
                     if piles.get("Draw", 0) == 0 and before.get("Draw", 0) > 0:
                         add("抽牌堆抽空")
-                    if piles.get("Draw", 0) > before.get("Draw", 0) and piles.get("Discard", 0) < before.get("Discard", 0):
+                    # 弃牌堆整个洗回抽牌堆：洗牌随机流前进了，弃牌堆从有牌变空。
+                    if before.get("Discard", 0) > 0 and piles.get("Discard", 0) == 0 and None not in (shuffles, previous[3]) and shuffles > previous[3]:
                         add("弃牌堆洗回抽牌堆")
-                previous = (battle, turn, piles)
+                previous = (battle, turn, piles, shuffles)
         elif kind == "decision":
             type_ = event["action"]["type"]
             if event.get("in_combat") and previous is not None and (previous[0], previous[1]) in exhaust_turns and type_ in ("PlayCardAction", "EndPlayerTurnAction"):
@@ -185,16 +215,18 @@ def situations(events: list[dict[str, Any]]) -> dict[str, int]:
         elif kind == "choice_result" and card_reward is not None:
             shown, extra = card_reward
             indexes = event["result"].get("indexes") or []
-            # 序号不小于摆出的牌数时是额外选项（跳过等），见 NCardRewardSelectionScreen.OptionSelected。
-            if indexes and shown <= indexes[0] < shown + len(extra):
+            # 序号小于摆出的牌数是选了那张牌，其余是额外选项（跳过、献祭等），见 NCardRewardSelectionScreen.OptionSelected。
+            if indexes and indexes[0] < shown:
+                add("选牌奖励选了牌")
+            elif indexes and indexes[0] < shown + len(extra):
                 add(f"选牌奖励额外选项 {extra[indexes[0] - shown].get('OptionId')}")
             card_reward = None
+        elif kind == "reward_select" and event["seq"] in refused:
+            continue
         elif kind in ("rest_option", "treasure_pick", "merchant_purchase", "reward_select"):
             add(lockstep.occasion_label(event))
         elif kind in ("reward_skip", "act_ready", "run_ended"):
             add(kind)
-    if exhaust_turns:
-        counts["有牌被消耗的回合"] = len(exhaust_turns)
     for turns in longest.values():
         if turns >= 2:
             add("多回合的战斗")
@@ -210,9 +242,8 @@ def situation_rows(totals: dict[str, int]) -> list[tuple[str, int]]:
     def chosen(predicate: Callable[[str], bool]) -> int:
         return sum(n for key, n in totals.items() if key.startswith("选牌 ") and predicate(key.removeprefix("选牌 ")))
 
-    skipped_card_rewards = totals.get("选牌奖励额外选项 Skip", 0)
     return [
-        ("打出会消耗的牌（有牌被消耗的回合）", totals.get("有牌被消耗的回合", 0)),
+        ("打出会消耗的牌", totals.get("打出的牌被消耗", 0)),
         ("同一回合消耗之后再出牌或结束回合", totals.get("同一回合消耗之后再出牌或结束回合", 0)),
         ("多回合的战斗", totals.get("多回合的战斗", 0)),
         ("前一个动作还在播动画时连着出牌", totals.get("前一个动作没完时连着出牌", 0)),
@@ -227,8 +258,8 @@ def situation_rows(totals: dict[str, int]) -> list[tuple[str, int]]:
         ("从牌组选：升级", chosen(lambda method: method == "FromDeckForUpgrade")),
         ("从牌组选：删牌", chosen(lambda method: method == "FromDeckForRemoval")),
         ("从牌组选：变化", chosen(lambda method: method == "FromDeckForTransformation")),
-        ("战斗奖励里选牌", totals.get("领奖励 CardReward", 0) - skipped_card_rewards),
-        ("跳过选牌奖励", skipped_card_rewards),
+        ("战斗奖励里选牌", totals.get("选牌奖励选了牌", 0)),
+        ("跳过选牌奖励", totals.get("选牌奖励额外选项 Skip", 0)),
         ("Neow 的不同选项（选过几种）", sum(1 for key in totals if key.startswith("Neow 选项 "))),
         ("事件里有多步选项的", totals.get("事件里多步选项", 0)),
         ("休息点休息", totals.get("休息点 HealRestSiteOption", 0)),
@@ -281,7 +312,7 @@ def coverage_of(outcomes: list[Compared]) -> dict[str, Any]:
         for room, labels in c.result.coverage.items():
             add_counts(decisions.setdefault(room, {}), labels)
         compared_kinds |= set(c.result.compared)
-        add_counts(totals, situations(c.in_range()))
+        add_counts(totals, situations(c.in_range(), c.refused()))
     rooms = rooms_total(outcomes)
     rows = situation_rows(totals)
     return {
@@ -303,7 +334,7 @@ def record_entry(c: Compared) -> dict[str, Any]:
     return {
         "role": c.role,
         "record": str(c.record_dir.resolve()),
-        "events_sha256": sha256_of(c.record_dir / lockstep.EVENTS_FILE),
+        "events_sha256": c.events_sha256,
         "seed": started.get("seed"),
         "ascension": started.get("ascension"),
         "character": started.get("character"),
@@ -376,10 +407,12 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="对存下的全部对拍记录重比；全部通过时写通过记录，标准输出是覆盖报告。")
     parser.add_argument("--host", type=Path, required=True, help="宿主的可执行文件；它旁边要有构建时写下的 build-source.txt")
     parser.add_argument("--formal", type=Path, nargs="+", required=True, help="正式对拍记录（记录 mod 的输出目录），各比到有效范围的尽头")
-    parser.add_argument("--trial", type=Path, nargs="*", default=[], help="保留下来的试录（记录 mod 的输出目录），只比到第一场战斗结束")
+    parser.add_argument("--trial", type=Path, nargs="+", required=True, help="保留下来的试录（记录 mod 的输出目录），只比到第一场战斗结束")
     parser.add_argument("--out", type=Path, required=True, help="通过记录（JSON）")
     parser.add_argument("--keep-captures", type=Path, help="把每份记录的宿主一侧比对输入存到这个目录")
     args = parser.parse_args(argv)
+    # 旧的通过记录先删掉：这次没有全部通过时，这个位置上不留通过记录。
+    args.out.unlink(missing_ok=True)
 
     host_assembly = args.host.resolve().with_name(f"{args.host.resolve().stem}.dll")
     try:
@@ -395,12 +428,23 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     inputs = [(TRIAL, path) for path in args.trial] + [(FORMAL, path) for path in args.formal]
+    digests: dict[str, Path] = {}
+    for _, record_dir in inputs:
+        try:
+            digest = sha256_of(record_dir / lockstep.EVENTS_FILE)
+        except OSError as error:
+            print(f"拒绝比：读不了记录 {record_dir}：{error}", file=sys.stderr)
+            return 2
+        if digest in digests:
+            print(f"拒绝比：{record_dir} 和 {digests[digest]} 是同一份记录（事件流相同），一份记录只能算一次。", file=sys.stderr)
+            return 2
+        digests[digest] = record_dir
     outcomes: list[Compared] = []
     with tempfile.TemporaryDirectory(prefix="neowmind-lockstep-all-") as scratch:
         captures = args.keep_captures or Path(scratch)
         captures.mkdir(parents=True, exist_ok=True)
-        for index, (role, record_dir) in enumerate(inputs):
-            compared = compare_one(role, record_dir, args.host, captures / f"{index:02d}-{role}.host.jsonl")
+        for index, ((role, record_dir), digest) in enumerate(zip(inputs, digests)):
+            compared = compare_one(role, record_dir, digest, args.host, captures / f"{index:02d}-{role}.host.jsonl")
             verdict = compared.failure if compared.result is None else compared.result.describe()
             print(f"== {ROLE_NAMES[role]} {record_dir}\n{verdict}", file=sys.stderr)
             outcomes.append(compared)

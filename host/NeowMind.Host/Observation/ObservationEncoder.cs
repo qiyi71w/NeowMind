@@ -349,6 +349,7 @@ internal sealed class ObservationEncoder(Vocabulary vocabulary)
         point.Globals[GlobalField.SelectionMin] = 0;
         point.Globals[GlobalField.SelectionMax] = 1;
         point.CardRewardOptions = cards;
+        point.CardRewardAlternatives = alternatives;
         for (int i = 0; i < cards.Count; i++)
         {
             CardModel card = cards[i].Card;

@@ -1,4 +1,5 @@
 using MegaCrit.Sts2.Core.Entities.Cards;
+using MegaCrit.Sts2.Core.Entities.CardRewardAlternatives;
 using MegaCrit.Sts2.Core.Entities.Creatures;
 using MegaCrit.Sts2.Core.Entities.Merchant;
 using MegaCrit.Sts2.Core.Entities.RestSite;
@@ -73,6 +74,9 @@ internal sealed class DecisionPoint
     /// <summary>选牌奖励的场合：游戏摆出的牌（选牌奖励界面上的那几张）。</summary>
     public IReadOnlyList<CardCreationResult>? CardRewardOptions { get; set; }
 
+    /// <summary>选牌奖励的场合：游戏给的替代选项（跳过等），顺序同候选动作。</summary>
+    public IReadOnlyList<CardRewardAlternative>? CardRewardAlternatives { get; set; }
+
     public void Clear()
     {
         Array.Clear(Globals);
@@ -83,6 +87,7 @@ internal sealed class DecisionPoint
         Rewards = null;
         RewardsTerminal = false;
         CardRewardOptions = null;
+        CardRewardAlternatives = null;
     }
 
     public void Add(CandidateDraft candidate, Binding binding)

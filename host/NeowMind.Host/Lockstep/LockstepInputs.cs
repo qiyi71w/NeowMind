@@ -397,12 +397,14 @@ internal sealed class LockstepInputs(LockstepRecord record) : IDecisionSource
     // 选牌奖励的结果是一个下标：小于牌数是那张牌，其余依次是各个替代选项。
     private int FindCardReward(DecisionPoint point, RecordedInput input)
     {
-        // 游戏摆出的牌，就是实机上选牌奖励界面摆出来的；记下来与记录里界面摆出的比。
+        // 游戏摆出的牌和替代选项，就是实机上选牌奖励界面摆出来的；记下来与记录里界面摆出的比。
         IReadOnlyList<CardCreationResult> options = point.CardRewardOptions!;
         Hooks?.Note("choice_offer", w =>
         {
             w.WritePropertyName("cards");
             StateDump.Write(w, options, expandModels: true);
+            w.WritePropertyName("extra_options");
+            StateDump.Write(w, point.CardRewardAlternatives!, expandModels: true);
         });
         JsonObject result = input.Event["result"]!.AsObject();
         if (result["indexes"] is not JsonArray { Count: 1 } indexes)

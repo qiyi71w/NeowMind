@@ -63,15 +63,15 @@ def make_record() -> list[dict[str, Any]]:
     ]
 
 
-def make_host(record: list[dict[str, Any]], *, reason: str = "death", next_record_seq: int | None = 12) -> list[dict[str, Any]]:
-    """宿主照记录重走时会写出的比对输入：同样的比对点，信封不同。为方便写测试，抄过来的事件沿用记录里的序号。"""
+def make_host(record: list[dict[str, Any]], *, reason: str = "record_end", next_record_seq: int | None = None) -> list[dict[str, Any]]:
+    """宿主照记录重走时会写出的比对输入：同样的比对点，信封不同；默认用完记录里的输入后停下。为方便写测试，抄过来的事件沿用记录里的序号。"""
     until = lockstep.window_of(record).until_seq
     host: list[dict[str, Any]] = [
         {"seq": -2, "kind": "host_lockstep", "game": GAME, "profile_sha256": {"settings.save": "cd" * 32}, "until_seq": until},
         {"seq": -1, "kind": "host_run_started", "local_net_id": 1},
     ]
     for event in record:
-        if event["kind"] in ("capture", "decision", "action_enqueued", "action_executed"):
+        if event["kind"] in ("capture", "decision", "action_enqueued", "action_executed", "rewards_offered", "reward_select", "choice_request"):
             copied = copy.deepcopy(event)
             copied.pop("run")
             copied.pop("ms")
@@ -79,7 +79,11 @@ def make_host(record: list[dict[str, Any]], *, reason: str = "death", next_recor
                 copied["point"]["context"] = copied["point"]["context"].replace("(123)", "(987)")
             host.append(copied)
         elif event["kind"] == "choice_options":
-            host.append({"seq": event["seq"], "kind": "choice_offer", "cards": copy.deepcopy(event["args"]["cards"])})
+            args = event["args"]
+            offer = {"seq": event["seq"], "kind": "choice_offer", "cards": copy.deepcopy(args.get("cards", args.get("options")))}
+            if "extraOptions" in args:
+                offer["extra_options"] = copy.deepcopy(args["extraOptions"])
+            host.append(offer)
     host.append({"seq": 1000, "kind": "host_end", "reason": reason, "message": None, "next_record_seq": next_record_seq})
     return host
 
@@ -92,10 +96,10 @@ def test_identical_points_pass_and_report_coverage() -> None:
     record = make_record()
     result = lockstep.compare(record, make_host(record))
     assert result.passed, result.describe()
-    assert result.compared == {"capture": 3, "choice_offer": 1}
+    assert result.compared == {"capture": 3, "choice_offer": 1, "rewards_offered": 1, "reward_select": 1}
     assert result.actions == 4
-    assert result.uncovered == ["第 11 号 rewards_offered"]
-    assert result.coverage == {"CombatRoom": {"比对点 checksum": 2, "比对点 action_boundary": 1}}
+    assert result.uncovered == []
+    assert result.coverage == {"CombatRoom": {"比对点 checksum": 2, "比对点 action_boundary": 1, "rewards_offered": 1, "领奖励 GoldReward": 1}}
     assert "仍未验证的场合：decision" in result.describe()
 
 
@@ -238,12 +242,78 @@ def test_unchosen_offered_card_is_compared() -> None:
 
 
 def test_offer_of_a_choice_the_host_never_answered_is_not_missing() -> None:
-    record = make_record()
-    host = make_host(record, next_record_seq=10)
+    # 记录在选牌界面上退到了主菜单：宿主用完输入、停在这次选牌上，还没作答，也就没写摆出的牌。
+    record = [e for e in make_record() if e["seq"] <= 9] + [{"seq": 9.5, "kind": "main_menu", "run": 0, "ms": 0}]
+    host = make_host(record)
     host.remove(at(host, 9))
     result = lockstep.compare(record, host)
     assert result.passed, result.describe()
     assert "第 9 号 choice_offer" in result.uncovered
+
+
+def test_host_ending_its_run_before_the_record_runs_out_fails() -> None:
+    # 宿主在第 12 号输入（领奖励）之前就结束了这一局：记录后面没重走的部分不能当成比过了。
+    record = make_record()
+    host = make_host(record, reason="death", next_record_seq=12)
+    host.remove(at(host, 12))
+    mismatch = lockstep.compare(record, host).mismatch
+    assert mismatch is not None
+    assert mismatch.record_seq == 12
+    assert mismatch.what.startswith("宿主在记录的输入用完之前就停下了（death）")
+
+
+def card_reward_record() -> list[dict[str, Any]]:
+    record = make_record()
+    at(record, 9).update(screen="NCardRewardSelectionScreen", args={"options": copy.deepcopy(CARDS), "extraOptions": [{"OptionId": "Skip"}, {"OptionId": "Sacrifice"}]})
+    return record
+
+
+@pytest.mark.parametrize(("extra", "passes"), [([{"OptionId": "Skip"}, {"OptionId": "Sacrifice"}], True), ([{"OptionId": "Sacrifice"}, {"OptionId": "Skip"}], False), ([{"OptionId": "Skip"}], False)])
+def test_card_reward_alternatives_are_compared(extra: list[dict[str, Any]], passes: bool) -> None:
+    record = card_reward_record()
+    host = make_host(record)
+    at(host, 9)["extra_options"] = extra
+    result = lockstep.compare(record, host)
+    assert result.passed is passes, result.describe()
+    if not passes:
+        assert result.mismatch.record_seq == 9 and result.mismatch.path.startswith("/extra_options/")
+
+
+@pytest.mark.parametrize(("owner", "passes"), [("POTION.SWIFT_POTION", True), ("RELIC.BURNING_BLOOD", True), ("CARD.RAMPAGE", False)])
+def test_model_vars_built_on_one_side_only_are_skipped_for_potions_and_relics_only(owner: str, passes: bool) -> None:
+    # 实机画说明时建了数值变量集、宿主还没建：药水和遗物上不比；卡的数值规则会改，照比。
+    record = make_record()
+    host = make_host(record)
+    at(record, 3)["extra"]["players"][0]["models"] = [{"Id": owner, "_dynamicVars": {"_vars": [["Damage", {"_baseValue": 13}]]}}]
+    at(host, 3)["extra"]["players"][0]["models"] = [{"Id": owner, "_dynamicVars": None}]
+    result = lockstep.compare(record, host)
+    assert result.passed is passes, result.describe()
+
+
+CLONE = {"$card": "CARD.BASH", "combat_card_id": None}
+IN_PILE = {"$card": "CARD.BASH", "combat_card_id": 0, "pile": "Hand", "index": 0}
+
+
+@pytest.mark.parametrize(
+    ("upgraded", "record_extra", "host_extra", "passes"),
+    [
+        (True, [CLONE], [], True),  # 升级选牌之后记录多出来的预览克隆不比
+        (False, [CLONE], [], False),  # 没升级选过牌时多出来的照比
+        (True, [], [CLONE], False),  # 宿主有、记录没有的（规则生成的候选牌）照比
+        (True, [CLONE, CLONE], [CLONE], True),  # 宿主的那张在记录里按先后找得到
+    ],
+)
+def test_preview_clones_in_the_combat_card_list(upgraded: bool, record_extra: list[Any], host_extra: list[Any], passes: bool) -> None:
+    record = make_record()
+    if upgraded:
+        record.insert(record.index(at(record, 5)), {"seq": 4.5, "kind": "choice_request", "run": 0, "ms": 0, "method": "FromHandForUpgrade", "args": {}})
+    host = make_host(record)
+    at(record, 8)["extra"]["combat"]["_allCards"] = [IN_PILE, *record_extra]
+    at(host, 8)["extra"]["combat"]["_allCards"] = [IN_PILE, *host_extra]
+    result = lockstep.compare(record, host)
+    assert result.passed is passes, result.describe()
+    if not passes:
+        assert (result.mismatch.record_seq, result.mismatch.path) == (8, "/extra/combat/_allCards/1")
 
 
 def test_host_without_its_card_offer_fails() -> None:
@@ -307,11 +377,7 @@ def test_only_the_outermost_request_of_a_delegating_entry_is_compared(inner: str
     record = make_record()
     record.insert(9, {"seq": 8.5, "kind": "choice_request", "run": 0, "ms": 0, "method": "FromDeckForRemoval", "args": {}})
     host = make_host(record)
-    after = host.index(at(host, 8)) + 1
-    host[after:after] = [
-        {"seq": 8.5, "kind": "choice_request", "method": "FromDeckForRemoval", "args": {}},
-        {"seq": 8.6, "kind": "choice_request", "method": inner, "args": {}},
-    ]
+    host.insert(host.index(at(host, 8.5)) + 1, {"seq": 8.6, "kind": "choice_request", "method": inner, "args": {}})
     result = lockstep.compare(record, host)
     assert result.passed is passes, result.describe()
 
@@ -331,6 +397,8 @@ def test_host_settling_past_a_menu_exit_is_not_compared() -> None:
     assert result.passed, result.describe()
     assert result.beyond == [
         "宿主第 8 号 capture/checksum After player turn phase one end",
+        "宿主第 11 号 rewards_offered",
+        "宿主第 12 号 reward_select",
         "宿主第 7 号 action_executed EndPlayerTurnAction",
         "宿主第 9 号 choice_offer",
     ]

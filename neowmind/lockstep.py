@@ -144,11 +144,14 @@ TURN_HANDOFF_QUEUE_EXCLUDED = {
     "isPaused": "玩家队列暂停与否：回合流程的续体跑没跑，取决于线程调度",
     "isCancellingPlayerDrivenCombatActions": "是否在取消玩家排的战斗动作：同上",
 }
-# 比对点的整场战斗（extra/combat）登记的全部卡（_allCards）里，没有本场联机牌号、也不在任何牌堆里的卡：
-# 实机上升级选牌时界面为预览升级后的样子克隆一张（NUpgradePreview 经 CardScope.CloneCard），克隆会登进这份清单；宿主没有这块界面。
-# 这份清单规则只用来查某张卡在不在这场战斗里，规则拿不到界面的克隆。其余的卡照比。
+# 比对点的整场战斗（extra/combat）登记的全部卡（_allCards）里，没有本场联机牌号、也不在任何牌堆里的卡有两种：
+# 规则生成、还没进牌堆的候选牌（例如发现一张牌时摆出来的），两边都有，照比；实机上升级选牌时界面为预览升级后的样子
+# 克隆的卡（NUpgradePreview 经 CardScope.CloneCard），克隆也会登进这份清单，宿主没有这块界面，规则拿不到界面的克隆。
+# 所以宿主一侧的这种卡要在记录里按先后都找到；记录多出来的，只在本场战斗里升级选过牌之后才当作预览克隆不比。
 COMBAT_CARD_LIST = "_allCards"
-COMBAT_CARD_OUTSIDE_PILES = "不在任何牌堆、没有本场联机牌号的卡：界面预览时克隆的，规则拿不到"
+COMBAT_CARD_OUTSIDE_PILES = "本场战斗里升级选过牌之后，记录比宿主多出来的不在牌堆、没有牌号的卡：界面预览时克隆的，规则拿不到"
+# 选牌入口名里带这个的是升级选牌（FromHandForUpgrade 等）。
+UPGRADE_SELECTION = "Upgrade"
 
 # 任何位置都不比的字段。
 DROPPED_KEYS = {
@@ -168,8 +171,12 @@ LAZY_CACHE_FIELDS = {
     "_resolvedBigIconPath": "能力和遗物的大图标路径，只给界面用",
     "_iconPath": "附魔的图标路径，只给界面用",
     "_dialogueSet": "先古之民的对白，只给界面用",
-    "_dynamicVars": "模型的数值变量集，第一次读数值时按模型的规范值新建（例如实机画药水说明时）",
 }
+# 模型的数值变量集：第一次读数值时按模型的规范值新建。药水和遗物上实机画说明和悬停提示时就建了，宿主不画。
+# 药水的规则不改自己的数值变量；改的几件遗物（几种茶、WingedBoots、WongosMysteryTicket）照它们自己的计数字段写，计数字段照比。
+# 所以只在药水和遗物上一边还没建（null）时不比；卡、事件等其余模型照比（规则会改它们的数值，例如 Rampage 的伤害）。
+MODEL_VARS = "_dynamicVars"
+MODEL_VARS_LAZY_OWNERS = ("POTION.", "RELIC.")
 # 卡的星费：第一次读时从模型拷来并置标志（_starCostSet）。一边标志还没置时这两项都不比。
 STAR_COST_FLAG, STAR_COST_VALUE = "_starCostSet", "_baseStarCost"
 # 卡的费用对象：第一次读费用时按模型的费用新建（规则改费时也会直接换一个）。一边还没建（null）时，
@@ -424,33 +431,43 @@ class RoomTypes:
 @dataclass
 class Side:
     """一边的事件流：本地玩家的编号；每个事件之前最后执行完的动作；每个事件所在的位置（它自己或此前最近一个带位置的事件）
-    和战斗状态（它自己或此前最近一个带联机快照的比对点）；认房间种类用的本局历史。"""
+    和战斗状态（它自己或此前最近一个带联机快照的比对点）；每个事件时这个房间里有没有升级选过牌；认房间种类用的本局历史。"""
 
     local_player: int | None
     last_executed: dict[int, int | None]
     context: dict[int, dict[str, Any] | None]
     state: dict[int, dict[str, Any] | None]
     room_types: RoomTypes
+    upgrade_preview: dict[int, bool]
 
     @classmethod
     def of(cls, events: list[dict[str, Any]]) -> Side:
         last: int | None = None
         latest: dict[str, Any] | None = None
         latest_state: dict[str, Any] | None = None
+        room: tuple[Any, ...] | None = None
+        upgraded = False
         before: dict[int, int | None] = {}
         context: dict[int, dict[str, Any] | None] = {}
         state: dict[int, dict[str, Any] | None] = {}
+        preview: dict[int, bool] = {}
         for event in events:
             before[event["seq"]] = last
             if "location" in event:
                 latest = event
+                here = (event["location"]["act"], event["location"]["act_floor"], event["location"].get("room"))
+                if here != room:
+                    room, upgraded = here, False
             if "net_state" in event:
                 latest_state = event
+            if event["kind"] == "choice_request" and UPGRADE_SELECTION in event["method"]:
+                upgraded = True
             context[event["seq"]] = latest
             state[event["seq"]] = latest_state
+            preview[event["seq"]] = upgraded
             if event["kind"] == "action_executed":
                 last = event["action"]["id"]
-        return cls(local_player_id(events), before, context, state, RoomTypes.of(events))
+        return cls(local_player_id(events), before, context, state, RoomTypes.of(events), preview)
 
     def action_id(self, event: dict[str, Any]) -> int | None:
         """动作序号：时点所在的动作；时点不在某个动作上时（回合阶段、存档），是此前最后执行完的动作。"""
@@ -497,6 +514,15 @@ def compare(record: list[dict[str, Any]], host: list[dict[str, Any]], window: Wi
     found = [compare_ordered(of_kinds(outermost_requests(in_window), ORDERED_KINDS), of_kinds(outermost_requests(host), ORDERED_KINDS), sides, result)]
     found += compare_actions(of_kinds(in_window, ACTION_KINDS), of_kinds(host, ACTION_KINDS), sides, result)
     found.append(compare_offers(record_offers, of_kinds(host, {CHOICE_OFFER}), sides, result, unanswered))
+    # 宿主停下时记录在有效范围里还有没重走的输入（这一局在宿主上先结束了），后面的都没比，算不一致。
+    if host_end.get("reason") != "failure" and host_end.get("next_record_seq") is not None:
+        found.append(
+            Mismatch(
+                what=f"宿主在记录的输入用完之前就停下了（{host_end.get('reason')}）：记录里这个输入和之后的都没有重走",
+                record_seq=host_end["next_record_seq"],
+                point=host_end.get("next_record_kind"),
+            )
+        )
     aligned = {rec for rec, _ in result.aligned}
     result.rooms, result.max_act = rooms_compared([e for e in in_window if e["seq"] in aligned], sides[0])
     mismatches = [m for m in found if m is not None]
@@ -509,7 +535,8 @@ def compare(record: list[dict[str, Any]], host: list[dict[str, Any]], window: Wi
 
 
 def rooms_compared(events: list[dict[str, Any]], side: Side) -> tuple[dict[str, int], int | None]:
-    """比到的房间按种类数（对上的比对点各在哪个房间里，同一层里同一类房间算一个），以及比到的最远的幕。"""
+    """比到的房间按种类数，以及比到的最远的幕。对上的比对点各在哪个房间里（不带位置的算此前最近一个位置所在的房间），
+    同一层里同一类房间算一个。进地图点时的那次存档本身还没进房间，不算。"""
     entered: dict[tuple[int, int, str], str] = {}
     acts: list[int] = []
     for event in events:
@@ -518,8 +545,10 @@ def rooms_compared(events: list[dict[str, Any]], side: Side) -> tuple[dict[str, 
             continue
         location = where["location"]
         acts.append(location["act"])
-        if location.get("room"):
-            entered[(location["act"], location["act_floor"], location["room"])] = side.room_types.of_location(location) or location["room"]
+        kind = side.room_types.of_location(location)
+        if kind is None or ("location" in event and not location.get("room")):
+            continue
+        entered[(location["act"], location["act_floor"], location.get("room") or ROOM_CLASSES.get(kind, kind))] = kind
     rooms: dict[str, int] = {}
     for kind in entered.values():
         rooms[kind] = rooms.get(kind, 0) + 1
@@ -592,7 +621,8 @@ def compare_ordered(record: list[dict[str, Any]], host: list[dict[str, Any]], si
                 host_seq=hst["seq"],
                 **where,
             )
-        difference = first_difference(normalize(rec, record_side.local_player), normalize(hst, host_side.local_player))
+        rec_body, host_body = normalize(rec, record_side.local_player), normalize(hst, host_side.local_player)
+        difference = first_difference(without_preview_clones(rec_body, host_body, record_side.upgrade_preview.get(rec["seq"], False)), host_body)
         if difference is not None:
             return field_mismatch(difference, rec, hst, where)
         result.aligned.append((rec["seq"], hst["seq"]))
@@ -745,7 +775,11 @@ def offers_of(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
         cards = event["eligible"] if "eligible" in event else args.get("cards", args.get("options"))
         if event.get("method") == "RefreshOptions" and offers and offers[-1]["cards"] == cards:
             continue
-        offers.append({"seq": event["seq"], "kind": "choice_offer", "cards": cards})
+        offer = {"seq": event["seq"], "kind": "choice_offer", "cards": cards}
+        # 选牌奖励界面另有替代选项（跳过等）。
+        if "extraOptions" in args:
+            offer["extra_options"] = args["extraOptions"]
+        offers.append(offer)
     return offers
 
 
@@ -841,16 +875,31 @@ def normalize(event: dict[str, Any], local: int | None) -> Any:
         if isinstance(queues, dict) and isinstance(queues.get("_actionQueues"), list):
             stripped = [{k: v for k, v in queue.items() if k not in TURN_HANDOFF_QUEUE_EXCLUDED} for queue in queues["_actionQueues"]]
             body["extra"] = {**body["extra"], "action_queues": {**queues, "_actionQueues": stripped}}
-    combat = (body.get("extra") or {}).get("combat") if event["kind"] == "capture" else None
-    if isinstance(combat, dict) and isinstance(combat.get(COMBAT_CARD_LIST), list):
-        cards = [card for card in combat[COMBAT_CARD_LIST] if not _outside_piles(card)]
-        body["extra"] = {**body["extra"], "combat": {**combat, COMBAT_CARD_LIST: cards}}
     return _scrub(body, local)
 
 
 def _outside_piles(card: Any) -> bool:
     """卡的引用没有本场联机牌号，也不在任何牌堆里。"""
     return isinstance(card, dict) and "$card" in card and card.get("combat_card_id") is None and "pile" not in card
+
+
+def without_preview_clones(record: Any, host: Any, previewed: bool) -> Any:
+    """记录一侧去掉升级预览的克隆（见 COMBAT_CARD_LIST）：本场战斗里升级选过牌之后，整场战斗登记的全部卡里
+    不在牌堆、没有牌号的卡，按先后对上宿主一侧的同类卡，对不上的那些。没升级选过牌时原样比。"""
+    combat = (record.get("extra") or {}).get("combat") if previewed and isinstance(record, dict) else None
+    host_combat = (host.get("extra") or {}).get("combat") if isinstance(host, dict) else None
+    if not (isinstance(combat, dict) and isinstance(combat.get(COMBAT_CARD_LIST), list) and isinstance(host_combat, dict) and isinstance(host_combat.get(COMBAT_CARD_LIST), list)):
+        return record
+    expected = iter([card for card in host_combat[COMBAT_CARD_LIST] if _outside_piles(card)])
+    wanted = next(expected, None)
+    kept = []
+    for card in combat[COMBAT_CARD_LIST]:
+        if _outside_piles(card):
+            if card != wanted:
+                continue
+            wanted = next(expected, None)
+        kept.append(card)
+    return {**record, "extra": {**record["extra"], "combat": {**combat, COMBAT_CARD_LIST: kept}}}
 
 
 def _run_save_compared(run_save: dict[str, Any]) -> dict[str, Any]:
@@ -904,6 +953,13 @@ def _is_runtime_object(value: Any) -> bool:
 def _unset_caches(record: dict[str, Any], host: dict[str, Any]) -> set[str]:
     """这一层里一边还没算的按需缓存，这一回不比。"""
     unset = {key for key in LAZY_CACHE_FIELDS if key in record and key in host and (record[key] is None or host[key] is None)}
+    if (
+        MODEL_VARS in record
+        and MODEL_VARS in host
+        and (record[MODEL_VARS] is None or host[MODEL_VARS] is None)
+        and str(record.get("Id") or "").startswith(MODEL_VARS_LAZY_OWNERS)
+    ):
+        unset.add(MODEL_VARS)
     if record.get(STAR_COST_FLAG) is False or host.get(STAR_COST_FLAG) is False:
         unset |= {STAR_COST_FLAG, STAR_COST_VALUE}
     if ENERGY_COST in record and ENERGY_COST in host and (record[ENERGY_COST] is None) != (host[ENERGY_COST] is None):
@@ -973,12 +1029,18 @@ def first_difference(record: Any, host: Any, path: str = "") -> tuple[str, Any, 
 def replay(host: Path, record_dir: Path, until_seq: int, capture_out: Path) -> list[dict[str, Any]]:
     """让宿主照记录重走，读回宿主一侧的比对输入。宿主拒绝重走（退出码 11）报 RecordError，出错退出报 HostError。"""
     command = [str(host), "lockstep", "--record", str(record_dir), "--until-seq", str(until_seq), "--capture-out", str(capture_out)]
-    finished = subprocess.run(command, capture_output=True, text=True, check=False)
+    try:
+        finished = subprocess.run(command, capture_output=True, text=True, check=False)
+    except OSError as error:
+        raise HostError(f"宿主起不来：{error}") from error
     if finished.returncode == 11:
         raise RecordError(finished.stderr.strip())
     if finished.returncode not in (0, 10):
         raise HostError(f"宿主出错退出（{finished.returncode}）：{finished.stderr.strip()}")
-    return read_events(capture_out)
+    try:
+        return read_events(capture_out)
+    except OSError as error:
+        raise HostError(f"宿主没写出比对输入：{error}") from error
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -991,8 +1053,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--trial", action="store_true", help="试录：只比到第一场战斗结束")
     args = parser.parse_args(argv)
 
-    record = read_events(args.record / EVENTS_FILE)
     try:
+        record = read_events(args.record / EVENTS_FILE)
         window = first_combat_window(record) if args.trial else window_of(record)
         if args.host_capture is not None:
             host = read_events(args.host_capture)
@@ -1000,6 +1062,9 @@ def main(argv: list[str] | None = None) -> int:
             with tempfile.TemporaryDirectory(prefix="neowmind-lockstep-") as scratch:
                 host = replay(args.host, args.record, window.until_seq, args.keep_capture or Path(scratch) / "host.jsonl")
         result = compare(record, host, window)
+    except OSError as error:
+        print(f"拒绝比：读不了记录或比对输入：{error}", file=sys.stderr)
+        return 2
     except RecordError as error:
         print(f"拒绝比：{error}", file=sys.stderr)
         return 2

@@ -27,7 +27,7 @@ with open(args["--capture-out"], "w", encoding="utf-8") as out:
 """
 
 
-def make_events(rooms: list[tuple[int, str, str]], ascension: int = 0) -> list[dict[str, Any]]:
+def make_events(rooms: list[tuple[int, str, str]], ascension: int = 0, seed: str = "SEED") -> list[dict[str, Any]]:
     """一局：依次进的房间（幕、种类、房间类），每个房间一个存档比对点（房间结束前的存档），最后退到主菜单。
     各幕的层从 1 数；整局状态的本局历史按这些房间写，先古之民的点（种类写 ancient）里进的是事件房间。"""
     history: list[list[dict[str, Any]]] = []
@@ -39,7 +39,7 @@ def make_events(rooms: list[tuple[int, str, str]], ascension: int = 0) -> list[d
         located.append({"act": act, "act_floor": len(history[act]), "map_coord": None, "room": room})
     events: list[dict[str, Any]] = [
         {"seq": 0, "kind": "launch", "run": -1, "ms": 0, "game": GAME, "profile_copy": PROFILE},
-        {"seq": 1, "kind": "run_started", "run": 0, "ms": 0, "from_save": False, "loaded_mods": ["NeowMindRecorder"], "players": [{"net_id": 1}], "seed": "SEED", "ascension": ascension},
+        {"seq": 1, "kind": "run_started", "run": 0, "ms": 0, "from_save": False, "loaded_mods": ["NeowMindRecorder"], "players": [{"net_id": 1}], "seed": seed, "ascension": ascension},
     ]
     for location in located:
         events.append(
@@ -60,13 +60,18 @@ def make_events(rooms: list[tuple[int, str, str]], ascension: int = 0) -> list[d
     return events
 
 
-def host_of(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """宿主照这份记录重走时写的比对输入：同样的比对点；停在记录用完输入的地方。"""
+def host_of(events: list[dict[str, Any]], notes: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+    """宿主照这份记录重走时写的比对输入：同样的比对点和摆出的牌，另加宿主自己记下的输入（notes）；停在记录用完输入的地方。"""
     host: list[dict[str, Any]] = [
         {"seq": -2, "kind": "host_lockstep", "game": GAME, "profile_sha256": {"settings.save": "cd" * 32}, "until_seq": None},
         {"seq": -1, "kind": "host_run_started", "local_net_id": 1},
     ]
-    host += [{k: v for k, v in e.items() if k not in ("run", "ms")} for e in events if e["kind"] == "capture"]
+    for event in events:
+        if event["kind"] in lockstep.ORDERED_KINDS:
+            host.append({k: v for k, v in event.items() if k not in ("run", "ms")})
+        elif event["kind"] == "choice_options":
+            host.append({"seq": event["seq"], "kind": "choice_offer", "cards": event["args"]["options"], "extra_options": event["args"]["extraOptions"]})
+    host += notes or []
     host.append({"seq": 10_000, "kind": "host_end", "reason": "record_end", "message": None, "next_record_seq": None})
     return host
 
@@ -92,12 +97,16 @@ def fake_host(tmp_path: Path, commit: str | None = None) -> Path:
     return host
 
 
+def a_trial(tmp_path: Path) -> Path:
+    """保留下来的试录：第一场战斗打完就退了。"""
+    directory = tmp_path / "trial-00" / "record"
+    return directory if directory.exists() else store(directory, make_events([(0, "monster", "CombatRoom")], seed="TRIAL"))
+
+
 def run(tmp_path: Path, host: Path, formal: list[Path], trial: list[Path] | None = None) -> tuple[int, Path]:
     out = tmp_path / "pass.json"
-    argv = ["--host", str(host), "--formal", *map(str, formal), "--out", str(out), "--keep-captures", str(tmp_path / "captures")]
-    if trial:
-        argv += ["--trial", *map(str, trial)]
-    return lockstep_all.main(argv), out
+    argv = ["--host", str(host), "--formal", *map(str, formal), "--trial", *map(str, trial or [a_trial(tmp_path)])]
+    return lockstep_all.main([*argv, "--out", str(out), "--keep-captures", str(tmp_path / "captures")]), out
 
 
 def test_pass_record_binds_sources_and_lists_each_record_with_its_range(tmp_path: Path) -> None:
@@ -128,7 +137,7 @@ def test_hard_floor_counts_formal_records_only(tmp_path: Path, ascensions: tuple
     # 第一局走遍七种房间并进入第二幕；另两局只打一场普通战斗。
     every_room = [(0, kind, room) for kind, room in EVERY_ROOM] + [(1, "ancient", "EventRoom")]
     plans = [every_room, [(0, "monster", "CombatRoom")], [(0, "monster", "CombatRoom")]]
-    formal = [store(tmp_path / f"formal-{i}" / "record", make_events(plan, ascension)) for i, (plan, ascension) in enumerate(zip(plans, ascensions))]
+    formal = [store(tmp_path / f"formal-{i}" / "record", make_events(plan, ascension, seed=f"SEED{i}")) for i, (plan, ascension) in enumerate(zip(plans, ascensions))]
 
     result, out = run(tmp_path, fake_host(tmp_path), formal)
 
@@ -139,16 +148,104 @@ def test_hard_floor_counts_formal_records_only(tmp_path: Path, ascensions: tuple
     assert floor["met"] is (code == 0)
 
 
-def test_a_mismatching_record_leaves_no_pass_record(tmp_path: Path) -> None:
-    events = make_events([(0, "monster", "CombatRoom")])
+def test_a_failed_recomparison_leaves_no_pass_record_behind(tmp_path: Path) -> None:
+    good = store(tmp_path / "formal-01" / "record", make_events([(0, "monster", "CombatRoom")]))
+    host = fake_host(tmp_path)
+    assert run(tmp_path, host, [good])[1].exists()
+    events = make_events([(0, "monster", "CombatRoom")], ascension=10)
     host_events = host_of(events)
     host_events[2]["run_save"] = {"map_point_history": []}
-    formal = store(tmp_path / "formal-01" / "record", events, host_events)
+    bad = store(tmp_path / "formal-02" / "record", events, host_events)
 
-    code, out = run(tmp_path, fake_host(tmp_path), [formal])
+    code, out = run(tmp_path, host, [good, bad])
 
     assert code == 1
     assert not out.exists()
+
+
+def test_the_same_record_given_twice_is_refused(tmp_path: Path) -> None:
+    formal = store(tmp_path / "formal-01" / "record", make_events([(0, "monster", "CombatRoom")]))
+    copy = tmp_path / "backup" / "record"
+    copy.mkdir(parents=True)
+    for name in (lockstep.EVENTS_FILE, "host.json"):
+        (copy / name).write_bytes((formal / name).read_bytes())
+    host = fake_host(tmp_path)
+
+    for twice in ([formal, formal], [formal, copy]):
+        code, out = run(tmp_path, host, twice)
+        assert code == 2
+        assert not out.exists()
+
+
+def test_a_missing_record_is_refused_and_a_host_that_cannot_start_is_a_host_error(tmp_path: Path) -> None:
+    formal = store(tmp_path / "formal-01" / "record", make_events([(0, "monster", "CombatRoom")]))
+    host = fake_host(tmp_path)
+    assert run(tmp_path, host, [tmp_path / "formal-02" / "record"])[0] == 2
+    host.chmod(0o644)
+    assert run(tmp_path, host, [formal])[0] == 3
+
+
+def test_a_room_with_only_decisions_compared_still_counts(tmp_path: Path) -> None:
+    # 进了休息点、选完就退了：休息点里没有带房间的比对点，只有进地图点时的存档和休息点的选项。
+    events = make_events([(0, "monster", "CombatRoom"), (0, "rest_site", "RestSiteRoom")])
+    entering = events[3]
+    entering["location"]["room"] = None
+    entering["point"]["pre_finished_room"] = None
+    events.insert(4, {"seq": 3.5, "kind": "rest_option", "run": 0, "ms": 0, "options": [{"$type": "SmithRestSiteOption"}], "index": 0})
+    formal = store(tmp_path / "formal-01" / "record", events)
+
+    code, out = run(tmp_path, fake_host(tmp_path), [formal])
+
+    assert code == lockstep_all.EXIT_FLOOR_NOT_MET
+    assert json.loads(out.read_text(encoding="utf-8"))["records"][1]["rooms"] == {"monster": 1, "rest_site": 1}
+
+
+def test_situations_count_rewards_taken_and_cards_picked(tmp_path: Path) -> None:
+    # 满栏时点了两次药水奖励，游戏只给了一次；选牌奖励里选的是献祭，不是牌。
+    events = make_events([(0, "monster", "CombatRoom")])[:-1]
+    n = len(events)
+    cards = [{"$type": "Bash", "Id": "CARD.BASH"}, {"$type": "Anger", "Id": "CARD.ANGER"}]
+    events += [
+        {"seq": n, "kind": "reward_select", "run": 0, "ms": 0, "reward": {"$type": "PotionReward"}},
+        {"seq": n + 1, "kind": "reward_select", "run": 0, "ms": 0, "reward": {"$type": "PotionReward"}},
+        {"seq": n + 2, "kind": "reward_select", "run": 0, "ms": 0, "reward": {"$type": "CardReward"}},
+        {"seq": n + 3, "kind": "choice_options", "run": 0, "ms": 0, "screen": "NCardRewardSelectionScreen", "args": {"options": cards, "extraOptions": [{"OptionId": "Skip"}, {"OptionId": "Sacrifice"}]}},
+        {"seq": n + 4, "kind": "choice_result", "run": 0, "ms": 0, "result": {"indexes": [3]}},
+        {"seq": n + 5, "kind": "main_menu", "run": 0, "ms": 0},
+    ]
+    formal = store(tmp_path / "formal-01" / "record", events, host_of(events, [{"seq": 5000, "kind": "input", "record_seq": n, "how": "refused"}]))
+
+    code, out = run(tmp_path, fake_host(tmp_path), [formal])
+
+    assert code == lockstep_all.EXIT_FLOOR_NOT_MET
+    situations = json.loads(out.read_text(encoding="utf-8"))["coverage"]["situations"]
+    assert (situations["领药水奖励"], situations["战斗奖励里选牌"], situations["跳过选牌奖励"]) == (1, 0, 0)
+
+
+def test_only_a_card_sent_to_exhaust_by_its_own_play_counts_as_played_and_exhausted(tmp_path: Path) -> None:
+    # 游戏先记"打完"，再按出牌时定好的结果牌堆把牌移进消耗堆；出牌途中被别的牌的效果消耗掉的不算。
+    def play(type_: str, card: int, pile: str) -> dict[str, Any]:
+        return {"$type": type_, "RoundNumber": 1, "CardPlay": {"Card": {"combat_card_id": card}, "ResultPile": pile}}
+
+    exhausted = [{"$type": "CardExhaustedEntry", "RoundNumber": 1, "Card": {"combat_card_id": card}} for card in (3, 5)]
+    events = make_events([(0, "monster", "CombatRoom")])
+    events[2]["net_state"] = {"Players": [{"turnNumber": 1, "piles": []}]}
+    events[2]["extra"]["history"] = {
+        "_entries": [
+            play("CardPlayStartedEntry", 3, "Exhaust"),
+            play("CardPlayFinishedEntry", 3, "Exhaust"),
+            exhausted[0],
+            play("CardPlayStartedEntry", 4, "Discard"),
+            exhausted[1],
+            play("CardPlayFinishedEntry", 4, "Discard"),
+        ]
+    }
+    formal = store(tmp_path / "formal-01" / "record", events)
+
+    code, out = run(tmp_path, fake_host(tmp_path), [formal])
+
+    assert code == lockstep_all.EXIT_FLOOR_NOT_MET
+    assert json.loads(out.read_text(encoding="utf-8"))["coverage"]["situations"]["打出会消耗的牌"] == 1
 
 
 def test_host_built_from_another_commit_is_refused_before_replaying(tmp_path: Path) -> None:
