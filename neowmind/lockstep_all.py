@@ -418,15 +418,32 @@ class _LenientParser(argparse.ArgumentParser):
 
 
 def requested_out(argv: list[str] | None) -> Path | None:
-    """命令里给的 --out，不管别的参数写没写对；只是看帮助（-h）时不算。"""
+    """命令里给的 --out，不管别的参数写没写对。"""
     parser = _LenientParser(add_help=False)
     parser.add_argument("--out", type=Path)
-    parser.add_argument("-h", "--help", action="store_true")
     try:
         known, _ = parser.parse_known_args(argv)
     except ValueError:
         return None
-    return None if known.help else known.out
+    return known.out
+
+
+def clear_old_pass_record(out: Path) -> str | None:
+    """删掉 out 处旧的通过记录（check 是 lockstep 的 JSON）。那里是别的东西（例如一份对拍记录）时不动它；
+    不动或删不掉时返回拒绝比的理由。"""
+    if not out.exists():
+        return None
+    try:
+        old = json.loads(out.read_bytes())
+    except (OSError, ValueError):
+        old = None
+    if not (isinstance(old, dict) and old.get("check") == "lockstep"):
+        return f"{out} 处已有别的东西，不是通过记录；不动它，换一个 --out。"
+    try:
+        out.unlink()
+    except OSError as error:
+        return f"删不掉 {out} 处旧的通过记录：{error}"
+    return None
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -434,17 +451,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--host", type=Path, required=True, help="宿主的可执行文件；它旁边要有构建时写下的 build-source.txt")
     parser.add_argument("--formal", type=Path, nargs="+", required=True, help="正式对拍记录（记录 mod 的输出目录），各比到有效范围的尽头")
     parser.add_argument("--trial", type=Path, nargs="+", required=True, help="保留下来的试录（记录 mod 的输出目录），只比到第一场战斗结束")
-    parser.add_argument("--out", type=Path, required=True, help="通过记录（JSON）")
+    parser.add_argument("--out", type=Path, required=True, help="通过记录（JSON）；那里原有的通过记录开始重比时就删掉")
     parser.add_argument("--keep-captures", type=Path, help="把每份记录的宿主一侧比对输入存到这个目录")
-    # 旧的通过记录先删掉，命令行写错、缺参数而拒绝比时也一样：这次没有全部通过时，这个位置上不留通过记录。
-    out = requested_out(argv)
-    if out is not None:
-        try:
-            out.unlink(missing_ok=True)
-        except OSError as error:
-            print(f"拒绝比：删不掉 {out} 处旧的通过记录：{error}", file=sys.stderr)
-            return 2
-    args = parser.parse_args(argv)
+    # 旧的通过记录先删掉，命令写错、缺参数而拒绝比时也一样：这次没有全部通过时，这个位置上不留通过记录。只是看帮助时不动。
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as refused:
+        out = requested_out(argv) if refused.code != 0 else None
+        reason = clear_old_pass_record(out) if out is not None else None
+        if reason is not None:
+            print(f"拒绝比：{reason}", file=sys.stderr)
+        raise
+    reason = clear_old_pass_record(args.out)
+    if reason is not None:
+        print(f"拒绝比：{reason}", file=sys.stderr)
+        return 2
 
     host_assembly = args.host.resolve().with_name(f"{args.host.resolve().stem}.dll")
     try:

@@ -189,13 +189,35 @@ def test_a_refused_command_line_leaves_no_pass_record_behind(tmp_path: Path) -> 
     host = fake_host(tmp_path)
     out = run(tmp_path, host, [formal])[1]
     stale = out.read_text(encoding="utf-8")
-    # 沿用没有 --trial 的旧命令；--trial 后面没给记录。
-    for trial in ([], ["--trial"]):
+    trial = str(a_trial(tmp_path))
+    # 沿用没有 --trial 的旧命令；--trial 后面没给记录；--host 没给值，后面跟着 --help。
+    for argv in (["--host", str(host), "--formal", str(formal)], ["--host", str(host), "--formal", str(formal), "--trial"], ["--formal", str(formal), "--trial", trial, "--host", "--help"]):
         out.write_text(stale, encoding="utf-8")
         with pytest.raises(SystemExit) as refused:
-            lockstep_all.main(["--host", str(host), "--formal", str(formal), *trial, "--out", str(out)])
+            lockstep_all.main([*argv, "--out", str(out)])
         assert refused.value.code == 2
         assert not out.exists()
+    # 只是看帮助：不动。
+    out.write_text(stale, encoding="utf-8")
+    with pytest.raises(SystemExit) as helped:
+        lockstep_all.main(["--help", "--out", str(out)])
+    assert helped.value.code == 0
+    assert out.read_text(encoding="utf-8") == stale
+
+
+def test_an_out_path_that_is_not_a_pass_record_is_left_alone(tmp_path: Path) -> None:
+    # --out 误指到一份对拍记录的事件流：命令写对、写错都拒绝比，记录一个字节都不动。
+    formal = store(tmp_path / "formal-01" / "record", make_events([(0, "monster", "CombatRoom")]))
+    stream = formal / lockstep.EVENTS_FILE
+    original = stream.read_bytes()
+    host = fake_host(tmp_path)
+
+    assert lockstep_all.main(["--host", str(host), "--formal", str(formal), "--trial", str(a_trial(tmp_path)), "--out", str(stream)]) == 2
+    with pytest.raises(SystemExit) as refused:
+        lockstep_all.main(["--host", str(host), "--formal", str(formal), "--out", str(stream)])
+
+    assert refused.value.code == 2
+    assert stream.read_bytes() == original
 
 
 @pytest.mark.parametrize("stream", [None, b"not gzip", gzip.compress(b'{"seq": 0, "kind": "launch"}\n{"seq": 1,\n')], ids=["missing", "not-gzip", "line-not-json"])
