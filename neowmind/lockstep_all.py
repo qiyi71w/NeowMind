@@ -11,7 +11,6 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import stat
 import subprocess
 import sys
 import tempfile
@@ -19,7 +18,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Any
 
 from neowmind import lockstep
 
@@ -411,90 +410,32 @@ def report(passed: dict[str, Any], outcomes: list[Compared]) -> str:
     return "\n\n".join(parts) + "\n"
 
 
-OUT_OPTION = "--out"
-
-
-class _OutOnlyParser(argparse.ArgumentParser):
-    """只认 --out 的旁路解析器；解析不了时报 ValueError，不退出进程。"""
-
-    def error(self, message: str) -> NoReturn:
-        raise ValueError(message)
-
-
-def requested_outs(argv: list[str]) -> list[Path]:
-    """命令里明确写出的每个 --out 路径，按命令行解析的同一套规则认（不认缩写、`--` 之后的不算、以 - 开头的值照同样的规矩），
-    不管别的参数写没写对。"""
-    parser = _OutOnlyParser(add_help=False, allow_abbrev=False)
-    parser.add_argument(OUT_OPTION, nargs="?", action="append", default=[])
-    try:
-        known, _ = parser.parse_known_args(argv)
-    except ValueError:
-        return []
-    return [Path(value) for value in known.out if value]
-
-
-def clear_old_pass_record(out: Path) -> str | None:
-    """删掉 out 处旧的通过记录：普通文件，内容是 check 为 lockstep 的 JSON。那里是别的东西（别的文件、目录、链接、管道，
-    例如误指到的一份对拍记录）或看不了时不动它。不动或删不掉时返回拒绝比的理由。"""
-    try:
-        mode = out.lstat().st_mode
-    except FileNotFoundError:
-        return None
-    except OSError as error:
-        return f"看不了 {out}：{error}"
-    try:
-        old = json.loads(out.read_bytes()) if stat.S_ISREG(mode) else None
-    except (OSError, ValueError):
-        old = None
-    if not (isinstance(old, dict) and old.get("check") == "lockstep"):
-        return f"{out} 处已有别的东西，不是通过记录；不动它，换一个 --out。"
-    try:
-        out.unlink()
-    except OSError as error:
-        return f"删不掉 {out} 处旧的通过记录：{error}"
-    return None
-
-
-def clear_old_pass_records(outs: list[Path]) -> bool:
-    """清掉每个 --out 处旧的通过记录；有一处不动或删不掉时报出理由，返回 False。"""
-    cleared = True
-    for out in outs:
-        reason = clear_old_pass_record(out)
-        if reason is not None:
-            print(f"拒绝比：{reason}", file=sys.stderr)
-            cleared = False
-    return cleared
-
-
 def capture_name(index: int, role: str) -> str:
     """第 index 份记录（从 0 数）的宿主一侧比对输入的文件名。"""
     return f"{index:02d}-{role}.host.jsonl"
 
 
 def main(argv: list[str] | None = None) -> int:
-    argv = sys.argv[1:] if argv is None else argv
-    # 不认缩写：通过记录的位置只能写成完整的 --out，命令写错时也认得出来。
-    parser = argparse.ArgumentParser(description="对存下的全部对拍记录重比；全部通过时写通过记录，标准输出是覆盖报告。", allow_abbrev=False)
+    parser = argparse.ArgumentParser(description="对存下的全部对拍记录重比；全部通过时写通过记录，标准输出是覆盖报告。")
     parser.add_argument("--host", type=Path, required=True, help="宿主的可执行文件；它旁边要有构建时写下的 build-source.txt")
     parser.add_argument("--formal", type=Path, nargs="+", required=True, help="正式对拍记录（记录 mod 的输出目录），各比到有效范围的尽头")
     parser.add_argument("--trial", type=Path, nargs="+", required=True, help="保留下来的试录（记录 mod 的输出目录），只比到第一场战斗结束")
-    parser.add_argument(OUT_OPTION, type=Path, required=True, help="通过记录（JSON）；那里原有的通过记录开始重比时就删掉")
+    parser.add_argument("--out", type=Path, required=True, help="通过记录（JSON），要是还不存在的路径；全部通过时才新建")
     parser.add_argument("--keep-captures", type=Path, help="把每份记录的宿主一侧比对输入存到这个目录")
-    # 旧的通过记录先删掉（命令里明确写出的每个 --out），命令写错、缺参数而拒绝比时也一样：这次没有全部通过时，
-    # 这些位置上不留通过记录。只是看帮助时不动。
-    outs = requested_outs(argv)
+    args = parser.parse_args(argv)
+    # 通过记录只写到还不存在的路径：那里已有东西（含上次的通过记录）或看不了就拒绝比，什么都不删、不覆盖。
+    # 所以 --out 处有通过记录，就是写它的那次重比全部通过了；没通过、被拒绝或命令写错的重比都不会在那里留下通过记录。
     try:
-        args = parser.parse_args(argv)
-    except SystemExit as refused:
-        if refused.code != 0:
-            clear_old_pass_records(outs)
-        raise
-    if not clear_old_pass_records(outs):
+        args.out.lstat()
+    except FileNotFoundError:
+        pass
+    except OSError as error:
+        print(f"拒绝比：看不了 {args.out}：{error}", file=sys.stderr)
+        return 2
+    else:
+        print(f"拒绝比：{args.out} 处已有东西；通过记录只新建，上次的通过记录要先挪走，或者换一个 --out。", file=sys.stderr)
         return 2
     inputs = [(TRIAL, path) for path in args.trial] + [(FORMAL, path) for path in args.formal]
-    if args.keep_captures is not None and args.out.resolve() in {(args.keep_captures / capture_name(index, role)).resolve() for index, (role, _) in enumerate(inputs)}:
-        print(f"拒绝比：--out {args.out} 和 --keep-captures 要存的一份宿主一侧比对输入是同一个文件。", file=sys.stderr)
-        return 2
 
     host_assembly = args.host.resolve().with_name(f"{args.host.resolve().stem}.dll")
     try:
@@ -553,15 +494,18 @@ def main(argv: list[str] | None = None) -> int:
         "formal_rooms": rooms_total(formal),
         "coverage": coverage_of(outcomes),
     }
-    # 只新建：开始时已经清掉旧的通过记录，这时那里有了东西（例如大小写不同、同一个落盘文件的一份比对输入）就不覆盖它。
+    # 只新建：重比期间 --out 处有了东西（例如同一个落盘文件的一份比对输入）就不写；写到一半出错时删掉自己刚建的文件。
     try:
         args.out.parent.mkdir(parents=True, exist_ok=True)
-        with args.out.open("x", encoding="utf-8") as written:
-            written.write(json.dumps(passed, ensure_ascii=False, indent=2) + "\n")
-    except FileExistsError:
-        print(f"拒绝比：{args.out} 处已有别的东西（开始重比时还没有）；不覆盖它，通过记录没写。", file=sys.stderr)
-        return 2
+        written = args.out.open("x", encoding="utf-8")
     except OSError as error:
+        print(f"拒绝比：通过记录写不进 {args.out}（只新建，不覆盖已有的东西）：{error}", file=sys.stderr)
+        return 2
+    try:
+        with written:
+            written.write(json.dumps(passed, ensure_ascii=False, indent=2) + "\n")
+    except OSError as error:
+        args.out.unlink(missing_ok=True)
         print(f"拒绝比：通过记录写不进 {args.out}：{error}", file=sys.stderr)
         return 2
     print(report(passed, outcomes), end="")

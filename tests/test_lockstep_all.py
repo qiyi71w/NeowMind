@@ -1,5 +1,6 @@
 """重比全部对拍记录的命令：用一个照记录写比对输入的假宿主，从命令行跑到通过记录和退出码。"""
 
+import errno
 import gzip
 import json
 import os
@@ -151,16 +152,14 @@ def test_hard_floor_counts_formal_records_only(tmp_path: Path, ascensions: tuple
     assert floor["met"] is (code == 0)
 
 
-def test_a_failed_recomparison_leaves_no_pass_record_behind(tmp_path: Path) -> None:
+def test_a_failed_recomparison_leaves_no_pass_record(tmp_path: Path) -> None:
     good = store(tmp_path / "formal-01" / "record", make_events([(0, "monster", "CombatRoom")]))
-    host = fake_host(tmp_path)
-    assert run(tmp_path, host, [good])[1].exists()
     events = make_events([(0, "monster", "CombatRoom")], ascension=10)
     host_events = host_of(events)
     host_events[2]["run_save"] = {"map_point_history": []}
     bad = store(tmp_path / "formal-02" / "record", events, host_events)
 
-    code, out = run(tmp_path, host, [good, bad])
+    code, out = run(tmp_path, fake_host(tmp_path), [good, bad])
 
     assert code == 1
     assert not out.exists()
@@ -186,47 +185,25 @@ def test_the_same_record_given_twice_is_refused(tmp_path: Path) -> None:
         assert not out.exists()
 
 
-def test_a_refused_command_line_leaves_no_pass_record_behind(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_out_must_be_a_new_path(tmp_path: Path) -> None:
     formal = store(tmp_path / "formal-01" / "record", make_events([(0, "monster", "CombatRoom")]))
     host = fake_host(tmp_path)
-    out = run(tmp_path, host, [formal])[1]
-    stale = out.read_text(encoding="utf-8")
-    trial, given = str(a_trial(tmp_path)), ["--host", str(host), "--formal", str(formal)]
-    # 沿用没有 --trial 的旧命令；--trial 后面没给记录；--host 没给值、后面跟着 --help；末尾多一个没给值的 --out。
-    for argv in (
-        [*given, "--out", str(out)],
-        [*given, "--trial", "--out", str(out)],
-        ["--formal", str(formal), "--trial", trial, "--host", "--help", "--out", str(out)],
-        [*given, "--trial", trial, "--out", str(out), "--out"],
-        [*given, "--trial", trial, f"--out={out}", "--out", "--help"],
-    ):
-        out.write_text(stale, encoding="utf-8")
-        with pytest.raises(SystemExit) as refused:
+    code, out = run(tmp_path, host, [formal])
+    assert code == lockstep_all.EXIT_FLOOR_NOT_MET
+    first = out.read_bytes()
+    given = ["--host", str(host), "--formal", str(formal)]
+
+    # 原样重跑、命令写错、只看帮助：上次的通过记录都原样留着，重跑被拒绝。
+    assert run(tmp_path, host, [formal])[0] == 2
+    for argv, expected in (([*given, "--out", str(out)], 2), ([*given, "--trial", "--out", str(out)], 2), (["--help", "--out", str(out)], 0)):
+        with pytest.raises(SystemExit) as stopped:
             lockstep_all.main(argv)
-        assert refused.value.code == 2
-        assert not out.exists()
-    # 只是看帮助：不动。
-    out.write_text(stale, encoding="utf-8")
-    with pytest.raises(SystemExit) as helped:
-        lockstep_all.main(["--help", "--out", str(out)])
-    assert helped.value.code == 0
-    assert out.read_text(encoding="utf-8") == stale
-    # 以 - 开头的值照命令行的规矩算 --out 的路径；`--` 之后的不是 --out。
-    monkeypatch.chdir(tmp_path)
-    dash, archive = Path("-1"), tmp_path / "archive.json"
-    for path in (dash, archive):
-        path.write_text(stale, encoding="utf-8")
-    with pytest.raises(SystemExit) as refused:
-        lockstep_all.main([*given, "--out", "-1", "--", "--out", str(archive)])
-    assert refused.value.code == 2
-    assert not dash.exists()
-    assert archive.read_text(encoding="utf-8") == stale
-    # 命令写对了、之后因为记录不在而拒绝比：写出的每个 --out 处都不留旧的通过记录。
-    first, second = tmp_path / "a.json", tmp_path / "b.json"
-    for path in (first, second):
-        path.write_text(stale, encoding="utf-8")
-    assert lockstep_all.main(["--host", str(host), "--formal", str(tmp_path / "missing"), "--trial", trial, "--out", str(first), "--out", str(second)]) == 2
-    assert not first.exists() and not second.exists()
+        assert stopped.value.code == expected
+    assert out.read_bytes() == first
+    # --out 给了空值（脚本里变量没设）就是当前目录：宿主还没起就拒绝比。
+    captures = tmp_path / "empty-out-captures"
+    assert lockstep_all.main([*given, "--trial", str(a_trial(tmp_path)), "--out", "", "--keep-captures", str(captures)]) == 2
+    assert not captures.exists()
 
 
 def what_is_at(path: Path) -> tuple[int, Any] | None:
@@ -240,8 +217,8 @@ def what_is_at(path: Path) -> tuple[int, Any] | None:
 
 
 @pytest.mark.parametrize("kind", ["record", "fifo", "dangling-link", "unreadable"])
-def test_an_out_path_that_is_not_a_pass_record_is_left_alone(tmp_path: Path, kind: str) -> None:
-    # --out 处是别的东西：命令写对、写错都拒绝比，那里的东西原样留着，也不建链接指向的文件。
+def test_whatever_is_at_out_is_left_alone(tmp_path: Path, kind: str) -> None:
+    # --out 处已有东西或看不了：命令写对、写错都拒绝比，那里的东西原样留着，也不建链接指向的文件。
     formal = store(tmp_path / "formal-01" / "record", make_events([(0, "monster", "CombatRoom")]))
     host = fake_host(tmp_path)
     locked = tmp_path / "locked"
@@ -274,7 +251,8 @@ def test_an_out_path_that_is_not_a_pass_record_is_left_alone(tmp_path: Path, kin
     assert not (tmp_path / "nowhere.json").exists()
 
 
-def test_out_cannot_be_a_capture_the_run_keeps(tmp_path: Path) -> None:
+def test_a_capture_written_at_out_is_not_overwritten(tmp_path: Path) -> None:
+    # --out 和 --keep-captures 要存的一份比对输入是同一个文件：重比中写出了比对输入，通过记录不覆盖它。
     formal = store(tmp_path / "formal-01" / "record", make_events([(0, "monster", "CombatRoom")]))
     captures = tmp_path / "captures"
     out = captures / lockstep_all.capture_name(0, lockstep_all.TRIAL)
@@ -282,7 +260,7 @@ def test_out_cannot_be_a_capture_the_run_keeps(tmp_path: Path) -> None:
     code = lockstep_all.main(["--host", str(fake_host(tmp_path)), "--formal", str(formal), "--trial", str(a_trial(tmp_path)), "--out", str(out), "--keep-captures", str(captures)])
 
     assert code == 2
-    assert not out.exists()
+    assert json.loads(out.read_text(encoding="utf-8").splitlines()[0])["kind"] == "host_lockstep"
 
 
 def test_the_pass_record_is_created_never_overwritten(tmp_path: Path) -> None:
@@ -296,6 +274,37 @@ def test_the_pass_record_is_created_never_overwritten(tmp_path: Path) -> None:
 
     assert code == 2
     assert notes.read_bytes() == b"my notes"
+
+
+def test_a_write_that_fails_leaves_nothing_at_out(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # 磁盘满：新建了通过记录、往里写时出错。那里不留半截，空间够了以后同一个 --out 照样能写。
+    formal = store(tmp_path / "formal-01" / "record", make_events([(0, "monster", "CombatRoom")]))
+    host = fake_host(tmp_path)
+    opening = Path.open
+
+    class DiskFull:
+        def __init__(self, file: Any) -> None:
+            self.file = file
+
+        def __enter__(self) -> "DiskFull":
+            return self
+
+        def __exit__(self, *exc: object) -> None:
+            self.file.close()
+
+        def write(self, text: str) -> int:
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+
+    def open_on_full_disk(path: Path, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        file = opening(path, mode, *args, **kwargs)
+        return DiskFull(file) if mode == "x" else file
+
+    monkeypatch.setattr(Path, "open", open_on_full_disk)
+    code, out = run(tmp_path, host, [formal])
+    assert (code, out.exists()) == (2, False)
+
+    monkeypatch.undo()
+    assert run(tmp_path, host, [formal])[0] == lockstep_all.EXIT_FLOOR_NOT_MET
 
 
 @pytest.mark.parametrize("stream", [None, b"not gzip", gzip.compress(b'{"seq": 0, "kind": "launch"}\n{"seq": 1,\n')], ids=["missing", "not-gzip", "line-not-json"])
