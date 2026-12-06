@@ -4,7 +4,7 @@
 
 NeowMind 为《Slay the Spire 2》自研强化学习智能体：一个不带界面的宿主进程加载使用者本机的原版游戏，训练程序用 PyTorch 训练，评测协议和实验设计在正式训练开始之前公开。
 
-项目还在起步阶段。仓库里现在有项目用语（`GLOSSARY.md`）、设计决定（`docs/adr/`）、公开边界的检查工具，以及无界面宿主的第一段：客户端经协议驱动宿主从开局打完第一幕（打赢第一幕 Boss，或中途死亡），留下的对局记录可以在新进程里逐字节重走。宿主的设计见 [`docs/host-design.md`](docs/host-design.md)。实机对拍用的记录 mod 也在仓库里：它装进实机、只读不写，记下一局的过程和各时点的规则状态，见 [`docs/recorder.md`](docs/recorder.md)。
+项目还在起步阶段。仓库里现在有项目用语（`GLOSSARY.md`）、设计决定（`docs/adr/`）、公开边界的检查工具，以及无界面宿主：客户端经协议驱动宿主打完整局（三幕到通关，或中途死亡、到了步数上限），留下的对局记录可以在新进程里逐字节重走，观测通过置换检查。宿主的设计见 [`docs/host-design.md`](docs/host-design.md)。实机对拍用的记录 mod 也在仓库里：它装进实机、只读不写，记下一局的过程和各时点的规则状态，见 [`docs/recorder.md`](docs/recorder.md)。
 
 ## 与 Mega Crit 的关系
 

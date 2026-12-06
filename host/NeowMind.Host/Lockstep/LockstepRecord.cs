@@ -23,7 +23,10 @@ internal enum InputKind
     /// <summary>跳过一组奖励。</summary>
     RewardSkip,
 
-    /// <summary>这个宿主构建还不会重走的输入（商店、休息点、宝箱、换幕、小游戏等）。</summary>
+    /// <summary>Crystal Sphere 小游戏里点一格（带着点的那一刻用的工具）。</summary>
+    MinigameClick,
+
+    /// <summary>这个宿主构建还不会重走的输入（商店、休息点、宝箱、换幕等）。</summary>
     Unsupported,
 }
 
@@ -231,8 +234,11 @@ internal sealed class LockstepRecord
                 case "reward_skip":
                     inputs.Add(new RecordedInput { Seq = seq, EventKind = kind, Kind = InputKind.RewardSkip, Event = e });
                     break;
-                case "rest_option" or "treasure_pick" or "act_ready" or "merchant_purchase" or "merchant_card_removal"
-                    or "minigame_tool" or "minigame_click":
+                case "minigame_click":
+                    inputs.Add(new RecordedInput { Seq = seq, EventKind = kind, Kind = InputKind.MinigameClick, Event = e });
+                    break;
+                // 换工具不单算一个输入：点格子的那一行记着点的那一刻用的是哪种工具。
+                case "rest_option" or "treasure_pick" or "act_ready" or "merchant_purchase" or "merchant_card_removal":
                     inputs.Add(new RecordedInput { Seq = seq, EventKind = kind, Kind = InputKind.Unsupported, Event = e });
                     break;
             }

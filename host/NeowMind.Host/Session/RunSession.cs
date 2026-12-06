@@ -8,7 +8,9 @@ using MegaCrit.Sts2.Core.Entities.Cards;
 using MegaCrit.Sts2.Core.Entities.Merchant;
 using MegaCrit.Sts2.Core.Entities.Multiplayer;
 using MegaCrit.Sts2.Core.Entities.Players;
+using MegaCrit.Sts2.Core.Entities.Rewards;
 using MegaCrit.Sts2.Core.Entities.TreasureRelicPicking;
+using MegaCrit.Sts2.Core.Events.Custom.CrystalSphereEvent;
 using MegaCrit.Sts2.Core.Extensions;
 using MegaCrit.Sts2.Core.GameActions;
 using MegaCrit.Sts2.Core.Helpers;
@@ -42,6 +44,13 @@ internal interface IDecisionSource
     {
     }
 
+    /// <summary>
+    /// Crystal Sphere 小游戏里下一次点哪一格。训练和评测由写死的规则代打（<see cref="CrystalSphereRule" />），不问客户端；
+    /// 对拍重走照记录里玩家的点击。
+    /// </summary>
+    /// <param name="step">这一次点击的步序。</param>
+    CrystalSphereMove CrystalSphere(int step, CrystalSphereMinigame game) => CrystalSphereRule.Next(game);
+
     /// <summary>这一局停下了（结局已定或出了错）：之后游戏里发生的事不算这一局的。可能被调用不止一次。</summary>
     void Stopped()
     {
@@ -55,10 +64,10 @@ internal interface IDecisionSource
 internal sealed record RunResult(Outcome Outcome, byte[] Record, byte[]? Lockstep);
 
 /// <summary>
-/// 打一局：开局，在每个决策点编码、取一个动作、交给游戏执行，直到结局。
-/// 这个宿主构建覆盖第一幕：从 Neow 到第一幕 Boss 战打赢（覆盖终点）或者中途死亡，途中七种房间都照原版走。
-/// 游戏打开奖励界面和整包选牌的界面时（见 <see cref="ScreenStandIns" />），也由这一局替玩家回答；
-/// 原版由房间界面调的规则入口（战斗之后给奖励、"继续"、开宝箱、休息点选项、买东西）照界面调它们的先后在这里调。
+/// 打一局：开局，在每个决策点编码、取一个动作、交给游戏执行，直到结局（通关、死亡或到了步数上限）。
+/// 整局照原版走：三幕、换幕、每幕的 Boss，进阶 10 最后一幕的第二个 Boss。
+/// 游戏打开奖励界面、整包选牌的界面和 Crystal Sphere 小游戏时（见 <see cref="ScreenStandIns" />），也由这一局替玩家回答；
+/// 原版由界面调的规则入口（战斗之后给奖励、"继续"、换幕、开宝箱、休息点选项、买东西）照界面调它们的先后在这里调。
 /// </summary>
 internal sealed class RunSession : IPlayerAtScreens
 {
@@ -97,7 +106,9 @@ internal sealed class RunSession : IPlayerAtScreens
     private bool _combatEnded;
     // 打赢了、还没给房间结束奖励的战斗房间（原版战斗界面在打赢之后才给）。
     private CombatRoom? _wonRoom;
-    private bool _bossDefeated;
+    // 打赢了最终 Boss：游戏判定的通关。
+    private bool _victory;
+    private bool _reachedFinalBoss;
     // 玩家已经从当前房间"继续"了，下一步在地图上选点。进出房间时清掉。
     private bool _roomDone;
     // 这个休息点已经成功做过一项：之后可以离开。
@@ -105,9 +116,25 @@ internal sealed class RunSession : IPlayerAtScreens
     private TreasureStage _treasure;
     private readonly int[] _elitesFought = new int[Outcome.ActSlots];
     private readonly int[] _elitesWon = new int[Outcome.ActSlots];
+    private int _crystalSphereEncounters;
+    private int _crystalSphereCurses;
+    private RoomStates? _roomStates;
+    // 房间栈里各房间的种类（进房间时压入、退出时弹出），房间状态摘要里写退出的是哪一种。
+    private readonly List<RoomType> _rooms = [];
+    // 这一步的观测是怎么编出来的：置换检查要在改过隐藏状态之后照样再编一次。
+    private Action<DecisionPoint> _encode = static _ => { };
+    private DecisionPoint? _probePoint;
+    private FrameAssembler? _probeAssembler;
+    private byte[]? _probeFrame;
 
     /// <summary>给了就往这里写一局的走向：进了哪种房间、每一步的场合和所选动作。只给核对和统计用，不进对局记录。</summary>
     public TextWriter? Trace { get; set; }
+
+    /// <summary>
+    /// 只给置换检查（<c>check-permutation</c>）：给了就在每个决策点打乱抽牌堆、改写全部随机流之后再编一次观测，
+    /// 帧必须逐字节相同；之后把隐藏状态原样放回再执行动作。
+    /// </summary>
+    internal HiddenStatePerturbation? Permutation { get; set; }
 
     public RunSession(GameRuntime runtime, Vocabulary vocabulary, int entityLimit, int candidateLimit)
     {
@@ -131,7 +158,8 @@ internal sealed class RunSession : IPlayerAtScreens
     /// <param name="source">动作从哪里来。</param>
     /// <param name="expectedRecord">重走时给：原记录的各行。</param>
     /// <param name="lockstep">要不要记每一步的整状态摘要。</param>
-    /// <param name="arrange">只给核对用（<see cref="ScenarioChecks" />）：开局之后、第一个决策点之前布置局面。serve、replay、lockstep 不给。</param>
+    /// <param name="roomStates">给了就往里面写每个房间结束时的状态摘要（重走时它带着原来那份，逐行核对）。</param>
+    /// <param name="arrange">只给核对用（<see cref="ScenarioChecks" />、<see cref="PermutationCheck" />）：开局之后、第一个决策点之前布置局面。serve、replay、lockstep 不给。</param>
     public RunResult Play(
         RunHeader header,
         CharacterModel character,
@@ -139,11 +167,13 @@ internal sealed class RunSession : IPlayerAtScreens
         IDecisionSource source,
         string[]? expectedRecord,
         bool lockstep,
+        RoomStates? roomStates = null,
         Action<RunSession>? arrange = null)
     {
         _source = source;
         _record = new RunRecord(header, expectedRecord);
         _lockstep = lockstep ? new StringBuilder() : null;
+        _roomStates = roomStates;
         _outcome = null;
         _failure = null;
         _unanswered = new TaskCompletionSource();
@@ -159,13 +189,17 @@ internal sealed class RunSession : IPlayerAtScreens
         _awaitingNextTurn = false;
         _combatEnded = false;
         _wonRoom = null;
-        _bossDefeated = false;
+        _victory = false;
+        _reachedFinalBoss = false;
         _roomDone = false;
         _restChosen = false;
         _treasure = TreasureStage.Closed;
         Array.Clear(_elitesFought);
         Array.Clear(_elitesWon);
+        _crystalSphereEncounters = 0;
+        _crystalSphereCurses = 0;
         _facts.Clear();
+        _rooms.Clear();
 
         // 每局开局前把档案换回固定档案：上一局对它的改写和留下的局内存档不带进这一局。
         _runtime.ReloadProfile();
@@ -180,6 +214,7 @@ internal sealed class RunSession : IPlayerAtScreens
         {
             (_run, _me) = RunStarter.Start(_loop, header.Seed, header.Ascension, character);
             // 开局的 Neow 房间在这之前就进了；之后进出房间都从这里知道。
+            _rooms.Add(_run.CurrentRoom!.RoomType);
             manager.RoomEntered += OnRoomEntered;
             manager.RoomExited += OnRoomExited;
             treasure = manager.TreasureRoomRelicSynchronizer;
@@ -241,10 +276,10 @@ internal sealed class RunSession : IPlayerAtScreens
                 End(EndReason.Death);
                 return;
             }
-            if (_bossDefeated)
+            if (_victory)
             {
-                // 第一幕的 Boss 打赢了：这个宿主构建的覆盖终点。之后的奖励和换幕不打。
-                End(EndReason.CoverageEnd);
+                // 打赢了最终 Boss。原版之后只剩这场战斗的奖励和最后那个事件（几句对白，然后游戏宣布通关），都不改结局。
+                End(EndReason.Victory);
                 return;
             }
             if (_wonRoom is { } won)
@@ -283,29 +318,26 @@ internal sealed class RunSession : IPlayerAtScreens
         switch (room)
         {
             case CombatRoom when !_combatEnded:
-                BeforeEncoding();
-                _encoder.EncodeCombat(_point, _run, _me);
+                Encode(p => _encoder.EncodeCombat(p, _run, _me));
                 return true;
             case CombatRoom:
                 throw new HostFailure(ExitCode.Unexpected, "战斗结束了，房间结束的奖励却没有走完。");
             case EventRoom when RunManager.Instance.EventSynchronizer.GetLocalEvent() is { IsFinished: false } gameEvent:
-                BeforeEncoding();
-                _encoder.EncodeEvent(_point, _run, _me, gameEvent);
+                Encode(p => _encoder.EncodeEvent(p, _run, _me, gameEvent));
                 return true;
             case EventRoom or MapRoom:
                 EncodeMap();
                 return true;
             case RestSiteRoom rest when rest.Options.Count > 0:
-                BeforeEncoding();
-                _encoder.EncodeRestSite(_point, _run, _me, rest.Options, canLeave: _restChosen);
+                bool canLeave = _restChosen;
+                Encode(p => _encoder.EncodeRestSite(p, _run, _me, rest.Options, canLeave));
                 return true;
             case RestSiteRoom:
                 // 选项都用掉了：原版界面上只剩"继续"，它只打开地图。
                 EncodeMap();
                 return true;
             case MerchantRoom shop:
-                BeforeEncoding();
-                _encoder.EncodeShop(_point, _run, _me, shop.GetLocalInventory());
+                Encode(p => _encoder.EncodeShop(p, _run, _me, shop.GetLocalInventory()));
                 return true;
             case TreasureRoom:
                 return EncodeTreasure();
@@ -314,26 +346,29 @@ internal sealed class RunSession : IPlayerAtScreens
         }
     }
 
-    private void EncodeMap()
+    // 可走的点在编法里求：置换检查改过隐藏状态之后再编一次时，它也照改过的状态重求。
+    private void EncodeMap() => Encode(p => _encoder.EncodeMap(p, _run, _me, TravelablePoints()));
+
+    /// <summary>编这一步的观测，并记下编法，置换检查要照样再编一次。</summary>
+    private void Encode(Action<DecisionPoint> encode)
     {
         BeforeEncoding();
-        _encoder.EncodeMap(_point, _run, _me, TravelablePoints());
+        _encode = encode;
+        encode(_point);
     }
 
     // 宝箱房间按原版界面的先后：玩家点箱子打开（打开之前"继续"按钮不亮），游戏给普通奖励和额外奖励；
     // 然后在箱里的遗物里拿一件或者跳过；拿了之后只剩"继续"。箱子是空的时候开完就只剩"继续"。
+    // 箱里的遗物进房时就生成了，打开之前不读。
     private bool EncodeTreasure()
     {
-        IReadOnlyList<RelicModel>? relics = RunManager.Instance.TreasureRoomRelicSynchronizer.CurrentRelics;
         switch (_treasure)
         {
             case TreasureStage.Closed:
-                BeforeEncoding();
-                _encoder.EncodeClosedChest(_point, _run, _me);
+                Encode(p => _encoder.EncodeClosedChest(p, _run, _me));
                 return true;
-            case TreasureStage.Opened when relics is { Count: > 0 }:
-                BeforeEncoding();
-                _encoder.EncodeTreasure(_point, _run, _me, relics);
+            case TreasureStage.Opened when RunManager.Instance.TreasureRoomRelicSynchronizer.CurrentRelics is { Count: > 0 } relics:
+                Encode(p => _encoder.EncodeTreasure(p, _run, _me, relics));
                 return true;
             default:
                 RunGame(Proceed(), "离开宝箱房间");
@@ -361,6 +396,32 @@ internal sealed class RunSession : IPlayerAtScreens
     {
         _roomDone = true;
         return RunManager.Instance.ProceedFromTerminalRewardsScreen();
+    }
+
+    /// <summary>
+    /// 在战斗房间的终结奖励上点"继续"，照原版奖励界面（<c>NRewardsScreen.OnProceedButtonPressed</c>）分两种：
+    /// 打完 Boss 而这一幕没有下一个 Boss 时，告诉换幕同步器本地玩家准备好了（游戏排一个换幕的投票动作，人齐了就进下一幕）；
+    /// 其余的（包括这一幕还有第二个 Boss 时打完第一个）和别的终结奖励一样打开地图。
+    /// </summary>
+    private Task ProceedFromRewards()
+    {
+        ActMap map = _run.Map;
+        bool secondBossNext = map.SecondBossMapPoint != null && _run.CurrentMapCoord == map.BossMapPoint.coord;
+        if (_run.CurrentRoom is { RoomType: RoomType.Boss } && !secondBossNext)
+        {
+            RunManager.Instance.ActChangeSynchronizer.SetLocalPlayerReady();
+            return Task.CompletedTask;
+        }
+        return Proceed();
+    }
+
+    // 游戏自己记下通关时刻用的同一个条件（CombatManager 打赢一场战斗之后）：最后一幕的 Boss 房，
+    // 在这一幕最后一个 Boss 点上（有第二个 Boss 时是第二个）。
+    private bool AtFinalBoss(AbstractRoom room)
+    {
+        ActMap map = _run.Map;
+        MapPoint last = map.SecondBossMapPoint ?? map.BossMapPoint;
+        return room.RoomType == RoomType.Boss && _run.CurrentActIndex == _run.Acts.Count - 1 && _run.CurrentMapCoord == last.coord;
     }
 
     // 抽队列，直到游戏在等玩家：动作队列空了、没有正在执行的动作；在战斗房间里还要等到轮到玩家出牌，或者战斗结束。
@@ -473,11 +534,24 @@ internal sealed class RunSession : IPlayerAtScreens
         }
     }
 
-    // 从当前地图点能走到哪些点：问游戏走地图用的同一个函数，再按行、列排序（它给的集合没有固定顺序）。
+    // 能走到哪些点：问游戏走地图用的同一个函数。它给不出点时（带着自由移动走到了最后一行或者 Boss 点上，下一行不在网格里），
+    // 照地图自己的连线走到子节点（最后一行连着 Boss 点，Boss 点连着第二个 Boss 点）。这一幕还没走过任何点时是地图的起点。
+    // 最后按行、列排序（游戏给的集合没有固定顺序）。
     private List<MapPoint> TravelablePoints()
     {
-        MapPoint current = _run.CurrentMapPoint ?? throw new HostFailure(ExitCode.Unexpected, "还没有进任何地图点。");
-        List<MapPoint> points = MapTravel.GetTravelablePointsFrom(_run, current).ToList();
+        List<MapPoint> points;
+        if (_run.CurrentMapPoint is not { } current)
+        {
+            points = [_run.Map.StartingMapPoint];
+        }
+        else
+        {
+            points = MapTravel.GetTravelablePointsFrom(_run, current).ToList();
+            if (points.Count == 0)
+            {
+                points.AddRange(current.Children);
+            }
+        }
         points.Sort(static (a, b) => a.coord.row != b.coord.row ? a.coord.row.CompareTo(b.coord.row) : a.coord.col.CompareTo(b.coord.col));
         return points;
     }
@@ -519,6 +593,10 @@ internal sealed class RunSession : IPlayerAtScreens
                 _frame);
             Span<byte> frameHash = stackalloc byte[SHA256.HashSizeInBytes];
             SHA256.HashData(_frame, frameHash);
+            if (Permutation != null)
+            {
+                CheckPermutation(step, point.Occasion);
+            }
             if (_lockstep != null)
             {
                 // 编码要调游戏的预览计算；它只该写预览用的字段，规则状态前后必须一样。
@@ -569,6 +647,39 @@ internal sealed class RunSession : IPlayerAtScreens
             Fail(new HostFailure(ExitCode.Protocol, $"第 {_steps} 步与客户端的连接出错：{e.Message}"));
         }
         return point.Bindings[0];
+    }
+
+    /// <summary>
+    /// 置换检查：打乱抽牌堆的顺序、改写全部随机流的状态，照这一步的编法再编一次观测、装帧，帧必须与发出去的逐字节相同。
+    /// 隐藏状态在再编之后原样放回，所以之后的动作和整局不受影响（对局记录照样逐行核对）。
+    /// </summary>
+    private void CheckPermutation(int step, Occasion occasion)
+    {
+        _probePoint ??= new DecisionPoint();
+        _probeAssembler ??= new FrameAssembler(_assembler.EntityLimit, _assembler.CandidateLimit);
+        _probeFrame ??= new byte[_frame.Length];
+        using (Permutation!.Perturb(_run, _me, step))
+        {
+            _encode(_probePoint);
+        }
+        _probePoint.Globals[GlobalField.Step] = step;
+        _probePoint.Globals[GlobalField.AutoStepsSinceLastFrame] = _autoStepsSinceLastFrame;
+        _probeAssembler.Assemble(
+            _probePoint.Globals,
+            System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_facts),
+            System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_probePoint.Entities),
+            System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_probePoint.Candidates),
+            _probeFrame);
+        int differs = _frame.AsSpan().CommonPrefixLength(_probeFrame) / sizeof(int);
+        if (differs * sizeof(int) < _frame.Length)
+        {
+            int before = System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(_frame.AsSpan(differs * sizeof(int)));
+            int after = System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(_probeFrame.AsSpan(differs * sizeof(int)));
+            throw new HostFailure(
+                ExitCode.PermutationMismatch,
+                $"第 {step} 步（场合 {occasion}）打乱抽牌堆、改写随机流之后帧变了：第 {differs} 个整数（{PermutationCheck.DescribeFrameInt(differs, _assembler.EntityLimit)}）从 {before} 变成 {after}。");
+        }
+        Permutation.Passed(occasion);
     }
 
     private void Fail(HostFailure failure)
@@ -650,6 +761,14 @@ internal sealed class RunSession : IPlayerAtScreens
         _source.Stopped();
         NoteFloor();
         WriteTrace(string.Create(CultureInfo.InvariantCulture, $"end {reason} act {_run.CurrentActIndex} floor {_run.TotalFloor}\n"));
+        try
+        {
+            _roomStates?.End(reason, _run, _steps);
+        }
+        catch (HostFailure failure)
+        {
+            Fail(failure);
+        }
         _outcome = new Outcome
         {
             RunId = _runId,
@@ -663,12 +782,12 @@ internal sealed class RunSession : IPlayerAtScreens
             ActFloor = _run.ActFloor,
             EnteredSecondAct = _run.CurrentActIndex >= 1,
             EnteredThirdAct = _run.CurrentActIndex >= 2,
-            ReachedFinalBoss = false,
+            ReachedFinalBoss = _reachedFinalBoss,
             OverflowFrames = _overflowFrames,
             MaxEntitiesBeforeTruncation = _maxEntities,
             MaxCandidatesBeforeTruncation = _maxCandidates,
-            CrystalSphereEncounters = 0,
-            CrystalSphereCurses = 0,
+            CrystalSphereEncounters = _crystalSphereEncounters,
+            CrystalSphereCurses = _crystalSphereCurses,
             ElitesFought = (int[])_elitesFought.Clone(),
             ElitesWon = (int[])_elitesWon.Clone(),
             Facts = _facts.ToArray(),
@@ -709,6 +828,7 @@ internal sealed class RunSession : IPlayerAtScreens
         _encoder.WatchCombat(_me);
     }
 
+    // 打赢 Boss 是一条公开奖励事实。打赢最终 Boss 就是通关，这一局在这里结束；别的 Boss 之后照原版给奖励，再换幕或者去打第二个 Boss。
     private void OnCombatWon(CombatRoom room)
     {
         if (room.RoomType == RoomType.Elite)
@@ -717,13 +837,15 @@ internal sealed class RunSession : IPlayerAtScreens
         }
         if (room.RoomType == RoomType.Boss)
         {
-            _bossDefeated = true;
             _facts.Add(new Fact(FactKind.DefeatedBoss, _vocabulary.Model(room.Encounter.Id), _run.CurrentActIndex));
+            WriteTrace(string.Create(CultureInfo.InvariantCulture, $"boss_won act {_run.CurrentActIndex} {room.Encounter.Id}\n"));
+            if (AtFinalBoss(room))
+            {
+                _victory = true;
+                return;
+            }
         }
-        else
-        {
-            _wonRoom = room;
-        }
+        _wonRoom = room;
     }
 
     private int ActSlot() => Math.Min(_run.CurrentActIndex, Outcome.ActSlots - 1);
@@ -732,6 +854,8 @@ internal sealed class RunSession : IPlayerAtScreens
     {
         ClearRoomState();
         AbstractRoom room = _run.CurrentRoom!;
+        _rooms.Add(room.RoomType);
+        _reachedFinalBoss |= AtFinalBoss(room);
         WriteTrace(string.Create(
             CultureInfo.InvariantCulture,
             $"room {room.RoomType} {_run.CurrentMapPoint?.PointType.ToString() ?? "-"} depth {_run.CurrentRoomCount} act {_run.CurrentActIndex} floor {_run.TotalFloor}\n"));
@@ -751,7 +875,25 @@ internal sealed class RunSession : IPlayerAtScreens
         ((MerchantCardRemovalEntry)entry).SetUsed();
     }
 
-    private void OnRoomExited() => ClearRoomState();
+    // 一个房间结束了：记下这一刻的整局状态摘要（游戏已经把它退出房间栈）。核对不上时这一局停下（重走时）。
+    private void OnRoomExited()
+    {
+        ClearRoomState();
+        RoomType exited = _rooms[^1];
+        _rooms.RemoveAt(_rooms.Count - 1);
+        if (_roomStates == null || Stopped)
+        {
+            return;
+        }
+        try
+        {
+            _roomStates.Room(exited, _run, _steps);
+        }
+        catch (HostFailure failure)
+        {
+            Fail(failure);
+        }
+    }
 
     // 进出房间时清掉只对当前房间有效的状态。上一场战斗的"已结束"也清掉：走进下一个战斗房间、战斗还没摆好时，要等到轮到玩家出牌。
     private void ClearRoomState()
@@ -796,8 +938,7 @@ internal sealed class RunSession : IPlayerAtScreens
             while (terminal || !synchronizer.IsRewardsSetCompleted(set))
             {
                 await _loop.WhenIdle();
-                BeforeEncoding();
-                _encoder.EncodeRewards(_point, _run, _me, set, terminal);
+                Encode(p => _encoder.EncodeRewards(p, _run, _me, set, terminal));
                 if (Trace != null && !_me.HasOpenPotionSlots && set.Rewards.Any(static reward => reward is PotionReward { SuccessfullySelected: false }))
                 {
                     WriteTrace("potion_reward_blocked\n");
@@ -820,7 +961,7 @@ internal sealed class RunSession : IPlayerAtScreens
                         break;
                     case BindingKind.LeaveRewards when terminal:
                         // 没领的留在那里，离开房间时游戏自己把它们记为跳过。
-                        await Proceed();
+                        await ProceedFromRewards();
                         return;
                     case BindingKind.LeaveRewards:
                         synchronizer.SkipLocalRewardsSet();
@@ -845,9 +986,87 @@ internal sealed class RunSession : IPlayerAtScreens
     async Task<int> IPlayerAtScreens.ChooseBundle(IReadOnlyList<IReadOnlyList<CardModel>> bundles)
     {
         await _loop.WhenIdle();
-        BeforeEncoding();
-        _encoder.EncodeBundles(_point, _run, _me, bundles);
+        Encode(p => _encoder.EncodeBundles(p, _run, _me, bundles));
         return (await DecideInside(_point)).Index;
+    }
+
+    /// <summary>
+    /// Crystal Sphere 小游戏的界面打开了：小游戏等玩家把占卜次数用完。每次点击是一个模拟步，不发给客户端，
+    /// 点哪一格由动作来源给（训练和评测是写死的规则）。游戏不等这块界面，等的是小游戏自己结束。
+    /// </summary>
+    void IPlayerAtScreens.CrystalSphereShown(CrystalSphereMinigame game)
+    {
+        _crystalSphereEncounters++;
+        _ = PlayCrystalSphere(game);
+    }
+
+    private async Task PlayCrystalSphere(CrystalSphereMinigame game)
+    {
+        try
+        {
+            while (!game.IsFinished)
+            {
+                await _loop.WhenIdle();
+                if (!MinigameStep(game, out CrystalSphereMove move))
+                {
+                    await _unanswered.Task;
+                }
+                int cursesBefore = Curses();
+                if (game.CrystalSphereTool != move.Tool)
+                {
+                    game.SetTool(move.Tool);
+                }
+                await game.CellClicked(game.cells[move.X, move.Y]);
+                // 揭开的诅咒当场加进牌组（有遗物挡下时不加）。
+                _crystalSphereCurses += Curses() - cursesBefore;
+            }
+        }
+        catch (Exception e)
+        {
+            if (!Stopped)
+            {
+                Fail(e as HostFailure ?? new HostFailure(ExitCode.Unexpected, $"Crystal Sphere 小游戏里游戏出错：{e}"));
+            }
+        }
+    }
+
+    private int Curses() => _me.Deck.Cards.Count(static card => card.Type == CardType.Curse);
+
+    /// <summary>
+    /// 小游戏里的一次点击：计一个模拟步、写进对局记录。记录这一行的"帧哈希"是点之前看得到的盘面（还剩几次、工具、哪些格子遮着），
+    /// 截断前的候选动作个数是格子数，选的是第几格（按 X、再按 Y）。到了步数上限就以触顶结束，不点。
+    /// </summary>
+    private bool MinigameStep(CrystalSphereMinigame game, out CrystalSphereMove move)
+    {
+        move = default;
+        if (Stopped)
+        {
+            return false;
+        }
+        if (_steps >= _stepLimit)
+        {
+            End(EndReason.StepLimit);
+            return false;
+        }
+        try
+        {
+            int step = _steps;
+            move = _source.CrystalSphere(step, game);
+            int height = game.cells.GetLength(1);
+            Span<byte> board = stackalloc byte[SHA256.HashSizeInBytes];
+            CrystalSphereRule.BoardSha256(game, board);
+            _record.MinigameStep(step, game.cells.Length, move.X * height + move.Y, board, move.Label);
+            WriteTrace(string.Create(CultureInfo.InvariantCulture, $"step {step} {_run.CurrentRoom?.RoomType.ToString() ?? "-"} CrystalSphere minigame {move.Label}\n"));
+            _lockstep?.Append(CultureInfo.InvariantCulture, $"step {step} {StateChecksum():x8}\n");
+            _steps++;
+            _autoStepsSinceLastFrame++;
+            return !Stopped;
+        }
+        catch (HostFailure failure)
+        {
+            Fail(failure);
+            return false;
+        }
     }
 
     private void EndCardRewardScope()
@@ -888,8 +1107,7 @@ internal sealed class RunSession : IPlayerAtScreens
                 {
                     break;
                 }
-                session.BeforeEncoding();
-                session._encoder.EncodeSelection(session._point, session._run, session._me, selection);
+                session.Encode(p => session._encoder.EncodeSelection(p, session._run, session._me, selection));
                 Binding binding = await session.DecideInside(session._point);
                 if (binding.Kind == BindingKind.PickCard)
                 {
@@ -906,19 +1124,26 @@ internal sealed class RunSession : IPlayerAtScreens
         }
 
         // 游戏同步地问这一次，没法让它等着：停下之后抛出去，由领奖励的那一层接住，不选任何一项。
+        // 选的是不结束这次领取的替代选项（重抽）时，游戏做完它会在同一次领取里再问一次：选择器重新登记上，领完这一项时撤掉。
         public CardRewardSelection GetSelectedCardReward(IReadOnlyList<CardCreationResult> options, IReadOnlyList<CardRewardAlternative> alternatives)
         {
             session.EndCardRewardScope();
-            session.BeforeEncoding();
-            session._encoder.EncodeCardReward(session._point, session._run, session._me, options, alternatives);
+            session.Encode(p => session._encoder.EncodeCardReward(p, session._run, session._me, options, alternatives));
             Binding binding = session.Decide(session._point);
             if (session.Stopped)
             {
                 throw new OperationCanceledException("这一局已经停下，这次选牌奖励不再回答。");
             }
-            return binding.Kind == BindingKind.PickRewardAlternative
-                ? new CardRewardSelection { alternative = alternatives[binding.Index] }
-                : new CardRewardSelection { card = options[binding.Index].Card };
+            if (binding.Kind != BindingKind.PickRewardAlternative)
+            {
+                return new CardRewardSelection { card = options[binding.Index].Card };
+            }
+            CardRewardAlternative alternative = alternatives[binding.Index];
+            if (alternative.AfterSelected == PostAlternateCardRewardAction.DoNothing)
+            {
+                session._cardRewardScope = CardSelectCmd.PushSelector(session._selector);
+            }
+            return new CardRewardSelection { alternative = alternative };
         }
     }
 }

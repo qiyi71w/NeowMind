@@ -1,13 +1,15 @@
 """统计第一幕的走向：每种房间、每种决策场合各走到了几次。
 
-读宿主 ``serve --trace-dir`` / ``replay --trace-out`` / ``check-scenario --trace-dir`` 写的走向文件。一个文件一局，四种行：
+读宿主 ``serve --trace-dir`` / ``replay --trace-out`` / ``check-scenario --trace-dir`` 写的走向文件。一个文件一局，五种行：
 
 - ``room <房间种类> <地图点种类> depth <房间栈深度> act <幕> floor <层>``：进了一个房间（事件里打的战斗栈深度是 2）；
-- ``step <步序> <当前房间种类> <场合> auto|choice <所选动作的标签>``：一步；
+- ``step <步序> <当前房间种类> <场合> auto|choice <所选动作的标签>``：一步（Crystal Sphere 小游戏里的点击是 ``CrystalSphere minigame``）；
 - ``potion_reward_blocked``：下一步的奖励里有药水，药水栏却是满的；
+- ``boss_won act <幕> <遭遇>``：打赢了一个 Boss；
 - ``end <结局> act <幕> floor <层>``：一局结束。
 
 开局的 Neow 房间在第一行 ``room`` 之前，不算地图上的房间，它里面的选择也不算事件里的嵌套选择。
+整局的走向里，进了第二幕的房间之后的各行都不算：这是第一幕的清单。
 """
 
 from __future__ import annotations
@@ -54,6 +56,7 @@ def count_trace(lines: Iterable[str]) -> Counter[str]:
     """一局走向里各项的次数。"""
     counts: Counter[str] = Counter()
     on_map = False
+    first_act = True
     event_options = 0
     blocked = False
     freed_slot = False
@@ -64,6 +67,10 @@ def count_trace(lines: Iterable[str]) -> Counter[str]:
             continue
         kind = parts[0]
         if kind == "room":
+            first_act = parts[6] == "0"
+        if not first_act:
+            continue
+        if kind == "room":
             on_map = True
             if parts[4] == "1":
                 counts[f"room:{parts[1]}"] += 1
@@ -73,9 +80,8 @@ def count_trace(lines: Iterable[str]) -> Counter[str]:
         if kind == "potion_reward_blocked":
             blocked = True
             continue
-        if kind == "end":
-            if parts[1] == "CoverageEnd":
-                counts["boss_won"] += 1
+        if kind == "boss_won":
+            counts["boss_won"] += 1
             continue
         if kind != "step":
             continue

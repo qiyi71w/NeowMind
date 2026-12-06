@@ -9,6 +9,7 @@ using MegaCrit.Sts2.Core.Entities.Creatures;
 using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.Entities.RestSite;
 using MegaCrit.Sts2.Core.Helpers;
+using MegaCrit.Sts2.Core.Map;
 using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Models.Cards;
 using MegaCrit.Sts2.Core.Models.Characters;
@@ -36,11 +37,16 @@ internal static class ScenarioChecks
     /// <summary>游戏种子（规范写法）。各项核对的结果只由种子和档案决定，逐次相同。</summary>
     private const string Seed = "QT0UHE6L1110";
 
+    /// <summary>选 PAYMENT_PLAN 后写死的规则在小游戏里揭开了诅咒的一个种子。</summary>
+    private const string CrystalSphereCurseSeed = "U47VQXLTP6NB";
+
     private const int EntityBase = Wire.GlobalFieldCount + Wire.FactSlotCount * Wire.FactFieldCount;
 
     private static readonly Dictionary<string, Func<Scenario, JsonObject>> Scenarios = new(StringComparer.Ordinal)
     {
-        ["act"] = WholeAct,
+        ["whole-run"] = scenario => WholeRun(scenario, ascension: 0),
+        ["whole-run-a10"] = scenario => WholeRun(scenario, ascension: 10),
+        ["crystal-sphere"] = CrystalSphereRuns,
         ["treasure"] = Treasure,
         ["shop"] = Shop,
         ["rest-site"] = RestSiteOptions,
@@ -71,26 +77,122 @@ internal static class ScenarioChecks
         return 0;
     }
 
-    // ---------- 第一幕的房间和场合 ----------
+    // ---------- 整局 ----------
 
-    // 打得过一切的玩家从一场精英战开始，随机打完这一幕：精英战记进结局，打赢 Boss 是覆盖终点。
-    private static JsonObject WholeAct(Scenario scenario)
+    // 打得过一切的玩家（每场战斗敌人的生命压到 1）从一场精英战开始，随机打完整局：三幕、换幕、每幕的 Boss，打赢最后一个 Boss 是通关。
+    // 进阶 10 最后一幕有两个 Boss：打赢第一个只报那一个 Boss，这一局接着走到第二个，打赢它才通关。
+    private static JsonObject WholeRun(Scenario scenario, int ascension)
     {
-        SubRun run = scenario.Play("act", static (s, _) =>
+        SubRun run = scenario.Play($"a{ascension}", static (s, _) =>
         {
             Mighty(s);
             Enter(s, RoomType.Elite);
-        }, [], stepLimit: 6000, weakEnemies: true);
+        }, [], stepLimit: 30000, weakEnemies: true, ascension: ascension);
         Outcome outcome = run.Outcome!;
+        JsonArray bosses = [];
+        foreach ((int step, Fact fact) in ReportedFacts(run))
+        {
+            if (fact.Kind == FactKind.DefeatedBoss)
+            {
+                bosses.Add(new JsonObject { ["step"] = step, ["encounter"] = scenario.Vocabulary.Name(fact.Value1), ["act"] = fact.Value2 });
+            }
+        }
+        JsonArray expected = [];
+        for (int act = 0; act < run.Run.Acts.Count; act++)
+        {
+            expected.Add(scenario.Vocabulary.Name(scenario.Vocabulary.Model(run.Run.Acts[act].BossEncounter.Id)));
+            if (run.Run.Acts[act].SecondBossEncounter is { } second)
+            {
+                expected.Add(scenario.Vocabulary.Name(scenario.Vocabulary.Model(second.Id)));
+            }
+        }
         return new JsonObject
         {
             ["end_reason"] = RunRecord.EndReasonName(outcome.EndReason),
-            ["elites_fought"] = outcome.ElitesFought[0],
-            ["elites_won"] = outcome.ElitesWon[0],
-            ["defeated_boss_facts"] = outcome.Facts.Count(static fact => fact.Kind == FactKind.DefeatedBoss && fact.Value2 == 0),
-            ["boss_is_act_boss"] = outcome.Facts.Any(fact => fact.Kind == FactKind.DefeatedBoss && fact.Value1 == scenario.Vocabulary.Model(run.Run.Act.BossEncounter.Id)),
+            ["act_index"] = outcome.ActIndex,
+            ["entered_second_act"] = outcome.EnteredSecondAct,
+            ["entered_third_act"] = outcome.EnteredThirdAct,
+            ["reached_final_boss"] = outcome.ReachedFinalBoss,
+            ["elites_fought"] = new JsonArray(outcome.ElitesFought.Select(static count => (JsonNode)count).ToArray()),
+            ["elites_won"] = new JsonArray(outcome.ElitesWon.Select(static count => (JsonNode)count).ToArray()),
+            ["expected_bosses"] = expected,
+            ["defeated_bosses"] = bosses,
+            ["outcome_boss_facts"] = outcome.Facts.Count(static fact => fact.Kind == FactKind.DefeatedBoss),
+            ["steps"] = outcome.Steps,
+            ["last_step_seen"] = run.Frames[^1].Step,
             ["occasions"] = Occasions(run),
         };
+    }
+
+    // Crystal Sphere：进这个事件（金币够），两个选项各一局，再拿一个规则点得到诅咒的种子打一局。小游戏里每次点击是一个模拟步，由写死的规则点；
+    // 遇到次数、揭开诅咒加进牌组的次数记进结局。每局再照对局记录重走一遍，记录逐行相同。最后把步数上限卡在小游戏中间：以触顶结束，点过的那几下都算在步数里。
+    private static JsonObject CrystalSphereRuns(Scenario scenario)
+    {
+        JsonObject facts = [];
+        int firstClick = -1;
+        foreach ((string label, string option, string seed) in (ReadOnlySpan<(string, string, string)>)[
+            ("uncover", "UNCOVER_FUTURE", Seed), ("payment", "PAYMENT_PLAN", Seed), ("curse", "PAYMENT_PLAN", CrystalSphereCurseSeed)])
+        {
+            int doubtsBefore = 0;
+            Action<RunSession, SubRun> arrange = (s, _) =>
+            {
+                EnterCrystalSphere(s);
+                doubtsBefore = Doubts(s.Me);
+            };
+            Func<Binding, bool>[] wanted = [Label($"option CRYSTAL_SPHERE.pages.INITIAL.options.{option}")];
+            SubRun run = scenario.Play(label, arrange, wanted, stepLimit: 30, seed: seed);
+            string[] clicks = MinigameLines(run.Record!);
+            firstClick = int.Parse(clicks[0].Split(' ')[1], System.Globalization.CultureInfo.InvariantCulture);
+            SubRun replay = scenario.Play($"{label}-replay", arrange, [], stepLimit: 30, replayOf: run.Record, seed: seed);
+            facts[label] = new JsonObject
+            {
+                ["encounters"] = run.Outcome!.CrystalSphereEncounters,
+                ["curses"] = run.Outcome.CrystalSphereCurses,
+                ["doubts_gained"] = Doubts(run.Me) - doubtsBefore,
+                ["clicks"] = new JsonArray(clicks.Select(static line => (JsonNode)line.Split(' ', 7)[6]).ToArray()),
+                ["first_click_step"] = firstClick,
+                ["replay_identical"] = replay.Record!.AsSpan().SequenceEqual(run.Record),
+            };
+        }
+        SubRun limited = scenario.Play("limit", static (s, _) => EnterCrystalSphere(s), [Label("option CRYSTAL_SPHERE.pages.INITIAL.options.PAYMENT_PLAN")], stepLimit: firstClick + 2);
+        facts["limit"] = new JsonObject
+        {
+            ["end_reason"] = RunRecord.EndReasonName(limited.Outcome!.EndReason),
+            ["steps"] = limited.Outcome.Steps,
+            ["clicks"] = MinigameLines(limited.Record!).Length,
+            ["step_limit"] = firstClick + 2,
+        };
+        return facts;
+    }
+
+    // 金币加到两个选项都付得起，经游戏的调试入口进这个事件。
+    private static void EnterCrystalSphere(RunSession s)
+    {
+        s.RunGame(PlayerCmd.GainGold(200, s.Me), "加金币");
+        s.RunGame(RunManager.Instance.EnterRoomDebug(RoomType.Event, MapPointType.Unknown, ModelDb.Event<MegaCrit.Sts2.Core.Models.Events.CrystalSphere>()), "进 Crystal Sphere");
+    }
+
+    private static int Doubts(Player me) => me.Deck.Cards.Count(static card => card is Doubt);
+
+    private static string[] MinigameLines(byte[] record)
+    {
+        return Encoding.UTF8.GetString(record).Split('\n').Where(static line => line.StartsWith("step ", StringComparison.Ordinal) && line.Split(' ')[2] == "minigame").ToArray();
+    }
+
+    // 宿主报出来的公开奖励事实，各带报出它的那一步（结局里带出来的记作 -1）。事实攒到客户端做决策的那一帧，所以只读这些帧和结局。
+    private static List<(int Step, Fact Fact)> ReportedFacts(SubRun run)
+    {
+        List<(int, Fact)> facts = [];
+        foreach (SeenFrame frame in run.Frames.Where(static frame => !frame.Auto))
+        {
+            for (int i = 0; i < Global(frame, GlobalField.FactCount); i++)
+            {
+                int at = Wire.GlobalFieldCount + i * Wire.FactFieldCount;
+                facts.Add((frame.Step, new Fact((FactKind)Int(frame.Frame, at), Int(frame.Frame, at + 1), Int(frame.Frame, at + 2))));
+            }
+        }
+        facts.AddRange(run.Outcome!.Facts.Select(static fact => (-1, fact)));
+        return facts;
     }
 
     // 宝箱：一局拿箱里的遗物，一局跳过；再一局进房时步数额度已经用完，箱子不该被打开。
@@ -571,8 +673,8 @@ internal static class ScenarioChecks
 
     // ---------- 布置 ----------
 
-    // 生命加到打不死。
-    private static void Mighty(RunSession s)
+    // 生命加到打不死。置换检查也用它把一批局布置成走得到后两幕。
+    internal static void Mighty(RunSession s)
     {
         s.RunGame(CreatureCmd.SetMaxHp(s.Me.Creature, 9999), "加最大生命");
         s.RunGame(CreatureCmd.SetCurrentHp(s.Me.Creature, 9999), "回满生命");
@@ -615,7 +717,8 @@ internal static class ScenarioChecks
         return ModelDb.AllCards.OrderBy(card => scenario.Vocabulary.Model(card.Id)).ToList();
     }
 
-    private static void WeakenEnemies(CombatState state)
+    // 每场战斗开始时敌人的生命压到 1。置换检查也用它。
+    internal static void WeakenEnemies(CombatState state)
     {
         foreach (Creature enemy in state.Enemies)
         {
@@ -730,23 +833,26 @@ internal static class ScenarioChecks
         /// <param name="avoid">随机选时不选这种动作（帧里还有别的可选时）。</param>
         /// <param name="expectFailure">这一局本该被宿主拒绝；不是的话宿主出错就让这次核对失败。</param>
         /// <param name="traceWriter">不按 <c>--trace-dir</c> 写走向文件，改写到这里。</param>
+        /// <param name="seed">游戏种子；不给就用各项核对共用的那一个。</param>
         public SubRun Play(
             string label,
             Action<RunSession, SubRun> arrange,
             Func<Binding, bool>[] wanted,
             int stepLimit,
             bool weakEnemies = false,
+            int ascension = 0,
             byte[]? replayOf = null,
             Func<Binding, bool>? avoid = null,
             bool expectFailure = false,
-            TextWriter? traceWriter = null)
+            TextWriter? traceWriter = null,
+            string seed = Seed)
         {
             RecordedRun? recorded = replayOf == null ? null : RecordedRun.Parse(replayOf);
             ScriptedSource source = new(wanted, avoid, recorded == null ? null : new RecordDecisionSource(recorded));
             SubRun sub = new(source);
             RunSession session = new(runtime, vocabulary, Wire.DefaultEntityLimit, Wire.DefaultCandidateLimit);
             CharacterModel character = ModelDb.Character<Ironclad>();
-            RunHeader header = Commands.Header(vocabulary, Wire.DefaultEntityLimit, Wire.DefaultCandidateLimit, Seed, ascension: 0, character, stepLimit);
+            RunHeader header = Commands.Header(vocabulary, Wire.DefaultEntityLimit, Wire.DefaultCandidateLimit, seed, ascension, character, stepLimit);
             using StreamWriter? trace = traceDir == null
                 ? null
                 : new StreamWriter(Path.Combine(traceDir, $"{name}-{label}.trace"), append: false, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false)) { AutoFlush = true, NewLine = "\n" };
@@ -757,7 +863,7 @@ internal static class ScenarioChecks
             }
             try
             {
-                RunResult result = session.Play(header, character, runId: 0, source, expectedRecord: recorded?.Lines, lockstep: false, s =>
+                RunResult result = session.Play(header, character, runId: 0, source, expectedRecord: recorded?.Lines, lockstep: false, arrange: s =>
                 {
                     sub.Run = s.CurrentRun;
                     sub.Me = s.Me;

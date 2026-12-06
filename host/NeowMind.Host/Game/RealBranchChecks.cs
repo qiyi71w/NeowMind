@@ -518,6 +518,12 @@ internal static class RealBranchChecks
             return Task.FromResult(BundleChoice);
         }
 
+        // 这些布置里走不到 Crystal Sphere。
+        void IPlayerAtScreens.CrystalSphereShown(MegaCrit.Sts2.Core.Events.Custom.CrystalSphereEvent.CrystalSphereMinigame game)
+        {
+            throw new HostFailure(ExitCode.Unexpected, "核对的布置里打开了 Crystal Sphere 小游戏。");
+        }
+
         private async Task Answer(RewardsSet set)
         {
             await loop.WhenIdle();

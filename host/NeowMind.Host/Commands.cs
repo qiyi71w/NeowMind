@@ -106,6 +106,26 @@ internal static class Commands
                 arguments.RequireAllUsed();
                 return ScenarioChecks.Run(gameDir, scenario, traceDir);
             }
+            case "check-permutation":
+            {
+                // 置换检查：打一批整局，每个决策点打乱抽牌堆、改写随机流之后再编一次观测，必须逐字节相同。全部通过才写通过记录。
+                string output = arguments.Required("--out");
+                int seedCount = arguments.OptionalInt("--seed-count", 4);
+                int batchSeed = arguments.OptionalInt("--batch-seed", 0);
+                int stepLimit = arguments.OptionalInt("--step-limit", 20000);
+                string ascensionText = arguments.Optional("--ascensions") ?? "0,10";
+                string? traceDir = arguments.Optional("--trace-dir");
+                arguments.RequireAllUsed();
+                int[] ascensions = ascensionText.Split(',').Select(static text =>
+                    int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out int value)
+                        ? value
+                        : throw new HostFailure(ExitCode.Usage, "参数 --ascensions 要是逗号分隔的非负整数。")).ToArray();
+                if (seedCount <= 0 || stepLimit <= 0)
+                {
+                    throw new HostFailure(ExitCode.Usage, "--seed-count 和 --step-limit 要是正数。");
+                }
+                return PermutationCheck.Run(gameDir, seedCount, batchSeed, ascensions, stepLimit, output, traceDir);
+            }
             case "check-engine-fault":
             {
                 // 核对用：故意调一个宿主没有实现的、有返回值的引擎方法。进程应当在这里以错误退出，走不到下一行。
@@ -125,6 +145,7 @@ internal static class Commands
         string socketPath = arguments.Required("--socket");
         string? recordDir = arguments.Optional("--record-dir");
         string? lockstepDir = arguments.Optional("--lockstep-dir");
+        string? stateDir = arguments.Optional("--state-dir");
         string? traceDir = arguments.Optional("--trace-dir");
         string? language = arguments.Optional("--language");
         int entityLimit = arguments.OptionalInt("--entity-limit", Wire.DefaultEntityLimit);
@@ -136,7 +157,7 @@ internal static class Commands
         ContentTable content = ContentTable.Build(vocabulary);
         SelectionProbe.Install();
         RunSession session = new(runtime, vocabulary, entityLimit, candidateLimit);
-        foreach (string? directory in (ReadOnlySpan<string?>)[recordDir, lockstepDir, traceDir])
+        foreach (string? directory in (ReadOnlySpan<string?>)[recordDir, lockstepDir, stateDir, traceDir])
         {
             if (directory != null)
             {
@@ -170,7 +191,8 @@ internal static class Commands
                 string name = string.Create(CultureInfo.InvariantCulture, $"run-{start.RunId:x16}");
                 using StreamWriter? trace = traceDir == null ? null : OpenTrace(Path.Combine(traceDir, name + ".trace"));
                 session.Trace = trace;
-                RunResult result = session.Play(header, character, start.RunId, source, expectedRecord: null, lockstep: lockstepDir != null);
+                RoomStates? states = stateDir == null ? null : new RoomStates(expected: null);
+                RunResult result = session.Play(header, character, start.RunId, source, expectedRecord: null, lockstep: lockstepDir != null, roomStates: states);
                 if (recordDir != null)
                 {
                     WriteRunFile(Path.Combine(recordDir, name + ".record"), result.Record);
@@ -178,6 +200,10 @@ internal static class Commands
                 if (lockstepDir != null)
                 {
                     WriteRunFile(Path.Combine(lockstepDir, name + ".lockstep"), result.Lockstep!);
+                }
+                if (states != null)
+                {
+                    WriteRunFile(Path.Combine(stateDir!, name + ".states"), states.ToBytes());
                 }
                 (result.Outcome with { RecordSha256 = SHA256.HashData(result.Record) }).Write(outcomePayload);
                 channel.Send(MessageType.Outcome, outcomePayload);
@@ -200,21 +226,27 @@ internal static class Commands
         }
     }
 
-    // 在一个新进程里按对局记录重走一局，重新生成的记录要与原记录逐字节相同。
+    // 在一个新进程里按对局记录重走一局，重新生成的记录要与原记录逐字节相同；给了房间状态摘要就同样逐行核对。
     private static int Replay(string gameDir, Arguments arguments)
     {
         string recordPath = arguments.Required("--record");
+        string? statesPath = arguments.Optional("--states");
         string? lockstepOut = arguments.Optional("--lockstep-out");
         string? traceOut = arguments.Optional("--trace-out");
         string? language = arguments.Optional("--language");
         arguments.RequireAllUsed();
-        if (traceOut != null && Path.GetFullPath(traceOut) == Path.GetFullPath(recordPath))
+        string[] inputs = statesPath == null ? [Path.GetFullPath(recordPath)] : [Path.GetFullPath(recordPath), Path.GetFullPath(statesPath)];
+        foreach ((string flag, string? output) in (ReadOnlySpan<(string, string?)>)[("--trace-out", traceOut), ("--lockstep-out", lockstepOut)])
         {
-            throw new HostFailure(ExitCode.Usage, "--trace-out 和 --record 是同一个文件：写走向会盖掉要重走的对局记录。");
+            if (output != null && inputs.Contains(Path.GetFullPath(output)))
+            {
+                throw new HostFailure(ExitCode.Usage, $"{flag} 和 --record 或 --states 是同一个路径：写出去会盖掉要核对的文件。");
+            }
         }
 
         byte[] original = File.ReadAllBytes(recordPath);
         RecordedRun recorded = RecordedRun.Parse(original);
+        RoomStates? states = statesPath == null ? null : new RoomStates(RoomStates.Parse(File.ReadAllBytes(statesPath)));
 
         GameRuntime runtime = GameRuntime.Start(gameDir, language);
         Vocabulary vocabulary = Vocabulary.Build(runtime.Pack);
@@ -225,17 +257,20 @@ internal static class Commands
         RunHeader header = Header(vocabulary, recorded.EntityLimit, recorded.CandidateLimit, recorded.Seed, recorded.Ascension, character, recorded.StepLimit);
         using StreamWriter? trace = traceOut == null ? null : OpenTrace(traceOut);
         session.Trace = trace;
-        RunResult result = session.Play(header, character, runId: 0, new RecordDecisionSource(recorded), recorded.Lines, lockstep: lockstepOut != null);
+        RunResult result = session.Play(header, character, runId: 0, new RecordDecisionSource(recorded), recorded.Lines, lockstep: lockstepOut != null, roomStates: states);
         if (!result.Record.AsSpan().SequenceEqual(original))
         {
             throw new HostFailure(ExitCode.ReplayMismatch, "重走生成的记录与原记录不是逐字节相同。");
         }
+        // 行数也要对上：重走提前结束时，原来那份摘要剩下的行就是没核对到的房间。
+        states?.ToBytes();
         if (lockstepOut != null)
         {
             File.WriteAllBytes(lockstepOut, result.Lockstep!);
         }
         Console.WriteLine(
-            $"replay_identical steps={result.Outcome.Steps} end_reason={RunRecord.EndReasonName(result.Outcome.EndReason)} record_sha256={Convert.ToHexStringLower(SHA256.HashData(result.Record))}");
+            $"replay_identical steps={result.Outcome.Steps} end_reason={RunRecord.EndReasonName(result.Outcome.EndReason)} record_sha256={Convert.ToHexStringLower(SHA256.HashData(result.Record))}"
+            + (states == null ? "" : $" room_states_identical rooms={states.Rooms}"));
         return 0;
     }
 

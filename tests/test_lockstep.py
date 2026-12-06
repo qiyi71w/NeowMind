@@ -63,7 +63,7 @@ def make_record() -> list[dict[str, Any]]:
     ]
 
 
-def make_host(record: list[dict[str, Any]], *, reason: str = "coverage_end", next_record_seq: int | None = 12) -> list[dict[str, Any]]:
+def make_host(record: list[dict[str, Any]], *, reason: str = "death", next_record_seq: int | None = 12) -> list[dict[str, Any]]:
     """宿主照记录重走时会写出的比对输入：同样的比对点，信封不同。为方便写测试，抄过来的事件沿用记录里的序号。"""
     until = lockstep.window_of(record).until_seq
     host: list[dict[str, Any]] = [

@@ -71,6 +71,27 @@ end StepLimit act 0 floor 3
     assert (counts["discard_potion"], counts["use_potion"], counts["card_pick"]) == (1, 1, 1)
 
 
+def test_rooms_steps_and_bosses_after_the_first_act_count_nothing():
+    trace = """\
+room Monster Monster depth 1 act 0 floor 2
+step 0 Monster Combat choice end_turn
+room Boss Boss depth 1 act 0 floor 17
+boss_won act 0 ENCOUNTER.CEREMONIAL_BEAST_BOSS
+room Shop Shop depth 1 act 1 floor 20
+step 30 Shop Shop choice buy_card model:CARD.BASH
+room RestSite RestSite depth 1 act 1 floor 21
+step 31 RestSite RestSite choice rest_option HEAL
+room Boss Boss depth 1 act 1 floor 34
+boss_won act 1 ENCOUNTER.KAISER_CRAB_BOSS
+end Death act 2 floor 40
+"""
+
+    counts = count_trace(trace.splitlines())
+
+    assert (counts["room:Monster"], counts["room:Boss"], counts["boss_won"], counts["occasion:Combat"]) == (1, 1, 1, 1)
+    assert (counts["room:Shop"], counts["shop_buy"], counts["room:RestSite"], counts["rest:HEAL"]) == (0, 0, 0, 0)
+
+
 def test_rest_options_come_from_the_vocabulary_without_the_multiplayer_one():
     # 类名去掉后缀、转成大写就是走向文件里的选项编号；联机才有的 MEND 不算。
     assert rest_options(VOCABULARY.splitlines()) == ["HEAL", "SMITH"]

@@ -37,6 +37,9 @@ internal enum ExitCode
 
     /// <summary>对拍记录不能拿来重走：与宿主加载的不是同一份游戏，或者记录本身不完整。</summary>
     LockstepRecord = 11,
+
+    /// <summary>置换检查不通过：打乱抽牌堆、改写随机流之后观测变了。</summary>
+    PermutationMismatch = 12,
 }
 
 /// <summary>让宿主带着指定退出码结束的错误。消息写到标准错误。</summary>

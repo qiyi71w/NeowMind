@@ -29,7 +29,7 @@ public class WireTests
         Outcome outcome = new()
         {
             RunId = 77,
-            EndReason = EndReason.CoverageEnd,
+            EndReason = EndReason.StepLimit,
             Hp = 36,
             MaxHp = 80,
             Steps = 20,
