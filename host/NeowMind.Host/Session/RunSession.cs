@@ -32,12 +32,12 @@ internal interface IDecisionSource
     /// <summary>为一帧选一个候选动作。</summary>
     /// <param name="step">这一帧的步序。</param>
     /// <param name="frame">装好的帧。</param>
-    /// <param name="keptCandidates">帧里第 i 个候选在截断前列表里的下标。</param>
-    /// <param name="point">这一步的决策点（截断前的候选和它们的绑定）。</param>
-    /// <returns>所选候选在截断前列表里的下标。</returns>
+    /// <param name="keptCandidates">帧里第 i 个候选动作在截断前列表里的下标。</param>
+    /// <param name="point">这一步的决策点（截断前的候选动作和它们的绑定）。</param>
+    /// <returns>所选候选动作在截断前列表里的下标。</returns>
     int Choose(int step, ReadOnlySpan<byte> frame, IReadOnlyList<int> keptCandidates, DecisionPoint point);
 
-    /// <summary>截断前只有一个候选、由宿主自己走的步。它不发给客户端；对拍重走拿记录里的输入核对它。</summary>
+    /// <summary>截断前只有一个候选动作、由宿主自己走的步。它不发给客户端；对拍重走拿记录里的输入核对它。</summary>
     void Auto(int step, ReadOnlySpan<byte> frame, DecisionPoint point)
     {
     }
@@ -483,7 +483,7 @@ internal sealed class RunSession : IPlayerAtScreens
     }
 
     /// <summary>
-    /// 一步：装帧，截断前只有一个候选就自己走，否则问动作来源；记进对局记录。
+    /// 一步：装帧，截断前只有一个候选动作就自己走，否则问动作来源；记进对局记录。
     /// 选牌、选牌奖励、一组奖励和整包选牌是游戏在自己的一次调用里面等答案的，所以这里出了错不能直接抛：
     /// 记下来，那次调用不再得到回答（见 <see cref="DecideInside" />），由最外层的循环再抛。触到步数上限时同样处理。
     /// 停下之后不执行任何动作，游戏里发生的事不进帧、对局记录和结局。

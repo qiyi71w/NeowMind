@@ -196,7 +196,7 @@ public enum FaultCode
 {
     None = 0,
 
-    /// <summary>格式容量不足：基本记录或两个完整候选装不进帧。</summary>
+    /// <summary>格式容量不足：基本记录或两个完整的候选动作装不进帧。</summary>
     FrameCapacity = 1,
 
     /// <summary>客户端发来的消息不合协议。</summary>

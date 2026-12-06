@@ -150,7 +150,7 @@ public class ScenarioTests
     }
 
     [Fact]
-    public void 第一行_抽牌堆里两张同样的牌只对调隐藏的先后_帧和候选顺序不变_每个候选绑的还是同一张()
+    public void 第一行_抽牌堆里两张同样的牌只对调隐藏的先后_帧和候选动作顺序不变_每个候选动作绑的还是同一张()
     {
         JsonObject facts = Check("draw-pile-twins");
 
@@ -220,7 +220,7 @@ public class ScenarioTests
     }
 
     [Fact]
-    public void 第三行_候选比上限多时只舍候选_留下的引用都在范围内_多选不自走()
+    public void 第三行_候选动作比上限多时只舍候选动作_留下的引用都在范围内_多选不自走()
     {
         JsonObject facts = Check("capacity-truncates");
 
@@ -236,7 +236,7 @@ public class ScenarioTests
     }
 
     [Fact]
-    public void 第三行_唯一的候选或两个完整候选装不下时_拒发帧报格式容量不足_不执行动作()
+    public void 第三行_唯一的候选动作或两个完整候选动作装不下时_拒发帧报格式容量不足_不执行动作()
     {
         JsonObject facts = Check("capacity-refuses");
 

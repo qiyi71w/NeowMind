@@ -13,7 +13,7 @@ public class FrameAssemblerTests
     [Fact]
     public void 多出一条实体时舍掉没人指的那条_被指的牌仍然可选()
     {
-        // 玩家、191 张没人指的牌堆记录，第 193 条是唯一被候选指着的那张牌。
+        // 玩家、191 张没人指的牌堆记录，第 193 条是唯一被候选动作指着的那张牌。
         List<EntityDraft> entities = [new EntityDraft(EntityKind.Player, 2)];
         for (int i = 0; i < 191; i++)
         {
@@ -35,9 +35,9 @@ public class FrameAssemblerTests
     }
 
     [Fact]
-    public void 必须舍掉候选时_留下的每个候选的指针都指向帧里的记录()
+    public void 必须舍掉候选动作时_留下的每个候选动作的指针都指向帧里的记录()
     {
-        // 300 张各不相同的牌，每张一个候选：实体上限先到，后面的候选整个不留。
+        // 300 张各不相同的牌，每张一个候选动作：实体上限先到，后面的候选动作整个不留。
         List<EntityDraft> entities = [new EntityDraft(EntityKind.Player, 2)];
         List<CandidateDraft> candidates = [];
         for (int i = 0; i < 300; i++)
@@ -56,15 +56,15 @@ public class FrameAssemblerTests
         {
             int pointer = frame.Candidate(i)[CandidateField.FirstPointer];
             Assert.InRange(pointer, 0, frame.Globals[GlobalField.EntityCount] - 1);
-            // 帧里第 i 个候选是截断前的第 KeptCandidates[i] 个，它指的应当还是原来那张牌。
+            // 帧里第 i 个候选动作是截断前的第 KeptCandidates[i] 个，它指的应当还是原来那张牌。
             Assert.Equal(100 + frame.KeptCandidates[i], frame.Entity(pointer)[EntityField.VocabularyId]);
         }
     }
 
     [Fact]
-    public void 候选的依赖带着归属链一起留()
+    public void 候选动作的依赖带着归属链一起留()
     {
-        // 意图归属于敌人；能力归属于敌人。指向能力的候选要把能力和它的敌人都留下，指针随截断改写。
+        // 意图归属于敌人；能力归属于敌人。指向能力的候选动作要把能力和它的敌人都留下，指针随截断改写。
         List<EntityDraft> entities =
         [
             new EntityDraft(EntityKind.Player, 2),
@@ -116,9 +116,9 @@ public class FrameAssemblerTests
     }
 
     [Fact]
-    public void 连两个完整候选都放不下时报格式容量不足()
+    public void 连两个完整候选动作都放不下时报格式容量不足()
     {
-        // 两个候选各要 150 条自己的记录，上限 192 只放得下一个。
+        // 两个候选动作各要 150 条自己的记录，上限 192 只放得下一个。
         List<EntityDraft> entities = [new EntityDraft(EntityKind.Player, 2)];
         List<CandidateDraft> candidates = [];
         foreach (int option in (ReadOnlySpan<int>)[1, 151])

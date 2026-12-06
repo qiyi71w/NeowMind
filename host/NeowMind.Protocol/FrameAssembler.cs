@@ -41,14 +41,14 @@ public readonly record struct CandidateDraft(
 /// <summary>一条公开奖励事实。</summary>
 public readonly record struct Fact(FactKind Kind, int Value1, int Value2);
 
-/// <summary>基本记录、唯一候选或两个完整候选装不进帧。</summary>
+/// <summary>基本记录、唯一的候选动作或两个完整的候选动作装不进帧。</summary>
 public sealed class FrameCapacityException(string message) : Exception(message);
 
 /// <summary>
 /// 把一个决策点的全局字段、事实、实体记录和候选动作装成一帧定长的载荷。
-/// 超出上限时实体和候选联动截断：
-/// 先留基本记录（玩家、敌人、意图）；再按候选在列表里的顺序，为每个候选留下它的全部依赖
-/// （两个指针指的记录、这些记录的归属链、被指选项的全部成员），放不下整个候选就整个不留；
+/// 超出上限时实体和候选动作联动截断：
+/// 先留基本记录（玩家、敌人、意图）；再按候选动作在列表里的顺序，为每个候选动作留下它的全部依赖
+/// （两个指针指的记录、这些记录的归属链、被指选项的全部成员），放不下整个候选动作就整个不留；
 /// 余下的位置按手牌、选项、药水、能力、遗物、地图点、牌堆记录的顺序填。
 /// 留下的记录保持原来的相对顺序，指针随之改写。
 /// </summary>
@@ -71,7 +71,7 @@ public sealed class FrameAssembler(int entityLimit, int candidateLimit)
 
     public int StepBytes { get; } = Wire.StepBytes(entityLimit, candidateLimit);
 
-    /// <summary>帧里第 i 个候选在截断前列表里的下标。每次 <see cref="Assemble" /> 后有效，到下一次为止。</summary>
+    /// <summary>帧里第 i 个候选动作在截断前列表里的下标。每次 <see cref="Assemble" /> 后有效，到下一次为止。</summary>
     public IReadOnlyList<int> KeptCandidates => _keptCandidates;
 
     /// <summary>
