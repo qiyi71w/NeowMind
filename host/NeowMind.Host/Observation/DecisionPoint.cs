@@ -67,6 +67,12 @@ internal sealed class DecisionPoint
     /// <summary>一组奖励的场合：这组奖励。</summary>
     public MegaCrit.Sts2.Core.Rewards.RewardsSet? Rewards { get; set; }
 
+    /// <summary>一组奖励的场合：这组是不是终结的（要点"继续"才离开，离开时没领的不算跳过）。</summary>
+    public bool RewardsTerminal { get; set; }
+
+    /// <summary>选牌奖励的场合：游戏摆出的牌（选牌奖励界面上的那几张）。</summary>
+    public IReadOnlyList<CardCreationResult>? CardRewardOptions { get; set; }
+
     public void Clear()
     {
         Array.Clear(Globals);
@@ -75,6 +81,8 @@ internal sealed class DecisionPoint
         Bindings.Clear();
         Selection = null;
         Rewards = null;
+        RewardsTerminal = false;
+        CardRewardOptions = null;
     }
 
     public void Add(CandidateDraft candidate, Binding binding)

@@ -348,6 +348,7 @@ internal sealed class ObservationEncoder(Vocabulary vocabulary)
         point.Globals[GlobalField.SelectionPurpose] = (int)SelectionPurpose.Obtain;
         point.Globals[GlobalField.SelectionMin] = 0;
         point.Globals[GlobalField.SelectionMax] = 1;
+        point.CardRewardOptions = cards;
         for (int i = 0; i < cards.Count; i++)
         {
             CardModel card = cards[i].Card;
@@ -425,6 +426,7 @@ internal sealed class ObservationEncoder(Vocabulary vocabulary)
     {
         Begin(point, Occasion.Rewards, run, me, selection: null);
         point.Rewards = set;
+        point.RewardsTerminal = terminal;
         foreach (Reward reward in set.Rewards)
         {
             if (reward.SuccessfullySelected)

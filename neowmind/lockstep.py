@@ -76,6 +76,30 @@ OCCASION_KINDS = (
     "minigame_rewards",
 )
 
+# 房间的种类（整局状态的本局历史 map_point_history 里记的 room_type，先古之民的点另记作 ancient）和它对应的房间类。
+ROOM_CLASSES = {
+    "monster": "CombatRoom",
+    "elite": "CombatRoom",
+    "boss": "CombatRoom",
+    "event": "EventRoom",
+    "ancient": "EventRoom",
+    "rest_site": "RestSiteRoom",
+    "shop": "MerchantRoom",
+    "treasure": "TreasureRoom",
+}
+ANCIENT, ANCIENT_POINT = "ancient", "ancient"
+# 投票选地图点时可点的点在地图上标的种类（map_options 的 point_type）；"?" 点（Unknown）按实际进的房间类。
+POINT_TYPE_ROOMS = {"Monster": "monster", "Elite": "elite", "Boss": "boss", "RestSite": "rest_site", "Shop": "shop", "Treasure": "treasure", "Ancient": ANCIENT}
+UNKNOWN_POINT_ROOMS = {"EventRoom": "event", "CombatRoom": "monster", "MerchantRoom": "shop", "TreasureRoom": "treasure"}
+
+# 选牌入口直接转给另一个入口的地方（游戏的 CardSelectCmd 里只有这几处）：外层 -> 里层。
+CHOICE_DELEGATIONS = {
+    "FromDeckForRemoval": "FromDeckGeneric",
+    "FromHandForDiscard": "FromHand",
+    "FromCombatPile": "FromCombatPile",
+    "FromDeckForEnchantment": "FromDeckForEnchantment",
+}
+
 # 每个比对点必须有的字段（路径用 / 分隔）。两边都漏采也是未通过，不当成"两边相同"。
 REQUIRED_CAPTURE_FIELDS = ("in_combat", "location", "net_state", "extra/players")
 REQUIRED_COMBAT_FIELDS = ("extra/combat", "extra/creatures", "extra/monsters", "extra/powers", "extra/history", "extra/action_queues")
@@ -97,15 +121,44 @@ RUN_SAVE_EXCLUDED = {
     "win_time": "打赢最终 Boss 时的已用时间，墙钟时间",
     "map_drawings": "玩家在地图上的涂鸦，只是界面上的笔迹",
 }
+# 整局状态的本局历史（map_point_history）里每次事件选择（player_stats 的 event_choices）抄下的选项标题变量：
+# 实机的事件界面显示选项时往标题里添了事件的数值变量（NEventOptionButton._Ready），选定时游戏把标题上的变量一起记进历史；
+# 宿主没有事件界面。这些变量只给本局回顾界面显示，规则不读。选的是哪一项（标题的表和键）照比。
+EVENT_CHOICE_EXCLUDED = {"variables": "事件选择记进历史时抄下的选项标题变量，只给本局回顾界面显示"}
 ENVELOPE_EXCLUDED = {
     "seq": "事件在各自那一侧流里的序号",
     "ms": "游戏启动以来的毫秒数，只表示先后和用时",
     "run": "这次启动里的第几局（宿主一侧只有一局）",
 }
 MAP_OPTION_EXCLUDED = {"node": "地图界面上节点的类型，宿主没有界面"}
+# 事件选项（event_option）里事件的各段文字（说明、各选项的标题和说明）的格式化变量：实机的事件界面显示它们时往里添角色名和代词、
+# 是不是联机、事件的数值变量（NEventRoom.SetDescription、NEventOptionButton._Ready），只给文字格式化用；宿主没有事件界面。
+# 文字是哪一条（表和键）照比。
+EVENT_TEXT_EXCLUDED = {"_variables": "事件界面显示文字时添的格式化变量，只给文字格式化用"}
+# "准备进入敌方回合"执行到最后一刻的比对点（action_boundary ReadyToBeginEnemyTurnAction）上动作队列的两个标志。
+# 这个动作唤醒回合流程，回合流程第一件事就是暂停玩家队列、停止取消玩家动作；实机上这段续体有时在动作结束之前就跑了、
+# 有时在之后，取决于它在哪个线程上被唤醒（同一份记录里两种都有），宿主的单线程续体队列总是先跑它。这时玩家已经结束回合、
+# 排不进动作，两个标志都不影响结算，之后的比对点两边都是已暂停。
+TURN_HANDOFF_POINT = ("action_boundary", "ReadyToBeginEnemyTurnAction")
+TURN_HANDOFF_QUEUE_EXCLUDED = {
+    "isPaused": "玩家队列暂停与否：回合流程的续体跑没跑，取决于线程调度",
+    "isCancellingPlayerDrivenCombatActions": "是否在取消玩家排的战斗动作：同上",
+}
+# 比对点的整场战斗（extra/combat）登记的全部卡（_allCards）里，没有本场联机牌号、也不在任何牌堆里的卡：
+# 实机上升级选牌时界面为预览升级后的样子克隆一张（NUpgradePreview 经 CardScope.CloneCard），克隆会登进这份清单；宿主没有这块界面。
+# 这份清单规则只用来查某张卡在不在这场战斗里，规则拿不到界面的克隆。其余的卡照比。
+COMBAT_CARD_LIST = "_allCards"
+COMBAT_CARD_OUTSIDE_PILES = "不在任何牌堆、没有本场联机牌号的卡：界面预览时克隆的，规则拿不到"
 
 # 任何位置都不比的字段。
-DROPPED_KEYS = {"_previewValue": "数值变量的预览值：画牌面和说明文字时算的，只给文字格式化用，规则结算不读"}
+DROPPED_KEYS = {
+    "_previewValue": "数值变量的预览值：画牌面和说明文字时算的，只给文字格式化用，规则结算不读",
+    "_enchantedValue": "数值变量算上附魔之后的值：只在画牌面的预览计算里算，用来给预览值上色，规则结算不读",
+    "ColorPrefix": "能量数值变量画说明文字时用的能量图标颜色，生成说明文字时才设，只给文字格式化用",
+    "_ambienceHandle": "事件放环境音时音频管理器给的播放句柄，宿主不放声音",
+    "_isActivating": "遗物触发时的闪光标志：DoActivateVisuals 置上、等 1 秒（Cmd.Wait）再清，只给计数显示和状态外观读；"
+    "实机按界面计时等，宿主在非交互模式下不等",
+}
 
 # 按需算出、缓存下来的值：第一次读时才算，读没读过取决于界面画过什么。一边还没算（null）时不比，两边都算了照比。
 LAZY_CACHE_FIELDS = {
@@ -113,7 +166,9 @@ LAZY_CACHE_FIELDS = {
     "_titleLocString": "卡名的本地化串",
     "_cachedAnimationName": "怪物意图的动画名，只给界面用",
     "_resolvedBigIconPath": "能力和遗物的大图标路径，只给界面用",
+    "_iconPath": "附魔的图标路径，只给界面用",
     "_dialogueSet": "先古之民的对白，只给界面用",
+    "_dynamicVars": "模型的数值变量集，第一次读数值时按模型的规范值新建（例如实机画药水说明时）",
 }
 # 卡的星费：第一次读时从模型拷来并置标志（_starCostSet）。一边标志还没置时这两项都不比。
 STAR_COST_FLAG, STAR_COST_VALUE = "_starCostSet", "_baseStarCost"
@@ -131,6 +186,10 @@ OBJECT_HASH = re.compile(r"(\b[A-Z_]+\.[A-Z0-9_]+) \(\d+\)")
 
 class RecordError(Exception):
     """记录不能比：不是同一份游戏、局不算、记录本身有缺。"""
+
+
+class HostError(Exception):
+    """宿主出错退出，没写完比对输入。"""
 
 
 @dataclass
@@ -182,6 +241,8 @@ class Result:
     compared: dict[str, int] = field(default_factory=dict)
     actions: int = 0
     coverage: dict[str, dict[str, int]] = field(default_factory=dict)
+    rooms: dict[str, int] = field(default_factory=dict)
+    max_act: int | None = None
     aligned: list[tuple[int, int]] = field(default_factory=list)
     uncovered: list[str] = field(default_factory=list)
     beyond: list[str] = field(default_factory=list)
@@ -202,6 +263,8 @@ class Result:
             f"比到：{self.host_end.get('reason')}（记录第 {self.cut_seq()} 号事件之前；有效范围到第 {self.window.until_seq} 号，{self.window.reason}）",
             f"对齐的比对点：{counts or '无'}；按编号比的动作事件 {self.actions} 个",
             f"覆盖：{coverage or '无'}",
+            f"比到的房间：{'、'.join(f'{kind} {n}' for kind, n in sorted(self.rooms.items())) or '无'}"
+            + (f"；最远到第 {self.max_act} 幕" if self.max_act is not None else ""),
         ]
         unseen = [kind for kind in OCCASION_KINDS if kind not in self.compared]
         if unseen:
@@ -271,6 +334,26 @@ def window_of(events: list[dict[str, Any]]) -> Window:
     return Window(last + 1, f"记录在第 {last} 号事件之后就断了，没有退出事件")
 
 
+def first_combat_window(events: list[dict[str, Any]]) -> Window:
+    """试录拿去比的范围：有效范围里到第一场战斗收尾时的存档比对点（房间结束前的存档，pre_finished_room 是 CombatRoom）为止，含这个比对点。"""
+    window = window_of(events)
+    end = next(
+        (
+            e
+            for e in events
+            if e["kind"] == "capture"
+            and e.get("run") == 0
+            and e["seq"] < window.until_seq
+            and e["point"].get("source") == "save_run"
+            and e["point"].get("pre_finished_room") == "CombatRoom"
+        ),
+        None,
+    )
+    if end is None:
+        raise RecordError(f"试录在有效范围里（第 {window.until_seq} 号事件之前）没有打完第一场战斗。")
+    return Window(end["seq"] + 1, f"试录只比到第一场战斗结束（第 {end['seq']} 号事件是这场战斗收尾时的存档）")
+
+
 def check_identity(record: list[dict[str, Any]], host_head: dict[str, Any]) -> None:
     """记录与宿主加载的游戏、档案要相同，否则拒绝比。"""
     launch = next((e for e in record if e["kind"] == "launch"), None)
@@ -280,9 +363,16 @@ def check_identity(record: list[dict[str, Any]], host_head: dict[str, Any]) -> N
     for key, name in (("version", "游戏版本"), ("main_assembly_sha256", "主程序集 SHA-256")):
         if game.get(key) != host_game.get(key):
             raise RecordError(f"{name}不同，拒绝比：记录 {game.get(key)}，宿主 {host_game.get(key)}。")
-    expected = {entry["path"].removeprefix("default/1/"): entry["sha256"] for entry in launch["profile_copy"]}
-    if expected != host_head.get("profile_sha256"):
+    if profile_sha256(record) != host_head.get("profile_sha256"):
         raise RecordError("宿主载入的档案与记录开局时的档案不同。")
+
+
+def profile_sha256(record: list[dict[str, Any]]) -> dict[str, str]:
+    """记录开局时档案各文件的 SHA-256（记录 mod 抄下的档案副本），键是档案里的相对路径。"""
+    launch = next((e for e in record if e["kind"] == "launch"), None)
+    if launch is None:
+        raise RecordError("记录里没有 launch 事件。")
+    return {entry["path"].removeprefix("default/1/"): entry["sha256"] for entry in launch["profile_copy"]}
 
 
 def cut_of(window: Window, host_end: dict[str, Any]) -> int:
@@ -292,14 +382,55 @@ def cut_of(window: Window, host_end: dict[str, Any]) -> int:
 
 
 @dataclass
+class RoomTypes:
+    """认房间的种类：按游戏自己记下的本局历史。事件流里最后一份整局状态的 map_point_history 每幕按层列出走过的点，
+    点上记着点的种类和在这个点进过的房间各是哪种（事件里打的战斗也算一个房间），按房间类对上。
+    最后一份整局状态之后才进的房间历史里还没有，取投票选这个点时地图上标的种类，"?" 点按实际进的房间类。都查不到的写房间类本身。"""
+
+    history: list[Any]
+    point_types: dict[tuple[int, int, int], str]
+
+    @classmethod
+    def of(cls, events: list[dict[str, Any]]) -> RoomTypes:
+        history: list[Any] = []
+        point_types: dict[tuple[int, int, int], str] = {}
+        for event in events:
+            saved = (event.get("run_save") or {}).get("map_point_history")
+            if isinstance(saved, list):
+                history = saved
+            if event["kind"] == "decision" and event.get("map_options") and "location" in event:
+                for option in event["map_options"]:
+                    point_types[(event["location"]["act"], option["coord"]["col"], option["coord"]["row"])] = option["point_type"]
+        return cls(history, point_types)
+
+    def of_location(self, location: dict[str, Any]) -> str | None:
+        """这个位置上的房间是哪种。房间是 None 的位置是进了地图点、还没进房间（进地图点时的存档在进房间之前），
+        算作接下来要进的这个点的第一个房间；认不出是哪种的返回房间类本身（还没进房间时是 None）。"""
+        act, floor, room = location["act"], location["act_floor"], location.get("room")
+        # 两幕之间的地图（MapRoom）在第 0 层，不是走过的点。
+        if 0 <= act < len(self.history) and 1 <= floor <= len(self.history[act]):
+            point = self.history[act][floor - 1]
+            if point.get("map_point_type") == ANCIENT_POINT and room in (None, ROOM_CLASSES[ANCIENT]):
+                return ANCIENT
+            for entered in point.get("rooms") or []:
+                if room is None or ROOM_CLASSES.get(entered.get("room_type")) == room:
+                    return entered["room_type"]
+        coord = location.get("map_coord")
+        point_type = self.point_types.get((act, coord["col"], coord["row"])) if coord else None
+        guess = UNKNOWN_POINT_ROOMS.get(room or "") if point_type == "Unknown" else POINT_TYPE_ROOMS.get(point_type or "")
+        return guess if guess is not None and (room is None or ROOM_CLASSES[guess] == room) else room
+
+
+@dataclass
 class Side:
     """一边的事件流：本地玩家的编号；每个事件之前最后执行完的动作；每个事件所在的位置（它自己或此前最近一个带位置的事件）
-    和战斗状态（它自己或此前最近一个带联机快照的比对点）。"""
+    和战斗状态（它自己或此前最近一个带联机快照的比对点）；认房间种类用的本局历史。"""
 
     local_player: int | None
     last_executed: dict[int, int | None]
     context: dict[int, dict[str, Any] | None]
     state: dict[int, dict[str, Any] | None]
+    room_types: RoomTypes
 
     @classmethod
     def of(cls, events: list[dict[str, Any]]) -> Side:
@@ -319,7 +450,7 @@ class Side:
             state[event["seq"]] = latest_state
             if event["kind"] == "action_executed":
                 last = event["action"]["id"]
-        return cls(local_player_id(events), before, context, state)
+        return cls(local_player_id(events), before, context, state, RoomTypes.of(events))
 
     def action_id(self, event: dict[str, Any]) -> int | None:
         """动作序号：时点所在的动作；时点不在某个动作上时（回合阶段、存档），是此前最后执行完的动作。"""
@@ -335,16 +466,16 @@ class Side:
 
     def room(self, event: dict[str, Any]) -> str:
         where = self.where(event)
-        return (where["location"].get("room") if where else None) or "（不在房间里）"
+        return (self.room_types.of_location(where["location"]) if where else None) or "（不在房间里）"
 
     def locate(self, event: dict[str, Any]) -> dict[str, Any]:
         where = self.where(event)
         return {"point": point_name(event), "action_id": self.action_id(event), "phase": phase_of(where, self.state.get(event["seq"])) if where else None}
 
 
-def compare(record: list[dict[str, Any]], host: list[dict[str, Any]]) -> Result:
-    """逐点比对一份对拍记录和宿主照它重走时的比对输入。"""
-    window = window_of(record)
+def compare(record: list[dict[str, Any]], host: list[dict[str, Any]], window: Window | None = None) -> Result:
+    """逐点比对一份对拍记录和宿主照它重走时的比对输入。不给范围时比到记录的有效范围的尽头。"""
+    window = window if window is not None else window_of(record)
     host_head = next((e for e in host if e["kind"] == "host_lockstep"), None)
     if host_head is None:
         raise RecordError("宿主一侧的比对输入没有开头（host_lockstep）。")
@@ -363,9 +494,11 @@ def compare(record: list[dict[str, Any]], host: list[dict[str, Any]]) -> Result:
     results = [e["seq"] for e in in_window if e["kind"] == "choice_result"]
     unanswered = {o["seq"] for o in record_offers if not any(seq > o["seq"] for seq in results)}
     # 比对点先比：后面几项用它对上的位置判断宿主多出来的事件是不是在有效范围之后。
-    found = [compare_ordered(of_kinds(in_window, ORDERED_KINDS), of_kinds(host, ORDERED_KINDS), sides, result)]
+    found = [compare_ordered(of_kinds(outermost_requests(in_window), ORDERED_KINDS), of_kinds(outermost_requests(host), ORDERED_KINDS), sides, result)]
     found += compare_actions(of_kinds(in_window, ACTION_KINDS), of_kinds(host, ACTION_KINDS), sides, result)
     found.append(compare_offers(record_offers, of_kinds(host, {CHOICE_OFFER}), sides, result, unanswered))
+    aligned = {rec for rec, _ in result.aligned}
+    result.rooms, result.max_act = rooms_compared([e for e in in_window if e["seq"] in aligned], sides[0])
     mismatches = [m for m in found if m is not None]
     if mismatches:
         result.mismatch = min(mismatches, key=cmp_to_key(lambda a, b: earlier(a, b, result)))
@@ -373,6 +506,41 @@ def compare(record: list[dict[str, Any]], host: list[dict[str, Any]]) -> Result:
         result.mismatch = Mismatch(what=f"宿主没能照记录走下去：{host_end.get('message')}", record_seq=host_end.get("next_record_seq"))
     result.passed = result.mismatch is None
     return result
+
+
+def rooms_compared(events: list[dict[str, Any]], side: Side) -> tuple[dict[str, int], int | None]:
+    """比到的房间按种类数（对上的比对点各在哪个房间里，同一层里同一类房间算一个），以及比到的最远的幕。"""
+    entered: dict[tuple[int, int, str], str] = {}
+    acts: list[int] = []
+    for event in events:
+        where = side.where(event)
+        if where is None:
+            continue
+        location = where["location"]
+        acts.append(location["act"])
+        if location.get("room"):
+            entered[(location["act"], location["act_floor"], location["room"])] = side.room_types.of_location(location) or location["room"]
+    rooms: dict[str, int] = {}
+    for kind in entered.values():
+        rooms[kind] = rooms.get(kind, 0) + 1
+    return rooms, max(acts, default=None)
+
+
+def outermost_requests(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """去掉外层选牌入口转给里层入口时里层的那个请求（紧跟在外层的请求后面，见 CHOICE_DELEGATIONS）：同一次选牌只比最外层的请求。
+
+    里层的挂钩在实机和宿主上不一定都触发：同一份游戏代码，实机上删牌转给从牌组里选时里层没触发，宿主上触发了。
+    """
+    return [
+        e
+        for i, e in enumerate(events)
+        if not (
+            e["kind"] == "choice_request"
+            and i > 0
+            and events[i - 1]["kind"] == "choice_request"
+            and CHOICE_DELEGATIONS.get(events[i - 1]["method"]) == e["method"]
+        )
+    ]
 
 
 def of_kinds(events: list[dict[str, Any]], kinds: Iterable[str]) -> list[dict[str, Any]]:
@@ -589,6 +757,14 @@ def occasion_label(event: dict[str, Any]) -> str:
         return f"决策 {event['action']['type']}"
     if kind == "choice_request":
         return f"选牌 {event['method']}"
+    if kind == "reward_select":
+        return f"领奖励 {event['reward'].get('$type')}"
+    if kind == "rest_option":
+        return f"休息点 {event['options'][event['index']].get('$type')}"
+    if kind == "treasure_pick":
+        return "宝箱 跳过" if event.get("index") is None else "宝箱 选遗物"
+    if kind == "merchant_purchase":
+        return f"商店 {event['entry'].get('$type')}"
     return kind
 
 
@@ -655,10 +831,57 @@ def normalize(event: dict[str, Any], local: int | None) -> Any:
     if "point" in body:
         body["point"] = {**body["point"], "context": normalize_text(body["point"].get("context"))}
     if "run_save" in body:
-        body["run_save"] = {key: value for key, value in body["run_save"].items() if key not in RUN_SAVE_EXCLUDED}
+        body["run_save"] = _run_save_compared(body["run_save"])
     if "map_options" in body:
         body["map_options"] = [{k: v for k, v in option.items() if k not in MAP_OPTION_EXCLUDED} for option in body["map_options"]]
+    if event["kind"] == "event_option" and "event" in body:
+        body["event"] = _without_text_variables(body["event"])
+    if event["kind"] == "capture" and (event["point"]["source"], event["point"].get("context")) == TURN_HANDOFF_POINT:
+        queues = (body.get("extra") or {}).get("action_queues")
+        if isinstance(queues, dict) and isinstance(queues.get("_actionQueues"), list):
+            stripped = [{k: v for k, v in queue.items() if k not in TURN_HANDOFF_QUEUE_EXCLUDED} for queue in queues["_actionQueues"]]
+            body["extra"] = {**body["extra"], "action_queues": {**queues, "_actionQueues": stripped}}
+    combat = (body.get("extra") or {}).get("combat") if event["kind"] == "capture" else None
+    if isinstance(combat, dict) and isinstance(combat.get(COMBAT_CARD_LIST), list):
+        cards = [card for card in combat[COMBAT_CARD_LIST] if not _outside_piles(card)]
+        body["extra"] = {**body["extra"], "combat": {**combat, COMBAT_CARD_LIST: cards}}
     return _scrub(body, local)
+
+
+def _outside_piles(card: Any) -> bool:
+    """卡的引用没有本场联机牌号，也不在任何牌堆里。"""
+    return isinstance(card, dict) and "$card" in card and card.get("combat_card_id") is None and "pile" not in card
+
+
+def _run_save_compared(run_save: dict[str, Any]) -> dict[str, Any]:
+    """整局状态里要比的部分：去掉墙钟时间、涂鸦和历史里事件选择抄下的标题变量。"""
+    compared = {key: value for key, value in run_save.items() if key not in RUN_SAVE_EXCLUDED}
+    history = compared.get("map_point_history")
+    if isinstance(history, list):
+        compared["map_point_history"] = [[_without_choice_variables(point) for point in act] for act in history]
+    return compared
+
+
+def _without_choice_variables(point: Any) -> Any:
+    if not isinstance(point, dict) or not isinstance(point.get("player_stats"), list):
+        return point
+    stats = [
+        {**entry, "event_choices": [{k: v for k, v in choice.items() if k not in EVENT_CHOICE_EXCLUDED} for choice in entry["event_choices"]]}
+        if isinstance(entry, dict) and isinstance(entry.get("event_choices"), list)
+        else entry
+        for entry in point["player_stats"]
+    ]
+    return {**point, "player_stats": stats}
+
+
+def _without_text_variables(value: Any) -> Any:
+    """事件里每一段文字（LocString）去掉格式化变量。"""
+    if isinstance(value, dict):
+        is_text = value.get("$type") == "LocString"
+        return {k: _without_text_variables(v) for k, v in value.items() if not (is_text and k in EVENT_TEXT_EXCLUDED)}
+    if isinstance(value, list):
+        return [_without_text_variables(item) for item in value]
+    return value
 
 
 def _scrub(value: Any, local: int | None) -> Any:
@@ -747,10 +970,15 @@ def first_difference(record: Any, host: Any, path: str = "") -> tuple[str, Any, 
     return None
 
 
-def run_host(host: Path, record_dir: Path, until_seq: int, capture_out: Path) -> subprocess.CompletedProcess[str]:
-    """让宿主照记录重走，写出宿主一侧的比对输入。"""
+def replay(host: Path, record_dir: Path, until_seq: int, capture_out: Path) -> list[dict[str, Any]]:
+    """让宿主照记录重走，读回宿主一侧的比对输入。宿主拒绝重走（退出码 11）报 RecordError，出错退出报 HostError。"""
     command = [str(host), "lockstep", "--record", str(record_dir), "--until-seq", str(until_seq), "--capture-out", str(capture_out)]
-    return subprocess.run(command, capture_output=True, text=True, check=False)
+    finished = subprocess.run(command, capture_output=True, text=True, check=False)
+    if finished.returncode == 11:
+        raise RecordError(finished.stderr.strip())
+    if finished.returncode not in (0, 10):
+        raise HostError(f"宿主出错退出（{finished.returncode}）：{finished.stderr.strip()}")
+    return read_events(capture_out)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -760,34 +988,24 @@ def main(argv: list[str] | None = None) -> int:
     source.add_argument("--host", type=Path, help="宿主的可执行文件：现场重走")
     source.add_argument("--host-capture", type=Path, help="已有的宿主一侧比对输入：不重走，直接比")
     parser.add_argument("--keep-capture", type=Path, help="现场重走时把宿主一侧的比对输入另存到这里")
+    parser.add_argument("--trial", action="store_true", help="试录：只比到第一场战斗结束")
     args = parser.parse_args(argv)
 
     record = read_events(args.record / EVENTS_FILE)
     try:
-        window = window_of(record)
+        window = first_combat_window(record) if args.trial else window_of(record)
+        if args.host_capture is not None:
+            host = read_events(args.host_capture)
+        else:
+            with tempfile.TemporaryDirectory(prefix="neowmind-lockstep-") as scratch:
+                host = replay(args.host, args.record, window.until_seq, args.keep_capture or Path(scratch) / "host.jsonl")
+        result = compare(record, host, window)
     except RecordError as error:
         print(f"拒绝比：{error}", file=sys.stderr)
         return 2
-
-    if args.host_capture is not None:
-        host = read_events(args.host_capture)
-    else:
-        with tempfile.TemporaryDirectory(prefix="neowmind-lockstep-") as scratch:
-            capture = args.keep_capture or Path(scratch) / "host.jsonl"
-            finished = run_host(args.host, args.record, window.until_seq, capture)
-            if finished.returncode == 11:
-                print(f"拒绝比：{finished.stderr.strip()}", file=sys.stderr)
-                return 2
-            if finished.returncode not in (0, 10):
-                print(f"宿主出错退出（{finished.returncode}）：{finished.stderr.strip()}", file=sys.stderr)
-                return 3
-            host = read_events(capture)
-
-    try:
-        result = compare(record, host)
-    except RecordError as error:
-        print(f"拒绝比：{error}", file=sys.stderr)
-        return 2
+    except HostError as error:
+        print(error, file=sys.stderr)
+        return 3
     print(result.describe())
     return 0 if result.passed else 1
 

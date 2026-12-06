@@ -347,7 +347,7 @@ internal sealed class RunSession : IPlayerAtScreens
     }
 
     // 可走的点在编法里求：置换检查改过隐藏状态之后再编一次时，它也照改过的状态重求。
-    private void EncodeMap() => Encode(p => _encoder.EncodeMap(p, _run, _me, TravelablePoints()));
+    private void EncodeMap() => Encode(p => _encoder.EncodeMap(p, _run, _me, TravelablePoints(_run)));
 
     /// <summary>编这一步的观测，并记下编法，置换检查要照样再编一次。</summary>
     private void Encode(Action<DecisionPoint> encode)
@@ -455,6 +455,20 @@ internal sealed class RunSession : IPlayerAtScreens
     /// </summary>
     internal void ApplyQueued(Binding binding) => Apply(binding);
 
+    /// <summary>
+    /// 对拍重走：实机上点了一项宿主列为拿不成的奖励（药水栏满时点药水奖励）。游戏照样走领奖励的入口，拿不成，什么都不变；
+    /// 宿主照样调这个入口，不算一步。游戏真给了就是宿主的候选动作列错了，这一局停下。
+    /// </summary>
+    internal void SelectRefusedReward(Reward reward)
+    {
+        Task<bool> selected = RunManager.Instance.RewardsSetSynchronizer.SelectLocalReward(reward);
+        RunGame(selected, "领一项拿不成的奖励");
+        if (!Stopped && selected.Result)
+        {
+            throw new HostFailure(ExitCode.Unexpected, $"宿主列为拿不成的奖励，游戏给了：{reward.GetType().Name}。");
+        }
+    }
+
     private void Apply(Binding binding)
     {
         RunManager manager = RunManager.Instance;
@@ -536,17 +550,17 @@ internal sealed class RunSession : IPlayerAtScreens
 
     // 能走到哪些点：问游戏走地图用的同一个函数。它给不出点时（带着自由移动走到了最后一行或者 Boss 点上，下一行不在网格里），
     // 照地图自己的连线走到子节点（最后一行连着 Boss 点，Boss 点连着第二个 Boss 点）。这一幕还没走过任何点时是地图的起点。
-    // 最后按行、列排序（游戏给的集合没有固定顺序）。
-    private List<MapPoint> TravelablePoints()
+    // 最后按行、列排序（游戏给的集合没有固定顺序）。对拍重走写宿主一侧"地图上能点的点"也用它。
+    internal static List<MapPoint> TravelablePoints(RunState run)
     {
         List<MapPoint> points;
-        if (_run.CurrentMapPoint is not { } current)
+        if (run.CurrentMapPoint is not { } current)
         {
-            points = [_run.Map.StartingMapPoint];
+            points = [run.Map.StartingMapPoint];
         }
         else
         {
-            points = MapTravel.GetTravelablePointsFrom(_run, current).ToList();
+            points = MapTravel.GetTravelablePointsFrom(run, current).ToList();
             if (points.Count == 0)
             {
                 points.AddRange(current.Children);

@@ -18,6 +18,9 @@ internal sealed class SelectionRequest
     public bool RequiresManualConfirmation;
     public bool Cancelable;
     public bool CanSkip;
+
+    /// <summary>入口拿到的是生成结果（例如 <c>FromSimpleGridForRewards</c>）时，选牌界面摆出的就是它们；选择器只拿得到其中的牌。</summary>
+    public IReadOnlyList<MegaCrit.Sts2.Core.Entities.Cards.CardCreationResult>? CreationResults;
 }
 
 /// <summary>
@@ -49,6 +52,11 @@ internal static class SelectionProbe
                 _ => nameof(Enter),
             };
             harmony.Patch(method, prefix: new HarmonyMethod(typeof(SelectionProbe), enter), postfix: leave);
+            if (method.GetParameters().Any(static parameter => parameter.Name == "cards" && typeof(IReadOnlyList<MegaCrit.Sts2.Core.Entities.Cards.CardCreationResult>).IsAssignableFrom(parameter.ParameterType)))
+            {
+                // 排在上面那个前缀之后：这次选牌的记录已经开好。
+                harmony.Patch(method, prefix: new HarmonyMethod(typeof(SelectionProbe), nameof(EnterWithCreationResults)));
+            }
         }
     }
 
@@ -92,6 +100,11 @@ internal static class SelectionProbe
         SelectionRequest request = Begin(__originalMethod);
         request.Source ??= source;
         ApplyPrefs(request, prefs);
+    }
+
+    private static void EnterWithCreationResults(IReadOnlyList<MegaCrit.Sts2.Core.Entities.Cards.CardCreationResult> cards)
+    {
+        _pending!.CreationResults ??= cards;
     }
 
     private static void Leave()

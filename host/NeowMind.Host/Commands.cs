@@ -296,7 +296,7 @@ internal static class Commands
         RunSession session = new(runtime, vocabulary, Wire.DefaultEntityLimit, Wire.DefaultCandidateLimit);
 
         using CaptureLog? log = captureOut == null ? null : new CaptureLog(captureOut);
-        LockstepInputs inputs = new(record) { ApplyQueued = session.ApplyQueued };
+        LockstepInputs inputs = new(record) { ApplyQueued = session.ApplyQueued, SelectRefusedReward = session.SelectRefusedReward };
         LockstepHooks hooks = LockstepHooks.Install(log, inputs.OnAnchor);
         inputs.Hooks = hooks;
         hooks.Note("host_lockstep", w =>

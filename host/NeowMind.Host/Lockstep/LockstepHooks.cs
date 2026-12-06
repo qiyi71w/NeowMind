@@ -4,15 +4,19 @@ using HarmonyLib;
 using MegaCrit.Sts2.Core.Combat;
 using MegaCrit.Sts2.Core.Commands;
 using MegaCrit.Sts2.Core.Entities.Actions;
+using MegaCrit.Sts2.Core.Entities.Merchant;
 using MegaCrit.Sts2.Core.Entities.Multiplayer;
 using MegaCrit.Sts2.Core.Entities.Players;
+using MegaCrit.Sts2.Core.Events.Custom.CrystalSphereEvent;
 using MegaCrit.Sts2.Core.GameActions;
 using MegaCrit.Sts2.Core.Map;
 using MegaCrit.Sts2.Core.Multiplayer.Game;
+using MegaCrit.Sts2.Core.Random;
 using MegaCrit.Sts2.Core.Rewards;
 using MegaCrit.Sts2.Core.Rooms;
 using MegaCrit.Sts2.Core.Runs;
 using MegaCrit.Sts2.Core.Saves;
+using NeowMind.Host.Session;
 using NeowMind.Recorder.Capture;
 
 namespace NeowMind.Host.Lockstep;
@@ -59,6 +63,16 @@ internal sealed class LockstepHooks
         Patch(harmony, typeof(RewardsSetSynchronizer), nameof(RewardsSetSynchronizer.BeginRewardsSet), [typeof(RewardsSet)], nameof(RewardsOfferedPrefix));
         Patch(harmony, typeof(RewardsSetSynchronizer), nameof(RewardsSetSynchronizer.SelectLocalReward), [typeof(Reward)], nameof(RewardSelectPrefix));
         Patch(harmony, typeof(RewardsSetSynchronizer), nameof(RewardsSetSynchronizer.SkipLocalRewardsSet), [], nameof(RewardSkipPrefix));
+        Patch(harmony, typeof(RestSiteSynchronizer), nameof(RestSiteSynchronizer.ChooseLocalOption), [typeof(int)], nameof(RestOptionPrefix));
+        Patch(harmony, typeof(TreasureRoomRelicSynchronizer), nameof(TreasureRoomRelicSynchronizer.PickRelicLocally), [typeof(int?)], nameof(TreasurePickPrefix));
+        Patch(harmony, typeof(ActChangeSynchronizer), nameof(ActChangeSynchronizer.SetLocalPlayerReady), [], nameof(ActReadyPrefix));
+        Patch(harmony, typeof(MerchantEntry), nameof(MerchantEntry.OnTryPurchaseWrapper), [typeof(MerchantInventory), typeof(bool)], nameof(MerchantPurchasePrefix));
+        Patch(harmony, typeof(MerchantCardRemovalEntry), nameof(MerchantCardRemovalEntry.OnTryPurchaseWrapper), [typeof(MerchantInventory), typeof(bool), typeof(bool)], nameof(MerchantCardRemovalPurchasePrefix));
+        Patch(harmony, typeof(OneOffSynchronizer), nameof(OneOffSynchronizer.DoLocalMerchantCardRemoval), [typeof(int), typeof(bool)], nameof(MerchantCardRemovalPrefix));
+        Patch(harmony, typeof(CrystalSphereMinigame), nameof(CrystalSphereMinigame.PlayMinigame), [], nameof(MinigameStartedPrefix));
+        Patch(harmony, typeof(CrystalSphereMinigame), nameof(CrystalSphereMinigame.SetTool), null, nameof(MinigameToolPrefix));
+        Patch(harmony, typeof(CrystalSphereMinigame), nameof(CrystalSphereMinigame.CellClicked), [typeof(CrystalSphereCell)], nameof(MinigameClickPrefix));
+        Patch(harmony, typeof(OneOffSynchronizer), nameof(OneOffSynchronizer.DoLocalCrystalSphereRewards), [typeof(Player), typeof(Rng), typeof(List<CrystalSphereItem>)], nameof(MinigameRewardsPrefix));
         HarmonyMethod choiceRequest = new(typeof(LockstepHooks), nameof(ChoiceRequestPrefix));
         foreach (MethodInfo method in typeof(CardSelectCmd).GetMethods(BindingFlags.Public | BindingFlags.Static | BindingFlags.DeclaredOnly))
         {
@@ -77,7 +91,8 @@ internal sealed class LockstepHooks
         _stopped = true;
     }
 
-    private static void Patch(Harmony harmony, Type type, string name, Type[] parameters, string prefix)
+    // parameters 为 null 时按名字取（方法没有重载）。
+    private static void Patch(Harmony harmony, Type type, string name, Type[]? parameters, string prefix)
     {
         MethodInfo method = AccessTools.Method(type, name, parameters)
             ?? throw new HostFailure(ExitCode.Unexpected, $"找不到要挂钩的方法 {type.FullName}.{name}。");
@@ -112,6 +127,7 @@ internal sealed class LockstepHooks
     }
 
     // ---------- 比对时点 ----------
+    // 每个比对点在采集之前和之后各交出一个时点（LockstepRecord.BeforeKey、AnchorKey）。
 
     private static void ChecksumPrefix(ChecksumTracker __instance, string context, GameAction? action)
     {
@@ -121,6 +137,8 @@ internal sealed class LockstepHooks
             return;
         }
         uint id = hooks._checksums++;
+        string key = LockstepRecord.AnchorKey("checksum", id);
+        hooks._anchor(LockstepRecord.BeforeKey(key));
         if (hooks._log != null)
         {
             NetFullCombatState state = NetFullCombatState.FromRun(run, action);
@@ -128,7 +146,7 @@ internal sealed class LockstepHooks
             hooks.Log("capture", w => CaptureEvents.WriteCapture(
                 w, run, point => CaptureEvents.WriteChecksumPoint(point, context, id, checksum, state), state, preFinishedRoom: null, forceRunSave: false));
         }
-        hooks._anchor(LockstepRecord.AnchorKey("checksum", id));
+        hooks._anchor(key);
     }
 
     private static void SaveRunPrefix(AbstractRoom? preFinishedRoom)
@@ -138,10 +156,11 @@ internal sealed class LockstepHooks
         {
             return;
         }
-        long index = hooks._saves++;
+        string key = LockstepRecord.AnchorKey("save", hooks._saves++);
+        hooks._anchor(LockstepRecord.BeforeKey(key));
         hooks.Log("capture", w => CaptureEvents.WriteCapture(
             w, run, point => CaptureEvents.WriteSavePoint(point, preFinishedRoom), NetFullCombatState.FromRun(run, null), preFinishedRoom, forceRunSave: true));
-        hooks._anchor(LockstepRecord.AnchorKey("save", index));
+        hooks._anchor(key);
     }
 
     private void OnActionFinishing(GameAction action)
@@ -150,9 +169,11 @@ internal sealed class LockstepHooks
         {
             return;
         }
+        string key = LockstepRecord.AnchorKey("boundary", action.Id ?? 0);
+        _anchor(LockstepRecord.BeforeKey(key));
         Log("capture", w => CaptureEvents.WriteCapture(
             w, run, point => CaptureEvents.WriteBoundaryPoint(point, action), NetFullCombatState.FromRun(run, action), preFinishedRoom: null, forceRunSave: false));
-        _anchor(LockstepRecord.AnchorKey("boundary", action.Id ?? 0));
+        _anchor(key);
     }
 
     // ---------- 动作和决策 ----------
@@ -221,20 +242,17 @@ internal sealed class LockstepHooks
     private static readonly MethodInfo JustBeforeActionFinished = AccessTools.Method(typeof(ActionExecutor), "JustBeforeActionFinished", [typeof(GameAction)])
         ?? throw new HostFailure(ExitCode.Unexpected, "找不到 ActionExecutor.JustBeforeActionFinished。");
 
-    // 地图上此刻能走到的点：宿主没有地图界面，问游戏走地图用的同一个函数。实机一侧另带界面节点的类型。
+    // 地图上此刻能走到的点：宿主没有地图界面，用宿主自己给候选动作的同一份（RunSession.TravelablePoints）。实机一侧另带界面节点的类型。
     private static void WriteMapOptions(Utf8JsonWriter w, RunState run)
     {
         w.WriteStartArray();
-        if (run.CurrentMapPoint is { } current)
+        foreach (MapPoint point in RunSession.TravelablePoints(run))
         {
-            foreach (MapPoint point in MapTravel.GetTravelablePointsFrom(run, current).OrderBy(static p => p.coord.row).ThenBy(static p => p.coord.col))
-            {
-                w.WriteStartObject();
-                w.WritePropertyName("coord");
-                CaptureEvents.WriteCoord(w, point.coord);
-                w.WriteString("point_type", point.PointType.ToString());
-                w.WriteEndObject();
-            }
+            w.WriteStartObject();
+            w.WritePropertyName("coord");
+            CaptureEvents.WriteCoord(w, point.coord);
+            w.WriteString("point_type", point.PointType.ToString());
+            w.WriteEndObject();
         }
         w.WriteEndArray();
     }
@@ -295,6 +313,113 @@ internal sealed class LockstepHooks
         if (hooks != null && hooks.Active(out _))
         {
             hooks.Log("choice_request", w => CaptureEvents.WriteChoiceRequest(w, __originalMethod, __args));
+        }
+    }
+
+    private static void RestOptionPrefix(RestSiteSynchronizer __instance, int index)
+    {
+        LockstepHooks? hooks = _current;
+        if (hooks != null && hooks.Active(out RunState? run))
+        {
+            hooks.Log("rest_option", w =>
+            {
+                CaptureEvents.WriteRestOption(w, __instance, index);
+                WriteLocalPlayerOptions(w, run);
+            });
+        }
+    }
+
+    private static void TreasurePickPrefix(TreasureRoomRelicSynchronizer __instance, int? index)
+    {
+        LockstepHooks? hooks = _current;
+        if (hooks != null && hooks.Active(out RunState? run))
+        {
+            hooks.Log("treasure_pick", w =>
+            {
+                CaptureEvents.WriteTreasurePick(w, __instance, index);
+                WriteLocalPlayerOptions(w, run);
+            });
+        }
+    }
+
+    private static void ActReadyPrefix()
+    {
+        LockstepHooks? hooks = _current;
+        if (hooks != null && hooks.Active(out _))
+        {
+            hooks.Log("act_ready", static _ => { });
+        }
+    }
+
+    private static void MerchantPurchasePrefix(MerchantEntry __instance, MerchantInventory? inventory, bool ignoreCost)
+    {
+        LogMerchantPurchase(__instance, inventory, ignoreCost, cancelable: null);
+    }
+
+    private static void MerchantCardRemovalPurchasePrefix(MerchantCardRemovalEntry __instance, MerchantInventory? inventory, bool ignoreCost, bool cancelable)
+    {
+        LogMerchantPurchase(__instance, inventory, ignoreCost, cancelable);
+    }
+
+    private static void LogMerchantPurchase(MerchantEntry entry, MerchantInventory? inventory, bool ignoreCost, bool? cancelable)
+    {
+        LockstepHooks? hooks = _current;
+        if (hooks != null && hooks.Active(out RunState? run))
+        {
+            // 与记录 mod 相同：调用方没给货架时取当前商店里本地玩家的那一份。
+            MerchantInventory? shown = inventory ?? (run.CurrentRoom as MerchantRoom)?.GetLocalInventory();
+            hooks.Log("merchant_purchase", w =>
+            {
+                CaptureEvents.WriteMerchantPurchase(w, entry, shown, ignoreCost, cancelable);
+                WriteLocalPlayerOptions(w, run);
+            });
+        }
+    }
+
+    private static void MerchantCardRemovalPrefix(int goldCost, bool cancelable)
+    {
+        LockstepHooks? hooks = _current;
+        if (hooks != null && hooks.Active(out _))
+        {
+            hooks.Log("merchant_card_removal", w => CaptureEvents.WriteMerchantCardRemoval(w, goldCost, cancelable));
+        }
+    }
+
+    // ---------- Crystal Sphere ----------
+
+    private static void MinigameStartedPrefix(CrystalSphereMinigame __instance)
+    {
+        LockstepHooks? hooks = _current;
+        if (hooks != null && hooks.Active(out _))
+        {
+            hooks.Log("minigame_started", w => CaptureEvents.WriteMinigameStarted(w, __instance));
+        }
+    }
+
+    private static void MinigameToolPrefix(CrystalSphereMinigame __instance, object[] __args)
+    {
+        LockstepHooks? hooks = _current;
+        if (hooks != null && hooks.Active(out _))
+        {
+            hooks.Log("minigame_tool", w => CaptureEvents.WriteMinigameTool(w, __instance, __args[0]));
+        }
+    }
+
+    private static void MinigameClickPrefix(CrystalSphereMinigame __instance, CrystalSphereCell clickedCell)
+    {
+        LockstepHooks? hooks = _current;
+        if (hooks != null && hooks.Active(out _))
+        {
+            hooks.Log("minigame_click", w => CaptureEvents.WriteMinigameClick(w, __instance, clickedCell));
+        }
+    }
+
+    private static void MinigameRewardsPrefix(List<CrystalSphereItem> revealed)
+    {
+        LockstepHooks? hooks = _current;
+        if (hooks != null && hooks.Active(out _))
+        {
+            hooks.Log("minigame_rewards", w => CaptureEvents.WriteMinigameRewards(w, revealed));
         }
     }
 

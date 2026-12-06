@@ -301,6 +301,21 @@ def test_refresh_at_first_open_is_not_a_second_offer() -> None:
     assert lockstep.compare(record, make_host(make_record())).passed
 
 
+@pytest.mark.parametrize(("inner", "passes"), [("FromDeckGeneric", True), ("FromHand", False)])
+def test_only_the_outermost_request_of_a_delegating_entry_is_compared(inner: str, passes: bool) -> None:
+    # 删牌转给从牌组里选：里层的请求只在宿主一侧出现也不算多；转给别的入口不在游戏的转调里，照样是多了一个比对点。
+    record = make_record()
+    record.insert(9, {"seq": 8.5, "kind": "choice_request", "run": 0, "ms": 0, "method": "FromDeckForRemoval", "args": {}})
+    host = make_host(record)
+    after = host.index(at(host, 8)) + 1
+    host[after:after] = [
+        {"seq": 8.5, "kind": "choice_request", "method": "FromDeckForRemoval", "args": {}},
+        {"seq": 8.6, "kind": "choice_request", "method": inner, "args": {}},
+    ]
+    result = lockstep.compare(record, host)
+    assert result.passed is passes, result.describe()
+
+
 def cut_during_action() -> list[dict[str, Any]]:
     """记录在"结束玩家回合"结算到一半时退到主菜单。"""
     record = [e for e in make_record() if e["seq"] <= 6]
