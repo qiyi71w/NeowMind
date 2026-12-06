@@ -1,5 +1,7 @@
 using MegaCrit.Sts2.Core.Entities.Cards;
 using MegaCrit.Sts2.Core.Entities.Creatures;
+using MegaCrit.Sts2.Core.Entities.Merchant;
+using MegaCrit.Sts2.Core.Entities.RestSite;
 using MegaCrit.Sts2.Core.Map;
 using MegaCrit.Sts2.Core.Models;
 using NeowMind.Protocol;
@@ -24,6 +26,14 @@ internal enum BindingKind
     TakeReward,
     LeaveRewards,
     PickBundle,
+    PickRestOption,
+    BuyShopEntry,
+    OpenChest,
+    PickTreasureRelic,
+    SkipTreasureRelic,
+
+    /// <summary>离开休息点或商店，之后是地图。</summary>
+    LeaveRoom,
 }
 
 /// <summary>
@@ -37,7 +47,9 @@ internal readonly record struct Binding(
     Creature? Target = null,
     MapPoint? MapPoint = null,
     MegaCrit.Sts2.Core.Rewards.Reward? Reward = null,
-    int Index = 0);
+    int Index = 0,
+    RestSiteOption? RestOption = null,
+    MerchantEntry? ShopEntry = null);
 
 /// <summary>一个决策点：全局字段、截断前的实体记录和候选动作，以及每个候选的绑定。逐个决策复用。</summary>
 internal sealed class DecisionPoint

@@ -506,7 +506,7 @@ internal static class RealBranchChecks
 
         public List<RewardsSet> RewardsShown { get; } = [];
 
-        void IPlayerAtScreens.RewardsShown(RewardsSet set)
+        void IPlayerAtScreens.RewardsShown(RewardsSet set, bool isTerminal)
         {
             RewardsShown.Add(set);
             _ = Answer(set);

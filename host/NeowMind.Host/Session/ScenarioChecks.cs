@@ -1,0 +1,892 @@
+using System.Buffers.Binary;
+using System.Text;
+using System.Text.Json.Nodes;
+using MegaCrit.Sts2.Core.CardSelection;
+using MegaCrit.Sts2.Core.Combat;
+using MegaCrit.Sts2.Core.Commands;
+using MegaCrit.Sts2.Core.Entities.Cards;
+using MegaCrit.Sts2.Core.Entities.Creatures;
+using MegaCrit.Sts2.Core.Entities.Players;
+using MegaCrit.Sts2.Core.Entities.RestSite;
+using MegaCrit.Sts2.Core.Helpers;
+using MegaCrit.Sts2.Core.Models;
+using MegaCrit.Sts2.Core.Models.Cards;
+using MegaCrit.Sts2.Core.Models.Characters;
+using MegaCrit.Sts2.Core.Models.Potions;
+using MegaCrit.Sts2.Core.Models.Relics;
+using MegaCrit.Sts2.Core.Multiplayer.Game;
+using MegaCrit.Sts2.Core.Rewards;
+using MegaCrit.Sts2.Core.Rooms;
+using MegaCrit.Sts2.Core.Runs;
+using NeowMind.Host.Game;
+using NeowMind.Host.Observation;
+using NeowMind.Protocol;
+
+namespace NeowMind.Host.Session;
+
+/// <summary>
+/// 核对用（<c>neowmind-host check-scenario --scenario 名字 [--trace-dir 目录]</c>）：开局、布置局面，
+/// 经和 <c>serve</c> 同一个 <see cref="RunSession" /> 打，动作按写好的偏好选、其余用固定随机数随机选；
+/// 打印走到之后看得到的事实（一行 JSON），由测试判断。随机打第一幕走不到的房间、场合和选项，以及动作表示的验收（选牌按实例绑定、整包选、容量截断），靠这里补到。
+/// 布置的办法（改生命和金币、取得遗物和药水、经游戏自己的调试入口进房间、直接改牌组和牌堆、直接调选牌命令）只在这个子命令里，
+/// <c>serve</c>、<c>replay</c>、<c>lockstep</c> 走不到。
+/// </summary>
+internal static class ScenarioChecks
+{
+    /// <summary>游戏种子（规范写法）。各项核对的结果只由种子和档案决定，逐次相同。</summary>
+    private const string Seed = "QT0UHE6L1110";
+
+    private const int EntityBase = Wire.GlobalFieldCount + Wire.FactSlotCount * Wire.FactFieldCount;
+
+    private static readonly Dictionary<string, Func<Scenario, JsonObject>> Scenarios = new(StringComparer.Ordinal)
+    {
+        ["act"] = WholeAct,
+        ["treasure"] = Treasure,
+        ["shop"] = Shop,
+        ["rest-site"] = RestSiteOptions,
+        ["potions"] = Potions,
+        ["discard-costs"] = DiscardCosts,
+        ["draw-pile-twins"] = DrawPileTwins,
+        ["bundle-groups"] = BundleGroups,
+        ["capacity-fits"] = CapacityFits,
+        ["capacity-truncates"] = CapacityTruncates,
+        ["capacity-refuses"] = CapacityRefuses,
+        ["trace-end-fails"] = TraceEndFails,
+    };
+
+    public static int Run(string gameDir, string name, string? traceDir)
+    {
+        if (!Scenarios.TryGetValue(name, out Func<Scenario, JsonObject>? check))
+        {
+            throw new HostFailure(ExitCode.Usage, $"没有叫 {name} 的布置，有：{string.Join("、", Scenarios.Keys)}。");
+        }
+        GameRuntime runtime = GameRuntime.Start(gameDir, languageOverride: null);
+        Vocabulary vocabulary = Vocabulary.Build(runtime.Pack);
+        SelectionProbe.Install();
+        if (traceDir != null)
+        {
+            Directory.CreateDirectory(traceDir);
+        }
+        Console.WriteLine(check(new Scenario(runtime, vocabulary, name, traceDir)).ToJsonString());
+        return 0;
+    }
+
+    // ---------- 第一幕的房间和场合 ----------
+
+    // 打得过一切的玩家从一场精英战开始，随机打完这一幕：精英战记进结局，打赢 Boss 是覆盖终点。
+    private static JsonObject WholeAct(Scenario scenario)
+    {
+        SubRun run = scenario.Play("act", static (s, _) =>
+        {
+            Mighty(s);
+            Enter(s, RoomType.Elite);
+        }, [], stepLimit: 6000, weakEnemies: true);
+        Outcome outcome = run.Outcome!;
+        return new JsonObject
+        {
+            ["end_reason"] = RunRecord.EndReasonName(outcome.EndReason),
+            ["elites_fought"] = outcome.ElitesFought[0],
+            ["elites_won"] = outcome.ElitesWon[0],
+            ["defeated_boss_facts"] = outcome.Facts.Count(static fact => fact.Kind == FactKind.DefeatedBoss && fact.Value2 == 0),
+            ["boss_is_act_boss"] = outcome.Facts.Any(fact => fact.Kind == FactKind.DefeatedBoss && fact.Value1 == scenario.Vocabulary.Model(run.Run.Act.BossEncounter.Id)),
+            ["occasions"] = Occasions(run),
+        };
+    }
+
+    // 宝箱：一局拿箱里的遗物，一局跳过；再一局进房时步数额度已经用完，箱子不该被打开。
+    private static JsonObject Treasure(Scenario scenario)
+    {
+        JsonObject facts = [];
+        foreach ((string label, string wanted) in (ReadOnlySpan<(string, string)>)[("take", "take_relic"), ("skip", "skip_relic")])
+        {
+            int relicsBefore = 0;
+            SubRun run = scenario.Play(label, (s, _) =>
+            {
+                relicsBefore = s.Me.Relics.Count;
+                Enter(s, RoomType.Treasure);
+            }, [Label("open_chest"), Label(wanted)], stepLimit: 3);
+            SeenFrame frame = run.Frames.First(static frame => frame.Bindings.Any(static binding => binding.Kind == BindingKind.PickTreasureRelic));
+            facts[label] = new JsonObject
+            {
+                ["before_opening"] = Labels(run.Frames[0]),
+                ["treasure_labels"] = Labels(frame),
+                ["chosen"] = frame.Bindings[frame.Chosen].Label,
+                ["relics_gained"] = run.Me.Relics.Count - relicsBefore,
+                ["next_occasion"] = run.Frames.SkipWhile(static frame => frame.Occasion == Occasion.Treasure).First().Occasion.ToString(),
+            };
+        }
+        int goldBefore = 0;
+        int relicsBeforeLimit = 0;
+        SubRun limited = scenario.Play("limit", (s, _) =>
+        {
+            Enter(s, RoomType.Treasure);
+            goldBefore = s.Me.Gold;
+            relicsBeforeLimit = s.Me.Relics.Count;
+        }, [], stepLimit: 0);
+        facts["limit"] = new JsonObject
+        {
+            ["end_reason"] = RunRecord.EndReasonName(limited.Outcome!.EndReason),
+            ["frames"] = limited.Frames.Count,
+            ["gold_change"] = limited.Me.Gold - goldBefore,
+            ["relics_gained"] = limited.Me.Relics.Count - relicsBeforeLimit,
+        };
+        return facts;
+    }
+
+    // 商店：买牌、遗物、药水各一件，删一张牌，离开。删过一次之后删牌服务不再出现。
+    private static JsonObject Shop(Scenario scenario)
+    {
+        int deckBefore = 0;
+        int relicsBefore = 0;
+        SubRun run = scenario.Play("shop", (s, _) =>
+        {
+            s.RunGame(PlayerCmd.GainGold(9999, s.Me), "给金币");
+            deckBefore = s.Me.Deck.Cards.Count;
+            relicsBefore = s.Me.Relics.Count;
+            Enter(s, RoomType.Shop);
+        }, [Label("buy_card"), Label("buy_relic"), Label("buy_potion"), Label("remove_card"), Label("pick "), Label("confirm"), Label("leave_shop")], stepLimit: 12);
+        List<SeenFrame> shopFrames = run.Frames.Where(static frame => frame.Occasion == Occasion.Shop).ToList();
+        int removal = shopFrames.FindIndex(static frame => frame.Bindings[frame.Chosen].Label.StartsWith("remove_card", StringComparison.Ordinal));
+        return new JsonObject
+        {
+            ["chosen"] = new JsonArray(run.Frames.Select(static frame => (JsonNode)frame.Bindings[frame.Chosen].Label).ToArray()),
+            ["removal_offered_after_removing"] = removal >= 0 && shopFrames.Skip(removal + 1).Any(static frame => frame.Bindings.Any(static binding => binding.Label.StartsWith("remove_card", StringComparison.Ordinal))),
+            ["deck_change"] = run.Me.Deck.Cards.Count - deckBefore,
+            ["relics_gained"] = run.Me.Relics.Count - relicsBefore,
+            ["potions_held"] = run.Me.Potions.Count(),
+        };
+    }
+
+    // 休息点的各种选项：种类从本机生成的词表里取（联机才有的修补除外），每种一局。原版就有的休息、升级不用布置，
+    // 其余的靠遗物或牌带出来，布置写在下面；词表里多出一种没有布置的，它不会出现，核对就会失败。
+    private static JsonObject RestSiteOptions(Scenario scenario)
+    {
+        Dictionary<string, Action<RunSession>> setups = new(StringComparer.Ordinal)
+        {
+            [nameof(LiftRestSiteOption)] = static s => Obtain<Girya>(s),
+            [nameof(CookRestSiteOption)] = static s => Obtain<MeatCleaver>(s),
+            [nameof(DigRestSiteOption)] = static s => Obtain<Shovel>(s),
+            [nameof(KindleRestSiteOption)] = static s => Obtain<PumpkinCandle>(s),
+            [nameof(CloneRestSiteOption)] = static s => Obtain<PaelsGrowth>(s),
+            [nameof(HatchRestSiteOption)] = static s => s.RunGame(CardPileCmd.Add(s.CurrentRun.CreateCard<ByrdonisEgg>(s.Me), PileType.Deck), "牌组里放一张拜多尼斯蛋"),
+        };
+        JsonObject facts = [];
+        foreach (string kind in scenario.Vocabulary.SubclassNames<RestSiteOption>())
+        {
+            if (kind == nameof(MendRestSiteOption))
+            {
+                continue;
+            }
+            Action<RunSession> setup = setups.GetValueOrDefault(kind, static _ => { });
+            // 游戏自己报出每次点选项的结果：做成了没有。
+            List<string> succeeded = [];
+            void Note(RestSiteOption chosen, bool success, ulong player)
+            {
+                if (success)
+                {
+                    succeeded.Add(chosen.OptionId.ToString());
+                }
+            }
+            RestSiteSynchronizer? synchronizer = null;
+            SubRun run = scenario.Play(kind, (s, _) =>
+            {
+                setup(s);
+                synchronizer = RunManager.Instance.RestSiteSynchronizer;
+                synchronizer.AfterPlayerOptionChosen += Note;
+                Enter(s, RoomType.RestSite);
+            }, [binding => binding.RestOption?.GetType().Name == kind], stepLimit: 8, avoid: Label("cancel"));
+            synchronizer!.AfterPlayerOptionChosen -= Note;
+            SeenFrame frame = run.Frames.First(static frame => frame.Occasion == Occasion.RestSite);
+            Binding chosen = frame.Bindings[frame.Chosen];
+            facts[kind] = new JsonObject
+            {
+                ["offered"] = Labels(frame),
+                ["chosen"] = chosen.Label,
+                ["chosen_kind"] = chosen.RestOption?.GetType().Name,
+                ["succeeded"] = new JsonArray(succeeded.Select(static id => (JsonNode)id).ToArray()),
+                ["then"] = new JsonArray(run.Frames.SkipWhile(f => f != frame).Skip(1).Select(static f => (JsonNode)$"{f.Occasion} {f.Bindings[f.Chosen].Label}").ToArray()),
+            };
+        }
+        return facts;
+    }
+
+    // 药水：栏满时奖励里的药水拿不了，丢掉一瓶再拿（替换）；战斗外用一瓶；战斗里对敌人用一瓶。
+    private static JsonObject Potions(Scenario scenario)
+    {
+        SubRun replace = scenario.Play("replace", static (s, _) =>
+        {
+            FillPotions<BloodPotion>(s);
+            s.RunGame(RewardsCmd.OfferCustom(s.Me, [new PotionReward(ModelDb.Potion<FirePotion>().ToMutable(), s.Me)]), "给一组带药水的奖励");
+        }, [Label("discard_potion"), Label("take_reward model:POTION.FIRE_POTION"), Label("use_potion POTION.BLOOD_POTION")], stepLimit: 3);
+        List<SeenFrame> rewards = replace.Frames.Where(static frame => frame.Occasion == Occasion.Rewards).ToList();
+        int combatBefore = 0;
+        SubRun combat = scenario.Play("combat", (s, _) =>
+        {
+            FillPotions<FirePotion>(s);
+            combatBefore = s.Me.Potions.Count();
+            Enter(s, RoomType.Monster);
+        }, [Label("use_potion POTION.FIRE_POTION")], stepLimit: 1);
+        return new JsonObject
+        {
+            ["potion_slots"] = replace.Me.MaxPotionCount,
+            ["replace_frames"] = new JsonArray(rewards.Select(static frame => (JsonNode)Labels(frame)).ToArray()),
+            ["replace_chosen"] = new JsonArray(replace.Frames.Select(static frame => (JsonNode)$"{frame.Occasion} {frame.Bindings[frame.Chosen].Label}").ToArray()),
+            ["replace_potions_after"] = new JsonArray(replace.Me.Potions.Select(static potion => (JsonNode)potion.Id.ToString()).ToArray()),
+            ["combat_chosen"] = new JsonArray(combat.Frames.Select(static frame => (JsonNode)$"{frame.Occasion} {frame.Bindings[frame.Chosen].Label}").ToArray()),
+            ["combat_potions_before"] = combatBefore,
+            ["combat_potions_after"] = combat.Me.Potions.Count(),
+        };
+    }
+
+    // ---------- 动作表示的验收：选牌按实例绑定、整包选、容量截断 ----------
+
+    // 第一行：弃牌堆里两张编号、升级、附魔相同的牌，本场一张 1 费、一张 2 费；用头槌从弃牌堆选一张放到抽牌堆顶。
+    // 两张各选一次，再从同一起点用写下的对局记录各重走一次。
+    private static JsonObject DiscardCosts(Scenario scenario)
+    {
+        (SubRun Run, DiscardPair Pair) Pick(string label, bool cheap, bool permute, byte[]? replayOf = null)
+        {
+            DiscardPair pair = new();
+            SubRun run = scenario.Play(label, (s, _) =>
+            {
+                Enter(s, RoomType.Monster);
+                s.Settle();
+                CombatState combat = CombatManager.Instance.DebugOnlyGetState()!;
+                s.RunGame(CardPileCmd.Add(combat.CreateCard<Headbutt>(s.Me), PileType.Hand), "手里放一张头槌");
+                pair.Cheap = combat.CreateCard<PerfectedStrike>(s.Me);
+                pair.Cheap.EnergyCost.SetThisCombat(1);
+                pair.Dear = combat.CreateCard<PerfectedStrike>(s.Me);
+                s.RunGame(CardPileCmd.Add(pair.Cheap, PileType.Discard), "弃牌堆放一张本场 1 费的");
+                s.RunGame(CardPileCmd.Add(pair.Dear, PileType.Discard), "弃牌堆放一张 2 费的");
+                CardPile draw = s.Me.PlayerCombatState!.DrawPile;
+                pair.DrawOrder = draw.Cards.Select(static card => card.Id.ToString()).ToList();
+                if (permute)
+                {
+                    // 只倒转隐藏的抽牌顺序：堆里的牌不变。
+                    foreach (CardModel card in draw.Cards.ToList())
+                    {
+                        draw.MoveToTopInternal(card);
+                    }
+                    pair.DrawOrder = draw.Cards.Select(static card => card.Id.ToString()).ToList();
+                }
+            }, [static binding => binding.Kind == BindingKind.PlayCard && binding.Card is Headbutt, binding => binding.Kind == BindingKind.PickCard && binding.Card == (cheap ? pair.Cheap : pair.Dear)], stepLimit: 2, replayOf: replayOf);
+            return (run, pair);
+        }
+
+        (SubRun cheap, DiscardPair cheapPair) = Pick("cheap", cheap: true, permute: false);
+        (SubRun dear, DiscardPair dearPair) = Pick("dear", cheap: false, permute: false);
+        (SubRun cheapReplay, DiscardPair cheapReplayPair) = Pick("cheap-replay", cheap: true, permute: false, cheap.Record);
+        (SubRun dearReplay, DiscardPair dearReplayPair) = Pick("dear-replay", cheap: false, permute: false, dear.Record);
+        (SubRun permuted, DiscardPair permutedPair) = Pick("cheap-permuted", cheap: true, permute: true);
+
+        SeenFrame selection = cheap.Frames.Single(static frame => frame.Occasion == Occasion.CardSelection);
+        SeenFrame permutedSelection = permuted.Frames.Single(static frame => frame.Occasion == Occasion.CardSelection);
+        JsonArray candidates = [];
+        for (int i = 0; i < selection.Kept.Length; i++)
+        {
+            Binding binding = selection.Bindings[selection.Kept[i]];
+            int pointer = CandidateInt(selection, i, CandidateField.FirstPointer);
+            candidates.Add(new JsonObject
+            {
+                ["label"] = binding.Label,
+                ["public_cost"] = EntityInt(selection.Frame, pointer, EntityField.FirstValue + EntityValue.CardCost),
+                ["binds"] = binding.Card == cheapPair.Cheap ? "cost_1_instance" : binding.Card == cheapPair.Dear ? "cost_2_instance" : "other",
+            });
+        }
+        return new JsonObject
+        {
+            ["candidate_count"] = Global(selection, GlobalField.CandidateCount),
+            ["candidates"] = candidates,
+            ["cheap_top_of_draw"] = TopOfDraw(cheap, cheapPair),
+            ["dear_top_of_draw"] = TopOfDraw(dear, dearPair),
+            ["cheap_replay_top_of_draw"] = TopOfDraw(cheapReplay, cheapReplayPair),
+            ["dear_replay_top_of_draw"] = TopOfDraw(dearReplay, dearReplayPair),
+            ["cheap_replay_identical"] = cheapReplay.Record!.AsSpan().SequenceEqual(cheap.Record),
+            ["dear_replay_identical"] = dearReplay.Record!.AsSpan().SequenceEqual(dear.Record),
+            ["permuted_draw_order_differs"] = !cheapPair.DrawOrder.SequenceEqual(permutedPair.DrawOrder),
+            ["permuted_frame_identical"] = selection.Frame.AsSpan().SequenceEqual(permutedSelection.Frame),
+            ["permuted_candidate_order_identical"] = selection.Kept.Select(k => selection.Bindings[k].Label).SequenceEqual(permutedSelection.Kept.Select(k => permutedSelection.Bindings[k].Label)),
+        };
+    }
+
+    // 第一行的抽牌堆一侧：抽牌堆里两张同样的牌（同一张卡，本场都没改过），手里放一张从抽牌堆选一张攻击牌进手牌的牌，打出它，
+    // 选第一个指向这两张的候选动作。两局只对调这两张在隐藏的抽牌顺序里的先后。
+    private static JsonObject DrawPileTwins(Scenario scenario)
+    {
+        (SubRun Run, Twins Twins) Pick(string label, bool firstOnTop)
+        {
+            Twins twins = new();
+            SubRun run = scenario.Play(label, (s, _) =>
+            {
+                Enter(s, RoomType.Monster);
+                s.Settle();
+                CombatState combat = CombatManager.Instance.DebugOnlyGetState()!;
+                s.RunGame(CardPileCmd.Add(combat.CreateCard<SecretWeapon>(s.Me), PileType.Hand), "手里放一张秘密武器");
+                twins.First = combat.CreateCard<PerfectedStrike>(s.Me);
+                twins.Second = combat.CreateCard<PerfectedStrike>(s.Me);
+                s.RunGame(CardPileCmd.Add(twins.First, PileType.Draw), "抽牌堆底放一张");
+                s.RunGame(CardPileCmd.Add(twins.Second, PileType.Draw), "抽牌堆底再放一张同样的");
+                // 两张都挪到堆顶，后挪的在最上面：两局只有这两张的先后不同，堆里别的牌和它们的顺序都一样。
+                CardPile draw = s.Me.PlayerCombatState!.DrawPile;
+                draw.MoveToTopInternal(firstOnTop ? twins.Second : twins.First);
+                draw.MoveToTopInternal(firstOnTop ? twins.First : twins.Second);
+                twins.OnTop = twins.Name(draw.Cards[0]);
+            }, [static binding => binding.Kind == BindingKind.PlayCard && binding.Card is SecretWeapon, binding => binding.Kind == BindingKind.PickCard && twins.Name(binding.Card) != null], stepLimit: 2);
+            return (run, twins);
+        }
+
+        (SubRun firstRun, Twins firstTwins) = Pick("first-on-top", firstOnTop: true);
+        (SubRun secondRun, Twins secondTwins) = Pick("second-on-top", firstOnTop: false);
+        SeenFrame firstSelection = firstRun.Frames.Single(static frame => frame.Occasion == Occasion.CardSelection);
+        SeenFrame secondSelection = secondRun.Frames.Single(static frame => frame.Occasion == Occasion.CardSelection);
+        return new JsonObject
+        {
+            ["first_on_top"] = TwinFacts(firstRun, firstTwins, firstSelection),
+            ["second_on_top"] = TwinFacts(secondRun, secondTwins, secondSelection),
+            ["frame_identical"] = firstSelection.Frame.AsSpan().SequenceEqual(secondSelection.Frame),
+            ["candidate_order_identical"] = firstSelection.Kept.Select(k => firstSelection.Bindings[k].Label).SequenceEqual(secondSelection.Kept.Select(k => secondSelection.Bindings[k].Label)),
+        };
+    }
+
+    // 一局里指向那两张的候选动作：指向几条记录、按候选动作的先后各绑哪一张；选的是哪张，进了手牌的是哪张。
+    private static JsonObject TwinFacts(SubRun run, Twins twins, SeenFrame selection)
+    {
+        int[] kept = selection.Kept.Where(k => twins.Name(selection.Bindings[k].Card) != null).ToArray();
+        CardModel? inHand = run.Me.PlayerCombatState!.Hand.Cards.FirstOrDefault(card => twins.Name(card) != null);
+        return new JsonObject
+        {
+            ["on_top"] = twins.OnTop,
+            ["records"] = kept.Select(k => selection.Candidates[k].First).Distinct().Count(),
+            ["bound"] = new JsonArray(kept.Select(k => (JsonNode)twins.Name(selection.Bindings[k].Card)!).ToArray()),
+            ["chosen"] = twins.Name(selection.Bindings[selection.Chosen].Card),
+            ["in_hand"] = inHand == null ? null : twins.Name(inHand),
+        };
+    }
+
+    // 第二行：同样六张可区分的牌分成 ABC/DEF 和 ABD/CEF 两种包，逐个选包，再用写下的对局记录重走。
+    private static JsonObject BundleGroups(Scenario scenario)
+    {
+        (string Name, int[][] Groups)[] groupings = [("ABC/DEF", [[0, 1, 2], [3, 4, 5]]), ("ABD/CEF", [[0, 1, 3], [2, 4, 5]])];
+        JsonObject facts = [];
+        foreach ((string name, int[][] groups) in groupings)
+        {
+            JsonArray picks = [];
+            JsonNode? frameGroups = null;
+            for (int pick = 0; pick < groups.Length; pick++)
+            {
+                int chosen = pick;
+                (SubRun Run, BundleOutcome Outcome) Play(string label, byte[]? replayOf)
+                {
+                    BundleOutcome outcome = new();
+                    SubRun run = scenario.Play(label, (s, _) =>
+                    {
+                        CardModel[] cards =
+                        [
+                            s.CurrentRun.CreateCard<Headbutt>(s.Me),
+                            s.CurrentRun.CreateCard<PerfectedStrike>(s.Me),
+                            s.CurrentRun.CreateCard<Cinder>(s.Me),
+                            s.CurrentRun.CreateCard<Flatten>(s.Me),
+                            s.CurrentRun.CreateCard<Predator>(s.Me),
+                            s.CurrentRun.CreateCard<CelestialMight>(s.Me),
+                        ];
+                        outcome.Bundles = groups.Select(group => (IReadOnlyList<CardModel>)group.Select(index => cards[index]).ToList()).ToList();
+                        List<CardModel> deckBefore = s.Me.Deck.Cards.ToList();
+                        Task<IEnumerable<CardModel>> selecting = CardSelectCmd.FromChooseABundleScreen(s.Me, outcome.Bundles);
+                        s.RunGame(selecting, "整包选牌");
+                        outcome.Picked = selecting.Result.ToList();
+                        s.RunGame(CardPileCmd.Add(outcome.Picked, PileType.Deck), "选的那一包放进牌组");
+                        outcome.Added = s.Me.Deck.Cards.Except(deckBefore).ToList();
+                    }, [binding => binding.Kind == BindingKind.PickBundle && binding.Index == chosen], stepLimit: 1, replayOf: replayOf);
+                    return (run, outcome);
+                }
+
+                string label = $"{name.Replace('/', '-')}-{pick}";
+                (SubRun run, BundleOutcome outcome) = Play(label, replayOf: null);
+                (SubRun replay, BundleOutcome replayed) = Play($"{label}-replay", run.Record);
+                SeenFrame frame = run.Frames.Single(static frame => frame.Occasion == Occasion.Bundle);
+                frameGroups ??= FrameGroups(scenario, frame);
+                picks.Add(new JsonObject
+                {
+                    ["picked_is_bundle"] = SameCards(outcome.Picked, outcome.Bundles[pick]),
+                    ["added_to_deck_is_bundle"] = SameCards(outcome.Added, outcome.Bundles[pick]),
+                    // 帧里被选的那个候选动作所指的选项，它的成员就是选了之后牌组里多出来的那几张。
+                    ["frame_members_are_received"] = ChosenMembers(scenario, frame).SequenceEqual(Names(scenario, outcome.Added)),
+                    ["bundle_steps_recorded"] = Encoding.UTF8.GetString(run.Record!).Split('\n').Count(static line => line.Contains(" bundle ", StringComparison.Ordinal)),
+                    ["replay_identical"] = replay.Record!.AsSpan().SequenceEqual(run.Record),
+                    ["replay_added_to_deck_is_bundle"] = SameCards(replayed.Added, replayed.Bundles[pick]),
+                });
+            }
+            facts[name] = new JsonObject
+            {
+                ["frame_groups"] = frameGroups,
+                ["picks"] = picks,
+            };
+        }
+        return facts;
+    }
+
+    private static bool SameCards(IReadOnlyList<CardModel> actual, IReadOnlyList<CardModel> expected)
+    {
+        return actual.Count == expected.Count && expected.All(actual.Contains);
+    }
+
+    // 第三行，情形一：第 193 条实体记录是休息点能升级的那张牌，候选和它们的依赖装得下。
+    private static JsonObject CapacityFits(Scenario scenario)
+    {
+        CardModel? upgradable = null;
+        int fillerCount = 0;
+        SubRun run = scenario.Play("fits", (s, _) =>
+        {
+            ReplaceDeck(s, []);
+            // 牌组记录按词表编号排：其余的都是升过级、不能再升的牌，编号都比那一张小；玩家和初始遗物在前面占两条。
+            List<CardModel> canonical = Distinct(scenario);
+            CardModel last = canonical.Last(static card => card.IsUpgradable);
+            List<CardModel> fillers = [];
+            foreach (CardModel card in canonical.TakeWhile(card => card != last))
+            {
+                CardModel instance = s.CurrentRun.CreateCard(card, s.Me);
+                CardCmd.Upgrade(instance);
+                if (!instance.IsUpgradable)
+                {
+                    fillers.Add(instance);
+                }
+                if (fillers.Count == Wire.DefaultEntityLimit - 2)
+                {
+                    break;
+                }
+            }
+            fillerCount = fillers.Count;
+            upgradable = s.CurrentRun.CreateCard(last, s.Me);
+            ReplaceDeck(s, [.. fillers, upgradable]);
+            Enter(s, RoomType.RestSite);
+        }, [Label("rest_option SMITH"), binding => binding.Kind == BindingKind.PickCard && binding.Card == upgradable, Label("confirm")], stepLimit: 4);
+        SeenFrame selection = run.Frames.First(static frame => frame.Occasion == Occasion.CardSelection);
+        int keptIndex = Array.FindIndex(selection.Kept, kept => selection.Bindings[kept].Card == upgradable);
+        int pointer = keptIndex < 0 ? -1 : CandidateInt(selection, keptIndex, CandidateField.FirstPointer);
+        return new JsonObject
+        {
+            ["fillers"] = fillerCount,
+            ["card_index_before_truncation"] = keptIndex < 0 ? -1 : selection.Candidates[selection.Kept[keptIndex]].First,
+            ["truncation"] = Truncation(selection),
+            ["card_selectable"] = keptIndex >= 0,
+            ["card_pointer_in_range"] = pointer >= 0 && pointer < Global(selection, GlobalField.EntityCount),
+            ["card_record_is_card"] = pointer >= 0 && EntityInt(selection.Frame, pointer, EntityField.VocabularyId) == scenario.Vocabulary.Model(upgradable!.Id),
+            ["card_upgraded_after"] = upgradable!.CurrentUpgradeLevel,
+            ["outcome_overflow_frames"] = run.Outcome!.OverflowFrames,
+            ["outcome_max_entities"] = run.Outcome.MaxEntitiesBeforeTruncation,
+        };
+    }
+
+    // 第三行，情形二：选两张的多选，可选的牌比候选上限多，只能舍掉一部分候选。
+    private static JsonObject CapacityTruncates(Scenario scenario)
+    {
+        SubRun run = scenario.Play("truncates", (s, _) =>
+        {
+            ReplaceDeck(s, Distinct(scenario).Where(static card => card.IsRemovable).Take(Wire.DefaultEntityLimit - 1).Select(card => s.CurrentRun.CreateCard(card, s.Me)).ToList());
+            s.RunGame(CardSelectCmd.FromDeckForRemoval(s.Me, new CardSelectorPrefs(CardSelectorPrefs.RemoveSelectionPrompt, 2)), "从牌组里选两张删掉");
+        }, [], stepLimit: 3);
+        SeenFrame selection = run.Frames.First(static frame => frame.Occasion == Occasion.CardSelection);
+        int entityCount = Global(selection, GlobalField.EntityCount);
+        int candidateCount = Global(selection, GlobalField.CandidateCount);
+        bool referencesValid = true;
+        for (int i = 0; i < Wire.DefaultCandidateLimit; i++)
+        {
+            int category = CandidateInt(selection, i, CandidateField.Category);
+            if (i >= candidateCount)
+            {
+                referencesValid &= category == (int)CandidateCategory.Padding;
+                continue;
+            }
+            // 选一张牌指向帧里的一条牌的记录（牌堆记录或选项），没有第二个指针；确认、跳过、取消不指任何记录。
+            int first = CandidateInt(selection, i, CandidateField.FirstPointer);
+            referencesValid &= category == (int)CandidateCategory.PickCard
+                ? first >= 0 && first < entityCount && EntityInt(selection.Frame, first, EntityField.Kind) is (int)EntityKind.PileRecord or (int)EntityKind.Option
+                : category is (int)CandidateCategory.Confirm or (int)CandidateCategory.Skip or (int)CandidateCategory.Cancel && first == -1;
+            referencesValid &= CandidateInt(selection, i, CandidateField.SecondPointer) == -1;
+        }
+        return new JsonObject
+        {
+            ["selection_min_max"] = new JsonArray(Global(selection, GlobalField.SelectionMin), Global(selection, GlobalField.SelectionMax)),
+            ["truncation"] = Truncation(selection),
+            ["kept_references_valid"] = referencesValid,
+            ["first_selection_auto"] = selection.Auto,
+            ["selection_steps"] = run.Frames.Count(static frame => frame.Occasion == Occasion.CardSelection),
+            ["outcome_overflow_frames"] = run.Outcome!.OverflowFrames,
+            ["outcome_max_candidates"] = run.Outcome.MaxCandidatesBeforeTruncation,
+        };
+    }
+
+    // 第三行，情形三：原版唯一的候选装不下（一包两百张），或者两个候选里只装得下一个（两包各一百张）。拒发帧、报格式容量不足并停下。
+    private static JsonObject CapacityRefuses(Scenario scenario)
+    {
+        JsonObject facts = [];
+        foreach ((string label, int[] sizes) in (ReadOnlySpan<(string, int[])>)[("sole", [200]), ("two", [100, 100])])
+        {
+            List<CardModel> offered = [];
+            Task? selecting = null;
+            SubRun run = scenario.Play(label, (s, _) =>
+            {
+                List<CardModel> cards = Distinct(scenario).Take(sizes.Sum()).Select(card => s.CurrentRun.CreateCard(card, s.Me)).ToList();
+                offered = cards;
+                List<IReadOnlyList<CardModel>> bundles = [];
+                int start = 0;
+                foreach (int size in sizes)
+                {
+                    bundles.Add(cards.GetRange(start, size));
+                    start += size;
+                }
+                selecting = CardSelectCmd.FromChooseABundleScreen(s.Me, bundles);
+                s.RunGame(selecting, "整包选牌");
+            }, [], stepLimit: 2, expectFailure: true);
+            facts[label] = new JsonObject
+            {
+                ["exit_code"] = run.Failure == null ? 0 : (int)run.Failure.Code,
+                ["message"] = run.Failure?.Message,
+                ["frames_sent"] = run.Frames.Count,
+                ["selection_answered"] = selecting?.IsCompleted ?? false,
+                ["bundle_cards_in_deck"] = run.Me.Deck.Cards.Count(offered.Contains),
+            };
+        }
+        return facts;
+    }
+
+    // ---------- 走向文件 ----------
+
+    // 走向文件只在写最后一行（结局）时写不进去：这一局要按宿主出错报出来，不能报成正常结局。
+    private static JsonObject TraceEndFails(Scenario scenario)
+    {
+        SubRun run = scenario.Play("trace-end-fails", static (s, _) =>
+        {
+            Enter(s, RoomType.Monster);
+            s.Settle();
+            s.RunGame(CreatureCmd.Kill(s.Me.Creature), "玩家阵亡");
+        }, [], stepLimit: 10, expectFailure: true, traceWriter: new FailingTraceWriter("end "));
+        return new JsonObject
+        {
+            ["outcome_reported"] = run.Outcome != null,
+            ["exit_code"] = run.Failure == null ? 0 : (int)run.Failure.Code,
+            ["message"] = run.Failure?.Message,
+        };
+    }
+
+    // ---------- 布置 ----------
+
+    // 生命加到打不死。
+    private static void Mighty(RunSession s)
+    {
+        s.RunGame(CreatureCmd.SetMaxHp(s.Me.Creature, 9999), "加最大生命");
+        s.RunGame(CreatureCmd.SetCurrentHp(s.Me.Creature, 9999), "回满生命");
+    }
+
+    // 经游戏自己的调试入口进一个房间（只给测试和开发命令用的那个入口）。
+    private static void Enter(RunSession s, RoomType room)
+    {
+        s.RunGame(RunManager.Instance.EnterRoomDebug(room), $"进{room}房间");
+    }
+
+    private static void Obtain<T>(RunSession s)
+        where T : RelicModel
+    {
+        s.RunGame(RelicCmd.Obtain(ModelDb.Relic<T>().ToMutable(), s.Me), $"取得 {typeof(T).Name}");
+    }
+
+    private static void FillPotions<T>(RunSession s)
+        where T : PotionModel
+    {
+        while (s.Me.HasOpenPotionSlots)
+        {
+            s.RunGame(PotionCmd.TryToProcure(ModelDb.Potion<T>().ToMutable(), s.Me), $"装一瓶 {typeof(T).Name}");
+        }
+    }
+
+    // 直接换掉牌组里的牌，不经取得牌的钩子（布置用，不是规则动作）。
+    private static void ReplaceDeck(RunSession s, IReadOnlyList<CardModel> cards)
+    {
+        s.Me.Deck.Clear();
+        foreach (CardModel card in cards)
+        {
+            s.Me.Deck.AddInternal(card);
+        }
+    }
+
+    // 全部牌按词表编号排好，编号各不相同。
+    private static List<CardModel> Distinct(Scenario scenario)
+    {
+        return ModelDb.AllCards.OrderBy(card => scenario.Vocabulary.Model(card.Id)).ToList();
+    }
+
+    private static void WeakenEnemies(CombatState state)
+    {
+        foreach (Creature enemy in state.Enemies)
+        {
+            TaskHelper.RunSafely(CreatureCmd.SetCurrentHp(enemy, 1));
+        }
+    }
+
+    // ---------- 读帧 ----------
+
+    private static Func<Binding, bool> Label(string prefix)
+    {
+        return binding => binding.Label.StartsWith(prefix, StringComparison.Ordinal);
+    }
+
+    private static JsonArray Labels(SeenFrame frame)
+    {
+        return new JsonArray(frame.Kept.Select(kept => (JsonNode)frame.Bindings[kept].Label).ToArray());
+    }
+
+    private static JsonObject Occasions(SubRun run)
+    {
+        JsonObject counts = [];
+        foreach (IGrouping<Occasion, SeenFrame> group in run.Frames.GroupBy(static frame => frame.Occasion).OrderBy(static group => group.Key))
+        {
+            counts[group.Key.ToString()] = group.Count();
+        }
+        return counts;
+    }
+
+    private static JsonObject Truncation(SeenFrame frame)
+    {
+        return new JsonObject
+        {
+            ["overflow"] = Global(frame, GlobalField.Overflow),
+            ["entities_before"] = Global(frame, GlobalField.EntitiesBeforeTruncation),
+            ["entities_kept"] = Global(frame, GlobalField.EntityCount),
+            ["candidates_before"] = Global(frame, GlobalField.CandidatesBeforeTruncation),
+            ["candidates_kept"] = Global(frame, GlobalField.CandidateCount),
+        };
+    }
+
+    private static JsonObject TopOfDraw(SubRun run, DiscardPair pair)
+    {
+        CardModel top = run.Me.PlayerCombatState!.DrawPile.Cards[0];
+        return new JsonObject
+        {
+            ["instance"] = top == pair.Cheap ? "cost_1_instance" : top == pair.Dear ? "cost_2_instance" : "other",
+            ["cost"] = top.EnergyCost.GetWithModifiers(CostModifiers.All),
+        };
+    }
+
+    // 帧里每个选包候选动作所指的选项和它的成员（词表名和张数）：只看帧，看得出两种分组。
+    private static JsonArray FrameGroups(Scenario scenario, SeenFrame frame)
+    {
+        JsonArray groups = [];
+        for (int i = 0; i < Global(frame, GlobalField.CandidateCount); i++)
+        {
+            groups.Add(new JsonArray(Members(scenario, frame, CandidateInt(frame, i, CandidateField.FirstPointer)).Select(static member => (JsonNode)member).ToArray()));
+        }
+        return groups;
+    }
+
+    // 帧里被选的那个候选动作所指的选项的成员。
+    private static List<string> ChosenMembers(Scenario scenario, SeenFrame frame)
+    {
+        int candidate = Array.IndexOf(frame.Kept, frame.Chosen);
+        return Members(scenario, frame, CandidateInt(frame, candidate, CandidateField.FirstPointer));
+    }
+
+    private static List<string> Members(Scenario scenario, SeenFrame frame, int option)
+    {
+        List<string> members = [];
+        for (int e = 0; e < Global(frame, GlobalField.EntityCount); e++)
+        {
+            if (EntityInt(frame.Frame, e, EntityField.Kind) == (int)EntityKind.OptionMember && EntityInt(frame.Frame, e, EntityField.Owner) == option)
+            {
+                members.Add($"{scenario.Vocabulary.Name(EntityInt(frame.Frame, e, EntityField.VocabularyId))}x{EntityInt(frame.Frame, e, EntityField.FirstValue + EntityValue.MemberCount)}");
+            }
+        }
+        members.Sort(StringComparer.Ordinal);
+        return members;
+    }
+
+    // 一些牌按和成员同样的写法列出：词表名和张数。
+    private static List<string> Names(Scenario scenario, IEnumerable<CardModel> cards)
+    {
+        List<string> names = cards.GroupBy(card => scenario.Vocabulary.Name(scenario.Vocabulary.Model(card.Id))).Select(static group => $"{group.Key}x{group.Count()}").ToList();
+        names.Sort(StringComparer.Ordinal);
+        return names;
+    }
+
+    private static int Global(SeenFrame frame, int field) => Int(frame.Frame, field);
+
+    private static int EntityInt(byte[] frame, int entity, int field) => Int(frame, EntityBase + entity * Wire.EntityFieldCount + field);
+
+    private static int CandidateInt(SeenFrame frame, int candidate, int field)
+    {
+        return Int(frame.Frame, EntityBase + Wire.DefaultEntityLimit * Wire.EntityFieldCount + candidate * Wire.CandidateFieldCount + field);
+    }
+
+    private static int Int(byte[] frame, int index) => BinaryPrimitives.ReadInt32LittleEndian(frame.AsSpan(index * sizeof(int)));
+
+    // ---------- 一局 ----------
+
+    /// <summary>一次布置好的打法：开局、布置、经 <see cref="RunSession" /> 打到结局或停下。</summary>
+    private sealed class Scenario(GameRuntime runtime, Vocabulary vocabulary, string name, string? traceDir)
+    {
+        public Vocabulary Vocabulary => vocabulary;
+
+        /// <param name="wanted">依次想选的动作；轮到的那条在帧里没有就随机选。</param>
+        /// <param name="replayOf">给了就不按 <paramref name="wanted" />，照这份对局记录逐步重走，生成的每一行都要和它相同。</param>
+        /// <param name="avoid">随机选时不选这种动作（帧里还有别的可选时）。</param>
+        /// <param name="expectFailure">这一局本该被宿主拒绝；不是的话宿主出错就让这次核对失败。</param>
+        /// <param name="traceWriter">不按 <c>--trace-dir</c> 写走向文件，改写到这里。</param>
+        public SubRun Play(
+            string label,
+            Action<RunSession, SubRun> arrange,
+            Func<Binding, bool>[] wanted,
+            int stepLimit,
+            bool weakEnemies = false,
+            byte[]? replayOf = null,
+            Func<Binding, bool>? avoid = null,
+            bool expectFailure = false,
+            TextWriter? traceWriter = null)
+        {
+            RecordedRun? recorded = replayOf == null ? null : RecordedRun.Parse(replayOf);
+            ScriptedSource source = new(wanted, avoid, recorded == null ? null : new RecordDecisionSource(recorded));
+            SubRun sub = new(source);
+            RunSession session = new(runtime, vocabulary, Wire.DefaultEntityLimit, Wire.DefaultCandidateLimit);
+            CharacterModel character = ModelDb.Character<Ironclad>();
+            RunHeader header = Commands.Header(vocabulary, Wire.DefaultEntityLimit, Wire.DefaultCandidateLimit, Seed, ascension: 0, character, stepLimit);
+            using StreamWriter? trace = traceDir == null
+                ? null
+                : new StreamWriter(Path.Combine(traceDir, $"{name}-{label}.trace"), append: false, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false)) { AutoFlush = true, NewLine = "\n" };
+            session.Trace = traceWriter ?? trace;
+            if (weakEnemies)
+            {
+                CombatManager.Instance.CombatSetUp += WeakenEnemies;
+            }
+            try
+            {
+                RunResult result = session.Play(header, character, runId: 0, source, expectedRecord: recorded?.Lines, lockstep: false, s =>
+                {
+                    sub.Run = s.CurrentRun;
+                    sub.Me = s.Me;
+                    arrange(s, sub);
+                });
+                sub.Outcome = result.Outcome;
+                sub.Record = result.Record;
+            }
+            catch (HostFailure failure) when (expectFailure)
+            {
+                sub.Failure = failure;
+            }
+            finally
+            {
+                CombatManager.Instance.CombatSetUp -= WeakenEnemies;
+            }
+            return sub;
+        }
+    }
+
+    private sealed class SubRun(ScriptedSource source)
+    {
+        public List<SeenFrame> Frames => source.Frames;
+
+        public RunState Run { get; set; } = null!;
+
+        public Player Me { get; set; } = null!;
+
+        public Outcome? Outcome { get; set; }
+
+        public byte[]? Record { get; set; }
+
+        public HostFailure? Failure { get; set; }
+    }
+
+    /// <summary>一步看到的东西：帧、帧里留下的候选在截断前列表里的下标、截断前的候选和绑定、选了哪个。</summary>
+    private sealed record SeenFrame(int Step, Occasion Occasion, byte[] Frame, int[] Kept, CandidateDraft[] Candidates, Binding[] Bindings, int Chosen, bool Auto);
+
+    /// <summary>
+    /// 动作按写好的偏好依次选：轮到的那一条在帧里有符合的候选动作就选它，否则在帧里的候选动作里用固定随机数随机选一个
+    /// （给了要避开的就先在其余的里选）。宿主自己走的步要是正好符合轮到的那一条，也算选过了。
+    /// 给了对局记录就照记录选。
+    /// </summary>
+    private sealed class ScriptedSource(Func<Binding, bool>[] wanted, Func<Binding, bool>? avoid, RecordDecisionSource? replay) : IDecisionSource
+    {
+        private readonly Random _random = new(0);
+        private int _next;
+
+        public List<SeenFrame> Frames { get; } = [];
+
+        public int Choose(int step, ReadOnlySpan<byte> frame, IReadOnlyList<int> keptCandidates, DecisionPoint point)
+        {
+            int chosen = replay?.Choose(step, frame, keptCandidates, point) ?? Script(keptCandidates, point);
+            Frames.Add(new SeenFrame(step, point.Occasion, frame.ToArray(), [.. keptCandidates], [.. point.Candidates], [.. point.Bindings], chosen, Auto: false));
+            return chosen;
+        }
+
+        private int Script(IReadOnlyList<int> keptCandidates, DecisionPoint point)
+        {
+            if (_next < wanted.Length)
+            {
+                foreach (int kept in keptCandidates)
+                {
+                    if (wanted[_next](point.Bindings[kept]))
+                    {
+                        _next++;
+                        return kept;
+                    }
+                }
+            }
+            List<int> allowed = avoid == null ? [.. keptCandidates] : keptCandidates.Where(kept => !avoid(point.Bindings[kept])).ToList();
+            if (allowed.Count == 0)
+            {
+                allowed = [.. keptCandidates];
+            }
+            return allowed[_random.Next(allowed.Count)];
+        }
+
+        public void Auto(int step, ReadOnlySpan<byte> frame, DecisionPoint point)
+        {
+            if (_next < wanted.Length && wanted[_next](point.Bindings[0]))
+            {
+                _next++;
+            }
+            Frames.Add(new SeenFrame(step, point.Occasion, frame.ToArray(), [0], [.. point.Candidates], [.. point.Bindings], 0, Auto: true));
+        }
+    }
+
+    // 写到以给定前缀开头的那一行时报写盘错误，其余各行丢掉。
+    private sealed class FailingTraceWriter(string failingPrefix) : TextWriter
+    {
+        public override Encoding Encoding => Encoding.UTF8;
+
+        public override void Write(string? value)
+        {
+            if (value != null && value.StartsWith(failingPrefix, StringComparison.Ordinal))
+            {
+                throw new IOException("核对用的写入器：磁盘满了。");
+            }
+        }
+    }
+
+    private sealed class DiscardPair
+    {
+        public CardModel Cheap { get; set; } = null!;
+
+        public CardModel Dear { get; set; } = null!;
+
+        public List<string> DrawOrder { get; set; } = [];
+    }
+
+    private sealed class Twins
+    {
+        public CardModel First { get; set; } = null!;
+
+        public CardModel Second { get; set; } = null!;
+
+        /// <summary>布置完时抽牌堆顶是哪一张。</summary>
+        public string? OnTop { get; set; }
+
+        public string? Name(CardModel? card) => card == null ? null : card == First ? "first" : card == Second ? "second" : null;
+    }
+
+    private sealed class BundleOutcome
+    {
+        public List<IReadOnlyList<CardModel>> Bundles { get; set; } = [];
+
+        public List<CardModel> Picked { get; set; } = [];
+
+        public List<CardModel> Added { get; set; } = [];
+    }
+}
