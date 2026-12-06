@@ -18,7 +18,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 from neowmind import lockstep
 
@@ -73,11 +73,19 @@ class Compared:
         return {e["record_seq"] for e in self.host or [] if e["kind"] == "input" and e.get("how") == "refused"}
 
 
-def compare_one(role: str, record_dir: Path, events_sha256: str, host: Path, capture: Path) -> Compared:
-    compared = Compared(role, record_dir, events_sha256, lockstep.read_events(record_dir / lockstep.EVENTS_FILE))
+def load(role: str, record_dir: Path) -> tuple[Compared, str]:
+    """读一份记录，只读这一次：拿去比的事件和通过记录里的摘要（events.jsonl.gz 的文件字节）出自同一份内容。
+    另给出解压后写完整的那些行的摘要，认同一份记录用（同一条事件流换个 gzip 封装也是同一份）。读不了时报 OSError 或 RecordError。"""
+    raw = (record_dir / lockstep.EVENTS_FILE).read_bytes()
+    lines = lockstep.event_lines(raw, compressed=True)
+    return Compared(role, record_dir, hashlib.sha256(raw).hexdigest(), lockstep.parse_events(lines)), hashlib.sha256(lines).hexdigest()
+
+
+def compare_one(compared: Compared, host: Path, capture: Path) -> None:
+    """让宿主照这份记录重走、逐点比，结论记在 compared 上。"""
     try:
-        window = lockstep.first_combat_window(compared.events) if role == TRIAL else lockstep.window_of(compared.events)
-        compared.host = lockstep.replay(host, record_dir, window.until_seq, capture)
+        window = lockstep.first_combat_window(compared.events) if compared.role == TRIAL else lockstep.window_of(compared.events)
+        compared.host = lockstep.replay(host, compared.record_dir, window.until_seq, capture)
         compared.result = lockstep.compare(compared.events, compared.host, window)
     except lockstep.RecordError as error:
         compared.failure, compared.exit_code = f"拒绝比：{error}", 2
@@ -85,7 +93,6 @@ def compare_one(role: str, record_dir: Path, events_sha256: str, host: Path, cap
         compared.failure, compared.exit_code = str(error), 3
     else:
         compared.exit_code = 0 if compared.result.passed else 1
-    return compared
 
 
 def build_source(host: Path) -> tuple[str, bool]:
@@ -403,6 +410,25 @@ def report(passed: dict[str, Any], outcomes: list[Compared]) -> str:
     return "\n\n".join(parts) + "\n"
 
 
+class _LenientParser(argparse.ArgumentParser):
+    """命令行写错时不退出，报 ValueError。"""
+
+    def error(self, message: str) -> NoReturn:
+        raise ValueError(message)
+
+
+def requested_out(argv: list[str] | None) -> Path | None:
+    """命令里给的 --out，不管别的参数写没写对；只是看帮助（-h）时不算。"""
+    parser = _LenientParser(add_help=False)
+    parser.add_argument("--out", type=Path)
+    parser.add_argument("-h", "--help", action="store_true")
+    try:
+        known, _ = parser.parse_known_args(argv)
+    except ValueError:
+        return None
+    return None if known.help else known.out
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="对存下的全部对拍记录重比；全部通过时写通过记录，标准输出是覆盖报告。")
     parser.add_argument("--host", type=Path, required=True, help="宿主的可执行文件；它旁边要有构建时写下的 build-source.txt")
@@ -410,9 +436,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--trial", type=Path, nargs="+", required=True, help="保留下来的试录（记录 mod 的输出目录），只比到第一场战斗结束")
     parser.add_argument("--out", type=Path, required=True, help="通过记录（JSON）")
     parser.add_argument("--keep-captures", type=Path, help="把每份记录的宿主一侧比对输入存到这个目录")
+    # 旧的通过记录先删掉，命令行写错、缺参数而拒绝比时也一样：这次没有全部通过时，这个位置上不留通过记录。
+    out = requested_out(argv)
+    if out is not None:
+        try:
+            out.unlink(missing_ok=True)
+        except OSError as error:
+            print(f"拒绝比：删不掉 {out} 处旧的通过记录：{error}", file=sys.stderr)
+            return 2
     args = parser.parse_args(argv)
-    # 旧的通过记录先删掉：这次没有全部通过时，这个位置上不留通过记录。
-    args.out.unlink(missing_ok=True)
 
     host_assembly = args.host.resolve().with_name(f"{args.host.resolve().stem}.dll")
     try:
@@ -428,26 +460,26 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     inputs = [(TRIAL, path) for path in args.trial] + [(FORMAL, path) for path in args.formal]
-    digests: dict[str, Path] = {}
-    for _, record_dir in inputs:
+    outcomes: list[Compared] = []
+    seen: dict[str, Path] = {}
+    for role, record_dir in inputs:
         try:
-            digest = sha256_of(record_dir / lockstep.EVENTS_FILE)
-        except OSError as error:
+            compared, stream = load(role, record_dir)
+        except (OSError, lockstep.RecordError) as error:
             print(f"拒绝比：读不了记录 {record_dir}：{error}", file=sys.stderr)
             return 2
-        if digest in digests:
-            print(f"拒绝比：{record_dir} 和 {digests[digest]} 是同一份记录（事件流相同），一份记录只能算一次。", file=sys.stderr)
+        if stream in seen:
+            print(f"拒绝比：{record_dir} 和 {seen[stream]} 是同一份记录（解压后的事件流相同），一份记录只能算一次。", file=sys.stderr)
             return 2
-        digests[digest] = record_dir
-    outcomes: list[Compared] = []
+        seen[stream] = record_dir
+        outcomes.append(compared)
     with tempfile.TemporaryDirectory(prefix="neowmind-lockstep-all-") as scratch:
         captures = args.keep_captures or Path(scratch)
         captures.mkdir(parents=True, exist_ok=True)
-        for index, ((role, record_dir), digest) in enumerate(zip(inputs, digests)):
-            compared = compare_one(role, record_dir, digest, args.host, captures / f"{index:02d}-{role}.host.jsonl")
+        for index, compared in enumerate(outcomes):
+            compare_one(compared, args.host, captures / f"{index:02d}-{compared.role}.host.jsonl")
             verdict = compared.failure if compared.result is None else compared.result.describe()
-            print(f"== {ROLE_NAMES[role]} {record_dir}\n{verdict}", file=sys.stderr)
-            outcomes.append(compared)
+            print(f"== {ROLE_NAMES[compared.role]} {compared.record_dir}\n{verdict}", file=sys.stderr)
     failed = [c for c in outcomes if c.exit_code != 0]
     if failed:
         print(f"未通过：{'、'.join(c.label for c in failed)}；不写通过记录。", file=sys.stderr)

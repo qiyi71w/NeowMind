@@ -1,6 +1,8 @@
 """对拍比对程序：用手工拼的小事件流测对齐、缺项、不比的字段和有效范围。"""
 
 import copy
+import gzip
+import re
 import zlib
 from pathlib import Path
 from typing import Any
@@ -292,28 +294,35 @@ def test_model_vars_built_on_one_side_only_are_skipped_for_potions_and_relics_on
 
 CLONE = {"$card": "CARD.BASH", "combat_card_id": None}
 IN_PILE = {"$card": "CARD.BASH", "combat_card_id": 0, "pile": "Hand", "index": 0}
+OTHER_IN_PILE = {"$card": "CARD.ANGER", "combat_card_id": 1, "pile": "Hand", "index": 1}
+NOT_IN_HAND = {"$card": "CARD.ANGER", "combat_card_id": None}
 
 
 @pytest.mark.parametrize(
-    ("upgraded", "record_extra", "host_extra", "passes"),
+    ("upgraded", "record_extra", "host_extra", "differs_at"),
     [
-        (True, [CLONE], [], True),  # 升级选牌之后记录多出来的预览克隆不比
-        (False, [CLONE], [], False),  # 没升级选过牌时多出来的照比
-        (True, [], [CLONE], False),  # 宿主有、记录没有的（规则生成的候选牌）照比
-        (True, [CLONE, CLONE], [CLONE], True),  # 宿主的那张在记录里按先后找得到
+        (True, [CLONE], [], None),  # 升级选牌之后记录多出来的预览克隆不比
+        (False, [CLONE], [], 1),  # 没升级选过牌时多出来的照比
+        (True, [], [CLONE], 1),  # 宿主有、记录没有的（规则生成的候选牌）照比
+        (True, [CLONE, CLONE], [CLONE], None),  # 宿主的那张在记录里按先后找得到
+        (True, [CLONE, OTHER_IN_PILE, CLONE], [OTHER_IN_PILE, CLONE], None),  # 预览克隆、之后进牌堆的卡、同名的候选牌：按先后对位
+        (True, [CLONE, OTHER_IN_PILE], [OTHER_IN_PILE, CLONE], 2),  # 同名的候选牌记录里没有
+        (True, [NOT_IN_HAND], [], 1),  # 升级选牌时手里没有这种卡：不是预览克隆，照比
     ],
 )
-def test_preview_clones_in_the_combat_card_list(upgraded: bool, record_extra: list[Any], host_extra: list[Any], passes: bool) -> None:
+def test_preview_clones_in_the_combat_card_list(upgraded: bool, record_extra: list[Any], host_extra: list[Any], differs_at: int | None) -> None:
     record = make_record()
     if upgraded:
+        # 升级选牌前最后一个状态里手牌是一张痛击。
+        at(record, 3)["net_state"]["Players"][0]["piles"] = [{"pileType": "Hand", "cards": [{"card": {"Id": "CARD.BASH"}}]}]
         record.insert(record.index(at(record, 5)), {"seq": 4.5, "kind": "choice_request", "run": 0, "ms": 0, "method": "FromHandForUpgrade", "args": {}})
     host = make_host(record)
     at(record, 8)["extra"]["combat"]["_allCards"] = [IN_PILE, *record_extra]
     at(host, 8)["extra"]["combat"]["_allCards"] = [IN_PILE, *host_extra]
     result = lockstep.compare(record, host)
-    assert result.passed is passes, result.describe()
-    if not passes:
-        assert (result.mismatch.record_seq, result.mismatch.path) == (8, "/extra/combat/_allCards/1")
+    assert result.passed is (differs_at is None), result.describe()
+    if differs_at is not None:
+        assert (result.mismatch.record_seq, result.mismatch.path) == (8, f"/extra/combat/_allCards/{differs_at}")
 
 
 def test_host_without_its_card_offer_fails() -> None:
@@ -365,10 +374,16 @@ def test_x_cost_card_with_a_freshly_built_cost_matches_one_not_built_yet(base: i
         assert result.mismatch.path == "/cards/0/_energyCost"
 
 
-def test_refresh_at_first_open_is_not_a_second_offer() -> None:
-    record = make_record()
-    record.insert(10, {**copy.deepcopy(at(record, 9)), "seq": 9.5, "method": "RefreshOptions"})
-    assert lockstep.compare(record, make_host(make_record())).passed
+@pytest.mark.parametrize(("extra", "passes"), [([{"OptionId": "Skip"}, {"OptionId": "Sacrifice"}], True), ([{"OptionId": "Skip"}], False)])
+def test_refresh_at_first_open_is_not_a_second_offer_unless_the_alternatives_changed(extra: list[dict[str, Any]], passes: bool) -> None:
+    record = card_reward_record()
+    refresh = {**copy.deepcopy(at(record, 9)), "seq": 9.5, "method": "RefreshOptions"}
+    refresh["args"]["extraOptions"] = extra
+    record.insert(10, refresh)
+    result = lockstep.compare(record, make_host(card_reward_record()))
+    assert result.passed is passes, result.describe()
+    if not passes:
+        assert result.mismatch.record_seq == 9.5
 
 
 @pytest.mark.parametrize(("inner", "passes"), [("FromDeckGeneric", True), ("FromHand", False)])
@@ -465,3 +480,11 @@ def test_record_stream_is_read_up_to_the_last_flush(tmp_path: Path) -> None:
     path = tmp_path / "events.jsonl.gz"
     path.write_bytes(data)
     assert lockstep.read_events(path) == [{"seq": 0, "kind": "launch"}]
+
+
+@pytest.mark.parametrize("data", [b"not gzip", gzip.compress(b'{"seq": 0, "kind": "launch"}\n{"seq": 1,\n'), gzip.compress(b"\xff\n")], ids=["not-gzip", "line-not-json", "not-utf8"])
+def test_a_stream_that_is_not_gzip_of_json_lines_is_a_record_error(tmp_path: Path, data: bytes) -> None:
+    path = tmp_path / "events.jsonl.gz"
+    path.write_bytes(data)
+    with pytest.raises(lockstep.RecordError, match=re.escape(str(path))):
+        lockstep.read_events(path)

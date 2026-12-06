@@ -1,5 +1,6 @@
 """重比全部对拍记录的命令：用一个照记录写比对输入的假宿主，从命令行跑到通过记录和退出码。"""
 
+import gzip
 import json
 import subprocess
 import sys
@@ -165,22 +166,55 @@ def test_a_failed_recomparison_leaves_no_pass_record_behind(tmp_path: Path) -> N
 
 def test_the_same_record_given_twice_is_refused(tmp_path: Path) -> None:
     formal = store(tmp_path / "formal-01" / "record", make_events([(0, "monster", "CombatRoom")]))
-    copy = tmp_path / "backup" / "record"
-    copy.mkdir(parents=True)
-    for name in (lockstep.EVENTS_FILE, "host.json"):
-        (copy / name).write_bytes((formal / name).read_bytes())
+    stream = (formal / lockstep.EVENTS_FILE).read_bytes()
+    # 逐字节的副本，和同一条事件流重新压缩（gzip 头不同）的副本。
+    copies = []
+    for name, data in (("backup", stream), ("recompressed", gzip.compress(gzip.decompress(stream), compresslevel=1, mtime=1))):
+        directory = tmp_path / name / "record"
+        directory.mkdir(parents=True)
+        (directory / lockstep.EVENTS_FILE).write_bytes(data)
+        (directory / "host.json").write_bytes((formal / "host.json").read_bytes())
+        copies.append(directory)
+    assert (copies[1] / lockstep.EVENTS_FILE).read_bytes() != stream
     host = fake_host(tmp_path)
 
-    for twice in ([formal, formal], [formal, copy]):
-        code, out = run(tmp_path, host, twice)
+    for formal_runs, trial in (([formal, formal], None), ([formal, copies[0]], None), ([formal, copies[1]], None), ([formal], [copies[1]])):
+        code, out = run(tmp_path, host, formal_runs, trial)
         assert code == 2
         assert not out.exists()
 
 
-def test_a_missing_record_is_refused_and_a_host_that_cannot_start_is_a_host_error(tmp_path: Path) -> None:
+def test_a_refused_command_line_leaves_no_pass_record_behind(tmp_path: Path) -> None:
     formal = store(tmp_path / "formal-01" / "record", make_events([(0, "monster", "CombatRoom")]))
     host = fake_host(tmp_path)
-    assert run(tmp_path, host, [tmp_path / "formal-02" / "record"])[0] == 2
+    out = run(tmp_path, host, [formal])[1]
+    stale = out.read_text(encoding="utf-8")
+    # 沿用没有 --trial 的旧命令；--trial 后面没给记录。
+    for trial in ([], ["--trial"]):
+        out.write_text(stale, encoding="utf-8")
+        with pytest.raises(SystemExit) as refused:
+            lockstep_all.main(["--host", str(host), "--formal", str(formal), *trial, "--out", str(out)])
+        assert refused.value.code == 2
+        assert not out.exists()
+
+
+@pytest.mark.parametrize("stream", [None, b"not gzip", gzip.compress(b'{"seq": 0, "kind": "launch"}\n{"seq": 1,\n')], ids=["missing", "not-gzip", "line-not-json"])
+def test_an_unreadable_record_is_refused_by_both_entries(tmp_path: Path, stream: bytes | None) -> None:
+    record = tmp_path / "formal-01" / "record"
+    if stream is not None:
+        record.mkdir(parents=True)
+        (record / lockstep.EVENTS_FILE).write_bytes(stream)
+    host = fake_host(tmp_path)
+
+    code, out = run(tmp_path, host, [record])
+
+    assert (code, out.exists()) == (2, False)
+    assert lockstep.main(["--record", str(record), "--host", str(host)]) == 2
+
+
+def test_a_host_that_cannot_start_is_a_host_error(tmp_path: Path) -> None:
+    formal = store(tmp_path / "formal-01" / "record", make_events([(0, "monster", "CombatRoom")]))
+    host = fake_host(tmp_path)
     host.chmod(0o644)
     assert run(tmp_path, host, [formal])[0] == 3
 

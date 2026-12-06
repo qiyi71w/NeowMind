@@ -144,12 +144,12 @@ TURN_HANDOFF_QUEUE_EXCLUDED = {
     "isPaused": "玩家队列暂停与否：回合流程的续体跑没跑，取决于线程调度",
     "isCancellingPlayerDrivenCombatActions": "是否在取消玩家排的战斗动作：同上",
 }
-# 比对点的整场战斗（extra/combat）登记的全部卡（_allCards）里，没有本场联机牌号、也不在任何牌堆里的卡有两种：
+# 比对点的整场战斗（extra/combat）登记的全部卡（_allCards，按建出的先后）里，没有本场联机牌号、也不在任何牌堆里的卡有两种：
 # 规则生成、还没进牌堆的候选牌（例如发现一张牌时摆出来的），两边都有，照比；实机上升级选牌时界面为预览升级后的样子
-# 克隆的卡（NUpgradePreview 经 CardScope.CloneCard），克隆也会登进这份清单，宿主没有这块界面，规则拿不到界面的克隆。
-# 所以宿主一侧的这种卡要在记录里按先后都找到；记录多出来的，只在本场战斗里升级选过牌之后才当作预览克隆不比。
+# 克隆的卡（NPlayerHand.SelectCardInUpgradeMode 选中一张手牌，NUpgradePreview.Reload 经 CardScope.CloneCard 克隆它），
+# 克隆也会登进这份清单，宿主没有这块界面，规则拿不到界面的克隆。所以整份清单按先后与宿主对位，记录多出来、对不上的卡里，
+# 只有本场战斗升级选过牌之后、不在牌堆、没有牌号、又是升级选牌前后手牌里的那种卡，才当作预览克隆不比。
 COMBAT_CARD_LIST = "_allCards"
-COMBAT_CARD_OUTSIDE_PILES = "本场战斗里升级选过牌之后，记录比宿主多出来的不在牌堆、没有牌号的卡：界面预览时克隆的，规则拿不到"
 # 选牌入口名里带这个的是升级选牌（FromHandForUpgrade 等）。
 UPGRADE_SELECTION = "Upgrade"
 
@@ -298,16 +298,32 @@ class Result:
         return self.host_end.get("reason") == "record_end" and host_event["seq"] > self.last_aligned()[1]
 
 
-def read_events(path: Path) -> list[dict[str, Any]]:
-    """读一个事件流：对拍记录（gzip，记录 mod 从不写结尾，读到最后一个刷新点）或宿主一侧的比对输入（纯文本）。
-
-    不完整的最后一行（写的时候进程被关掉）不要。
-    """
-    raw = path.read_bytes()
-    if path.suffix == ".gz":
-        raw = zlib.decompressobj(16 + zlib.MAX_WBITS).decompress(raw)
+def event_lines(raw: bytes, compressed: bool) -> bytes:
+    """事件流里写完整的那些行：对拍记录是 gzip（记录 mod 从不写结尾，读到最后一个刷新点），宿主一侧的比对输入是纯文本。
+    不完整的最后一行（写的时候进程被关掉）不要。解不开 gzip 时报 RecordError。"""
+    if compressed:
+        try:
+            raw = zlib.decompressobj(16 + zlib.MAX_WBITS).decompress(raw)
+        except zlib.error as error:
+            raise RecordError(f"解不开 gzip：{error}") from error
     complete, _, _ = raw.rpartition(b"\n")
-    return [json.loads(line) for line in complete.split(b"\n") if line]
+    return complete
+
+
+def parse_events(lines: bytes) -> list[dict[str, Any]]:
+    """把写完整的那些行读成事件；有一行不是 JSON（含不是 UTF-8）时报 RecordError。"""
+    try:
+        return [json.loads(line) for line in lines.split(b"\n") if line]
+    except ValueError as error:
+        raise RecordError(f"有一行不是 JSON：{error}") from error
+
+
+def read_events(path: Path) -> list[dict[str, Any]]:
+    """读一个事件流（.gz 是对拍记录，其余是宿主一侧的比对输入）。读不出事件时报 RecordError，带上文件名。"""
+    try:
+        return parse_events(event_lines(path.read_bytes(), path.suffix == ".gz"))
+    except RecordError as error:
+        raise RecordError(f"{path}：{error}") from error
 
 
 def write_record_events(path: Path, events: Iterable[dict[str, Any]]) -> None:
@@ -438,7 +454,7 @@ class Side:
     context: dict[int, dict[str, Any] | None]
     state: dict[int, dict[str, Any] | None]
     room_types: RoomTypes
-    upgrade_preview: dict[int, bool]
+    previewable: dict[int, frozenset[str]]
 
     @classmethod
     def of(cls, events: list[dict[str, Any]]) -> Side:
@@ -446,25 +462,29 @@ class Side:
         latest: dict[str, Any] | None = None
         latest_state: dict[str, Any] | None = None
         room: tuple[Any, ...] | None = None
-        upgraded = False
+        previewable: frozenset[str] = frozenset()
+        hand_after_upgrade = False
         before: dict[int, int | None] = {}
         context: dict[int, dict[str, Any] | None] = {}
         state: dict[int, dict[str, Any] | None] = {}
-        preview: dict[int, bool] = {}
+        preview: dict[int, frozenset[str]] = {}
         for event in events:
             before[event["seq"]] = last
             if "location" in event:
                 latest = event
                 here = (event["location"]["act"], event["location"]["act_floor"], event["location"].get("room"))
                 if here != room:
-                    room, upgraded = here, False
+                    room, previewable, hand_after_upgrade = here, frozenset(), False
             if "net_state" in event:
                 latest_state = event
+                if hand_after_upgrade:
+                    previewable, hand_after_upgrade = previewable | hand_cards(event), False
+            # 升级选牌时能预览的是当时的手牌：取选牌前最后一个状态和选完后第一个状态里的手牌。
             if event["kind"] == "choice_request" and UPGRADE_SELECTION in event["method"]:
-                upgraded = True
+                previewable, hand_after_upgrade = previewable | hand_cards(latest_state), True
             context[event["seq"]] = latest
             state[event["seq"]] = latest_state
-            preview[event["seq"]] = upgraded
+            preview[event["seq"]] = previewable
             if event["kind"] == "action_executed":
                 last = event["action"]["id"]
         return cls(local_player_id(events), before, context, state, RoomTypes.of(events), preview)
@@ -622,7 +642,7 @@ def compare_ordered(record: list[dict[str, Any]], host: list[dict[str, Any]], si
                 **where,
             )
         rec_body, host_body = normalize(rec, record_side.local_player), normalize(hst, host_side.local_player)
-        difference = first_difference(without_preview_clones(rec_body, host_body, record_side.upgrade_preview.get(rec["seq"], False)), host_body)
+        difference = first_difference(without_preview_clones(rec_body, host_body, record_side.previewable.get(rec["seq"], frozenset())), host_body)
         if difference is not None:
             return field_mismatch(difference, rec, hst, where)
         result.aligned.append((rec["seq"], hst["seq"]))
@@ -773,7 +793,7 @@ def offers_of(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
     for event in of_kinds(events, {"choice_options"}):
         args = event.get("args") or {}
         cards = event["eligible"] if "eligible" in event else args.get("cards", args.get("options"))
-        if event.get("method") == "RefreshOptions" and offers and offers[-1]["cards"] == cards:
+        if event.get("method") == "RefreshOptions" and offers and offers[-1]["cards"] == cards and offers[-1].get("extra_options") == args.get("extraOptions"):
             continue
         offer = {"seq": event["seq"], "kind": "choice_offer", "cards": cards}
         # 选牌奖励界面另有替代选项（跳过等）。
@@ -883,21 +903,28 @@ def _outside_piles(card: Any) -> bool:
     return isinstance(card, dict) and "$card" in card and card.get("combat_card_id") is None and "pile" not in card
 
 
-def without_preview_clones(record: Any, host: Any, previewed: bool) -> Any:
-    """记录一侧去掉升级预览的克隆（见 COMBAT_CARD_LIST）：本场战斗里升级选过牌之后，整场战斗登记的全部卡里
-    不在牌堆、没有牌号的卡，按先后对上宿主一侧的同类卡，对不上的那些。没升级选过牌时原样比。"""
-    combat = (record.get("extra") or {}).get("combat") if previewed and isinstance(record, dict) else None
+def hand_cards(event: dict[str, Any] | None) -> frozenset[str]:
+    """这个状态里各玩家手牌是哪些卡（模型编号）。"""
+    players = ((event or {}).get("net_state") or {}).get("Players") or []
+    return frozenset(card["card"]["Id"] for player in players for pile in player.get("piles") or [] if pile.get("pileType") == "Hand" for card in pile.get("cards") or [])
+
+
+def without_preview_clones(record: Any, host: Any, previewable: frozenset[str]) -> Any:
+    """记录一侧去掉升级预览的克隆（见 COMBAT_CARD_LIST）：整场战斗登记的全部卡按先后对上宿主一侧，
+    对不上的卡里，不在牌堆、没有牌号、又是 previewable（本场战斗升级选牌前后手牌里的那种卡）的不比。
+    在堆的卡和不在堆的卡引用不会相等，所以先后对位就是"宿主的清单是不是记录的清单去掉这些克隆"。本场战斗没升级选过牌时原样比。"""
+    combat = (record.get("extra") or {}).get("combat") if previewable and isinstance(record, dict) else None
     host_combat = (host.get("extra") or {}).get("combat") if isinstance(host, dict) else None
     if not (isinstance(combat, dict) and isinstance(combat.get(COMBAT_CARD_LIST), list) and isinstance(host_combat, dict) and isinstance(host_combat.get(COMBAT_CARD_LIST), list)):
         return record
-    expected = iter([card for card in host_combat[COMBAT_CARD_LIST] if _outside_piles(card)])
+    expected = iter(host_combat[COMBAT_CARD_LIST])
     wanted = next(expected, None)
     kept = []
     for card in combat[COMBAT_CARD_LIST]:
-        if _outside_piles(card):
-            if card != wanted:
-                continue
+        if card == wanted:
             wanted = next(expected, None)
+        elif _outside_piles(card) and card["$card"] in previewable:
+            continue
         kept.append(card)
     return {**record, "extra": {**record["extra"], "combat": {**combat, COMBAT_CARD_LIST: kept}}}
 
@@ -1039,8 +1066,8 @@ def replay(host: Path, record_dir: Path, until_seq: int, capture_out: Path) -> l
         raise HostError(f"宿主出错退出（{finished.returncode}）：{finished.stderr.strip()}")
     try:
         return read_events(capture_out)
-    except OSError as error:
-        raise HostError(f"宿主没写出比对输入：{error}") from error
+    except (OSError, RecordError) as error:
+        raise HostError(f"宿主没写出能读的比对输入：{error}") from error
 
 
 def main(argv: list[str] | None = None) -> int:
