@@ -5,12 +5,15 @@ using System.Text.Json.Nodes;
 using MegaCrit.Sts2.Core.Combat;
 using MegaCrit.Sts2.Core.Entities.Cards;
 using MegaCrit.Sts2.Core.Entities.Creatures;
+using MegaCrit.Sts2.Core.Entities.Merchant;
 using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.Events.Custom.CrystalSphereEvent;
+using MegaCrit.Sts2.Core.Extensions;
 using MegaCrit.Sts2.Core.GameActions.Multiplayer;
 using MegaCrit.Sts2.Core.Map;
 using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Rewards;
+using MegaCrit.Sts2.Core.Rooms;
 using MegaCrit.Sts2.Core.Runs;
 using NeowMind.Host.Observation;
 using NeowMind.Host.Session;
@@ -32,6 +35,10 @@ namespace NeowMind.Host.Lockstep;
 /// 记录方在游戏还忙着时排进队列的动作（上一张牌还在结算时点了下一张），宿主在同一个时点直接排进去，
 /// 不经决策点：时点是记录里它前面最后一个两边都会产生的事件（<see cref="RecordedInput.Anchor" />）。
 /// </para>
+/// <para>
+/// 实机上只在界面上点、游戏规则里没有同步入口的几步，记录里没有：打开宝箱，终结奖励、休息点和商店上的"继续"。
+/// 记录的下一个输入在当前决策点上答不了、要先走这一步才答得了时，宿主照实机走这一步，不用掉记录里的输入（见 <see cref="ImpliedStep" />）。
+/// </para>
 /// <para>宿主的候选动作个数、下标和帧照常产生，每一步的帧哈希另记一份，用来核对开着和关着采集时的帧相同。</para>
 /// </remarks>
 internal sealed class LockstepInputs(LockstepRecord record) : IDecisionSource
@@ -45,6 +52,9 @@ internal sealed class LockstepInputs(LockstepRecord record) : IDecisionSource
 
     /// <summary>把一个动作直接排进游戏的队列（<see cref="RunSession.ApplyQueued" />）。</summary>
     public Action<Binding>? ApplyQueued { get; set; }
+
+    /// <summary>领一项宿主列为拿不成的奖励（<see cref="RunSession.SelectRefusedReward" />）。</summary>
+    public Action<Reward>? SelectRefusedReward { get; set; }
 
     /// <summary>采集和时点的挂钩；停下时一起停。</summary>
     public LockstepHooks? Hooks { get; set; }
@@ -133,10 +143,26 @@ internal sealed class LockstepInputs(LockstepRecord record) : IDecisionSource
             return Find(point, expected, $"记录里选牌的下一步（{_planLabel}）");
         }
 
+        // 实机上点了拿不成的奖励（药水栏满时点药水）：游戏照样走领奖励的入口，拿不成，什么都不变。
+        // 宿主不给这种奖励候选动作，这里照样点一下，不算一步，接着看记录的下一个输入。
+        while (point.Occasion == Occasion.Rewards && Next is { Kind: InputKind.RewardSelect } click && RewardAt(point, click) is var refused
+            && !point.Bindings.Any(b => b.Kind == BindingKind.TakeReward && ReferenceEquals(b.Reward, refused)))
+        {
+            _next++;
+            NoteInput(click, "refused", step, $"take_reward {refused.GetType().Name}");
+            SelectRefusedReward!(refused);
+        }
+
         RecordedInput input = Next ?? throw Exhaust($"场合 {point.Occasion} 的决策点上");
         if (input.Kind == InputKind.QueuedAction && input.Anchor != null)
         {
             throw Mismatch($"记录在宿主对应的时点 {input.Anchor} 之后、游戏还没空下来时排进了 {input.ActionType}（{input.Describe()}），宿主没有走到那个时点就停在了决策点（场合 {point.Occasion}）上。");
+        }
+
+        if (ImpliedStep(point, input) is int implied)
+        {
+            NoteImplied(step, point.Bindings[implied].Label);
+            return implied;
         }
 
         RunState run = Run();
@@ -150,12 +176,39 @@ internal sealed class LockstepInputs(LockstepRecord record) : IDecisionSource
             InputKind.Choice when point.Occasion == Occasion.Bundle => FindBundle(point, input),
             InputKind.RewardSelect when point.Occasion == Occasion.Rewards => FindReward(point, input),
             InputKind.RewardSkip when point.Occasion == Occasion.Rewards => Find(point, static b => b.Kind == BindingKind.LeaveRewards, "跳过这组奖励"),
-            InputKind.Unsupported => throw Mismatch($"记录的下一个输入是{input.Describe()}，这个宿主构建还不会重走它；宿主此刻在场合 {point.Occasion} 的决策点上。"),
+            InputKind.ActReady when point.Occasion == Occasion.Rewards && point.RewardsTerminal => Find(point, static b => b.Kind == BindingKind.LeaveRewards, "准备进下一幕"),
+            InputKind.RestOption when point.Occasion == Occasion.RestSite => FindRestOption(point, input, run),
+            InputKind.TreasurePick when point.Occasion == Occasion.Treasure => FindTreasurePick(point, input),
+            InputKind.MerchantPurchase when point.Occasion == Occasion.Shop => FindShopEntry(point, input, run),
             _ => throw Mismatch($"记录的下一个输入是{input.Describe()}，宿主此刻在场合 {point.Occasion} 的决策点上。"),
         };
         _next++;
         NoteInput(input, "decision", step, point.Bindings[chosen].Label);
         return chosen;
+    }
+
+    /// <summary>
+    /// 实机上只在界面上点、记录 mod 不记的一步，记录的下一个输入要先走它才答得了时，返回它的下标：
+    /// 宝箱关着时打开它（开箱之前"继续"不亮，房间里别的事都在开箱之后）；终结的一组奖励、休息点、商店上点"继续"去地图。
+    /// 打完这一幕 Boss 之后的"继续"经换幕同步器，记录里是"准备进下一幕"，不在这里。用药水、丢药水在这些地方都答得了，不需要先走一步。
+    /// </summary>
+    private static int? ImpliedStep(DecisionPoint point, RecordedInput next)
+    {
+        if (next is { Kind: InputKind.QueuedAction, ActionType: "UsePotionAction" or "DiscardPotionGameAction" })
+        {
+            return null;
+        }
+        BindingKind? kind = point.Occasion switch
+        {
+            Occasion.Treasure when point.Bindings.Any(static b => b.Kind == BindingKind.OpenChest) => BindingKind.OpenChest,
+            Occasion.Rewards when point.RewardsTerminal && next.Kind is not (InputKind.RewardSelect or InputKind.ActReady) => BindingKind.LeaveRewards,
+            Occasion.RestSite when next.Kind != InputKind.RestOption => BindingKind.LeaveRoom,
+            Occasion.Shop when next.Kind != InputKind.MerchantPurchase => BindingKind.LeaveRoom,
+            _ => null,
+        };
+        return kind is BindingKind wanted
+            ? Find(point, b => b.Kind == wanted, $"界面上的一步 {wanted}，之后才答得了{next.Describe()}")
+            : null;
     }
 
     // ---------- 排进队列的动作 ----------
@@ -254,10 +307,15 @@ internal sealed class LockstepInputs(LockstepRecord record) : IDecisionSource
     private int StartSelection(DecisionPoint point, RecordedInput input, Player me)
     {
         SelectionState selection = point.Selection!;
-        // 游戏交给选择器的选项，就是实机上选牌界面摆出来的牌；记下来与记录里界面摆出的比。
+        // 游戏交给选择器的选项，就是实机上选牌界面摆出来的牌；入口拿到的是生成结果时界面摆的是生成结果。记下来与记录里界面摆出的比。
         Hooks?.Note("choice_offer", w =>
         {
             w.WritePropertyName("cards");
+            if (selection.Request.CreationResults is { } results)
+            {
+                StateDump.Write(w, results, expandModels: true);
+                return;
+            }
             w.WriteStartArray();
             foreach (CardModel option in selection.Options)
             {
@@ -337,8 +395,17 @@ internal sealed class LockstepInputs(LockstepRecord record) : IDecisionSource
     }
 
     // 选牌奖励的结果是一个下标：小于牌数是那张牌，其余依次是各个替代选项。
-    private static int FindCardReward(DecisionPoint point, RecordedInput input)
+    private int FindCardReward(DecisionPoint point, RecordedInput input)
     {
+        // 游戏摆出的牌和替代选项，就是实机上选牌奖励界面摆出来的；记下来与记录里界面摆出的比。
+        IReadOnlyList<CardCreationResult> options = point.CardRewardOptions!;
+        Hooks?.Note("choice_offer", w =>
+        {
+            w.WritePropertyName("cards");
+            StateDump.Write(w, options, expandModels: true);
+            w.WritePropertyName("extra_options");
+            StateDump.Write(w, point.CardRewardAlternatives!, expandModels: true);
+        });
         JsonObject result = input.Event["result"]!.AsObject();
         if (result["indexes"] is not JsonArray { Count: 1 } indexes)
         {
@@ -363,32 +430,113 @@ internal sealed class LockstepInputs(LockstepRecord record) : IDecisionSource
         return Find(point, b => b.Kind == BindingKind.PickBundle && b.Index == n, $"第 {n} 包");
     }
 
-    // 领的那一项在最近摆出的那组奖励里的位置：与摆出时的字段逐个相同（"已领走"除外）的那一项。
     private static int FindReward(DecisionPoint point, RecordedInput input)
     {
-        JsonObject chosen = WithoutSelectedFlag(input.Event["reward"]!);
-        JsonArray offered = input.OfferedRewards ?? throw Mismatch($"{input.Describe()}之前记录里没有摆出过奖励。");
-        int index = -1;
-        for (int i = 0; i < offered.Count; i++)
-        {
-            if (JsonNode.DeepEquals(WithoutSelectedFlag(offered[i]!), chosen))
-            {
-                index = i;
-                break;
-            }
-        }
-        if (index < 0)
-        {
-            throw Mismatch($"{input.Describe()}领的那一项在摆出的那组奖励里找不到。");
-        }
-        IReadOnlyList<Reward> rewards = point.Rewards!.Rewards;
-        return Find(point, b => b.Kind == BindingKind.TakeReward && index < rewards.Count && ReferenceEquals(b.Reward, rewards[index]), $"奖励里的第 {index} 项");
+        Reward reward = RewardAt(point, input);
+        return Find(point, b => b.Kind == BindingKind.TakeReward && ReferenceEquals(b.Reward, reward), $"奖励里的 {reward.GetType().Name}");
     }
 
-    private static JsonObject WithoutSelectedFlag(JsonNode reward)
+    // 领的那一项是这一组里的第几项：在记录同一时刻写下的各组奖励（reward_states）里找与它字段逐个相同的那一项，取宿主这一组里同一项。
+    // 用同一时刻的状态找：界面在摆出之后才算出来的缓存（例如画药水说明时建的数值变量）在两份里一样。
+    private static Reward RewardAt(DecisionPoint point, RecordedInput input)
     {
-        JsonObject copy = reward.DeepClone().AsObject();
-        copy.Remove("SuccessfullySelected");
+        JsonNode chosen = input.Event["reward"]!;
+        int index = -1;
+        foreach (JsonNode? state in input.Event["reward_states"]?.AsArray() ?? [])
+        {
+            foreach (JsonNode? shown in state?["rewardsStack"]?.AsArray() ?? [])
+            {
+                JsonArray shownRewards = shown?["set"]?["Rewards"]?.AsArray() ?? [];
+                for (int i = 0; i < shownRewards.Count; i++)
+                {
+                    if (!JsonNode.DeepEquals(shownRewards[i], chosen))
+                    {
+                        continue;
+                    }
+                    if (index >= 0)
+                    {
+                        throw Mismatch($"{input.Describe()}领的那一项在摆着的奖励里对上了不止一项。");
+                    }
+                    index = i;
+                }
+            }
+        }
+        IReadOnlyList<Reward> rewards = point.Rewards!.Rewards;
+        if (index < 0 || index >= rewards.Count)
+        {
+            throw Mismatch($"{input.Describe()}领的那一项在摆着的奖励里找不到（宿主这一组有 {rewards.Count} 项）。");
+        }
+        return rewards[index];
+    }
+
+    // 休息点的一项：记录里的序号是它在房间选项里的位置，宿主执行时也按这个位置交给同步器。
+    private static int FindRestOption(DecisionPoint point, RecordedInput input, RunState run)
+    {
+        int index = input.Event["index"]!.GetValue<int>();
+        RestSiteRoom rest = (RestSiteRoom)run.CurrentRoom!;
+        return Find(point, b => b.Kind == BindingKind.PickRestOption && rest.Options.IndexOf(b.RestOption!) == index, $"休息点的第 {index} 项");
+    }
+
+    // 宝箱：拿第几件遗物，序号是 null 时是跳过。
+    private static int FindTreasurePick(DecisionPoint point, RecordedInput input)
+    {
+        if (input.Event["index"] is not JsonValue index)
+        {
+            return Find(point, static b => b.Kind == BindingKind.SkipTreasureRelic, "跳过箱里的遗物");
+        }
+        int i = index.GetValue<int>();
+        return Find(point, b => b.Kind == BindingKind.PickTreasureRelic && b.Index == i, $"箱里的第 {i} 件遗物");
+    }
+
+    // 买的那一件：在记录里摆着的货架上找到与它字段逐个相同（货架的反向引用除外）的那一格，取宿主货架上同一格的商品。
+    // 货架上有两格一模一样时分不清买的是哪一格，报不一致，不猜。
+    private static int FindShopEntry(DecisionPoint point, RecordedInput input, RunState run)
+    {
+        JsonObject bought = Without(input.Event["entry"]!, "_inventory");
+        JsonObject shelf = input.Event["inventory"] as JsonObject ?? throw Mismatch($"{input.Describe()}没有记下摆着的货架。");
+        MerchantInventory inventory = ((MerchantRoom)run.CurrentRoom!).GetLocalInventory();
+        (string Field, IReadOnlyList<MerchantEntry> Entries)[] slots =
+        [
+            ("_characterCardEntries", inventory.CharacterCardEntries),
+            ("_colorlessCardEntries", inventory.ColorlessCardEntries),
+            ("_relicEntries", inventory.RelicEntries),
+            ("_potionEntries", inventory.PotionEntries),
+            ("CardRemovalEntry", inventory.CardRemovalEntry is { } removal ? [removal] : []),
+        ];
+        var matches = new List<MerchantEntry>();
+        foreach ((string field, IReadOnlyList<MerchantEntry> entries) in slots)
+        {
+            IList<JsonNode?> cells = shelf[field] switch
+            {
+                JsonArray array => array,
+                JsonObject single => new List<JsonNode?> { single },
+                _ => [],
+            };
+            for (int i = 0; i < cells.Count; i++)
+            {
+                if (!JsonNode.DeepEquals(Without(cells[i]!, "_inventory"), bought))
+                {
+                    continue;
+                }
+                if (i >= entries.Count)
+                {
+                    throw Mismatch($"{input.Describe()}买的是货架 {field} 的第 {i} 格，宿主那一栏只有 {entries.Count} 格。");
+                }
+                matches.Add(entries[i]);
+            }
+        }
+        if (matches.Count != 1)
+        {
+            throw Mismatch($"{input.Describe()}买的那一件在记录摆着的货架上{(matches.Count == 0 ? "找不到" : $"对上了 {matches.Count} 格")}。");
+        }
+        MerchantEntry entry = matches[0];
+        return Find(point, b => b.Kind == BindingKind.BuyShopEntry && ReferenceEquals(b.ShopEntry, entry), $"商店里的 {entry.GetType().Name}");
+    }
+
+    private static JsonObject Without(JsonNode node, string key)
+    {
+        JsonObject copy = node.DeepClone().AsObject();
+        copy.Remove(key);
         return copy;
     }
 
@@ -439,6 +587,16 @@ internal sealed class LockstepInputs(LockstepRecord record) : IDecisionSource
             {
                 w.WriteNull("step");
             }
+            w.WriteString("label", label);
+        });
+    }
+
+    // 宿主照实机走的界面上的一步（ImpliedStep），没有用掉记录里的输入。
+    private void NoteImplied(int step, string label)
+    {
+        Hooks?.Note("implied", w =>
+        {
+            w.WriteNumber("step", step);
             w.WriteString("label", label);
         });
     }

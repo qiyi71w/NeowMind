@@ -26,8 +26,17 @@ internal enum InputKind
     /// <summary>Crystal Sphere 小游戏里点一格（带着点的那一刻用的工具）。</summary>
     MinigameClick,
 
-    /// <summary>这个宿主构建还不会重走的输入（商店、休息点、宝箱、换幕等）。</summary>
-    Unsupported,
+    /// <summary>选休息点的一项。</summary>
+    RestOption,
+
+    /// <summary>宝箱里拿一件遗物，或者跳过。</summary>
+    TreasurePick,
+
+    /// <summary>打完这一幕的 Boss 之后准备进下一幕（终结奖励上的"继续"）。</summary>
+    ActReady,
+
+    /// <summary>在商店买一件（含删牌服务）。</summary>
+    MerchantPurchase,
 }
 
 /// <summary>对拍记录里玩家的一个输入。</summary>
@@ -51,14 +60,12 @@ internal sealed class RecordedInput
     /// <summary>
     /// 排进队列的动作：记录方排它进去时如果还有动作没执行完，这里是它之前最后一个宿主也会产生的事件的键
     /// （见 <see cref="LockstepRecord.AnchorKey" />），宿主走到同一个事件时就把它排进去；游戏空闲时排进去的是 null，宿主在决策点上走。
+    /// 出牌阶段之外点的药水是某个比对点采集之前的那一刻（<see cref="LockstepRecord.BeforeKey" />）。
     /// </summary>
     public string? Anchor { get; init; }
 
     /// <summary>选牌：发起这次选牌的方法名（最近一个 <c>choice_request</c>）；选牌奖励没有。</summary>
     public string? ChoiceMethod { get; init; }
-
-    /// <summary>领奖励：最近一次摆出的那组奖励的各项。</summary>
-    public JsonArray? OfferedRewards { get; init; }
 
     public string Describe() => ActionType == null ? $"第 {Seq} 号事件（{EventKind}）" : $"第 {Seq} 号事件（{EventKind} {ActionType}）";
 }
@@ -145,6 +152,13 @@ internal sealed class LockstepRecord
     /// </summary>
     public static string AnchorKey(string kind, long id) => $"{kind}:{id}";
 
+    /// <summary>比对点采集之前的那一刻（比对点的键见 <see cref="AnchorKey" />）。</summary>
+    public static string BeforeKey(string captureKey) => $"before {captureKey}";
+
+    // 玩家驱动、但由游戏在玩家的一次选择里自己排进队列的动作：投票选点之后的移动、宝箱里拿遗物之后的 PickRelicAction
+    // （PickRelicLocally 排的）、准备进下一幕之后的投票（SetLocalPlayerReady 排的）。它们不是输入：宿主走那次选择时游戏照样排它们。
+    private static readonly HashSet<string> EnqueuedByGame = ["MoveToMapCoordAction", "PickRelicAction", "VoteToMoveToNextActAction"];
+
     // 玩家的输入，以及排进队列的动作是不是在游戏忙着的时候排进去的。
     private static List<RecordedInput> CollectInputs(List<JsonObject> events, long untilSeq)
     {
@@ -153,8 +167,9 @@ internal sealed class LockstepRecord
         var pending = new HashSet<long>();
         string? lastAnchor = null;
         string? choiceMethod = null;
-        JsonArray? offeredRewards = null;
         int saves = 0;
+        // 上一个输入之后的比对点（键和事件）。
+        var capturesSinceInput = new List<(string Key, JsonObject Event)>();
         foreach (JsonObject e in events)
         {
             long seq = e["seq"]!.GetValue<long>();
@@ -163,6 +178,7 @@ internal sealed class LockstepRecord
                 continue;
             }
             string kind = Kind(e);
+            int inputsBefore = inputs.Count;
             switch (kind)
             {
                 case "action_enqueued":
@@ -170,7 +186,7 @@ internal sealed class LockstepRecord
                     JsonObject action = e["action"]!.AsObject();
                     long id = action["id"]!.GetValue<long>();
                     string type = action["type"]!.GetValue<string>();
-                    if (action["player_driven"]!.GetValue<bool>() && type != "MoveToMapCoordAction")
+                    if (action["player_driven"]!.GetValue<bool>() && !EnqueuedByGame.Contains(type))
                     {
                         inputs.Add(new RecordedInput
                         {
@@ -180,7 +196,9 @@ internal sealed class LockstepRecord
                             Event = e,
                             ActionType = type,
                             NetAction = action["net_action"]?.AsObject(),
-                            Anchor = pending.Count > 0 ? lastAnchor : null,
+                            Anchor = type == "UsePotionAction" && QueuedBefore(capturesSinceInput, action) is { } early
+                                ? BeforeKey(early)
+                                : pending.Count > 0 ? lastAnchor : null,
                         });
                     }
                     pending.Add(id);
@@ -213,13 +231,11 @@ internal sealed class LockstepRecord
                     {
                         pending = PendingIn(queues);
                     }
+                    capturesSinceInput.Add((lastAnchor, e));
                     break;
                 }
                 case "choice_request":
                     choiceMethod = e["method"]!.GetValue<string>();
-                    break;
-                case "rewards_offered":
-                    offeredRewards = e["set"]!["Rewards"]!.AsArray();
                     break;
                 case "event_option":
                     inputs.Add(new RecordedInput { Seq = seq, EventKind = kind, Kind = InputKind.EventOption, Event = e });
@@ -229,7 +245,7 @@ internal sealed class LockstepRecord
                     choiceMethod = null;
                     break;
                 case "reward_select":
-                    inputs.Add(new RecordedInput { Seq = seq, EventKind = kind, Kind = InputKind.RewardSelect, Event = e, OfferedRewards = offeredRewards });
+                    inputs.Add(new RecordedInput { Seq = seq, EventKind = kind, Kind = InputKind.RewardSelect, Event = e });
                     break;
                 case "reward_skip":
                     inputs.Add(new RecordedInput { Seq = seq, EventKind = kind, Kind = InputKind.RewardSkip, Event = e });
@@ -237,13 +253,47 @@ internal sealed class LockstepRecord
                 case "minigame_click":
                     inputs.Add(new RecordedInput { Seq = seq, EventKind = kind, Kind = InputKind.MinigameClick, Event = e });
                     break;
-                // 换工具不单算一个输入：点格子的那一行记着点的那一刻用的是哪种工具。
-                case "rest_option" or "treasure_pick" or "act_ready" or "merchant_purchase" or "merchant_card_removal":
-                    inputs.Add(new RecordedInput { Seq = seq, EventKind = kind, Kind = InputKind.Unsupported, Event = e });
+                case "rest_option":
+                    inputs.Add(new RecordedInput { Seq = seq, EventKind = kind, Kind = InputKind.RestOption, Event = e });
                     break;
+                case "treasure_pick":
+                    inputs.Add(new RecordedInput { Seq = seq, EventKind = kind, Kind = InputKind.TreasurePick, Event = e });
+                    break;
+                case "act_ready":
+                    inputs.Add(new RecordedInput { Seq = seq, EventKind = kind, Kind = InputKind.ActReady, Event = e });
+                    break;
+                case "merchant_purchase":
+                    inputs.Add(new RecordedInput { Seq = seq, EventKind = kind, Kind = InputKind.MerchantPurchase, Event = e });
+                    break;
+                // 换工具不单算一个输入：点格子的那一行记着点的那一刻用的是哪种工具。
+                // 商店删牌开始选牌（merchant_card_removal）是买删牌服务的一部分，不是另一个输入。
+            }
+            if (inputs.Count != inputsBefore)
+            {
+                capturesSinceInput.Clear();
             }
         }
         return inputs;
+    }
+
+    // 战斗中在出牌阶段之外（敌方回合、开战时）点的药水：游戏当场把药水标成"已排队"，动作却要等到出牌阶段才排进队列。
+    // 记录只记下排进队列的那一刻，点下的时刻在上一个输入之后、第一个显示这格药水已排队的比对点之前；
+    // 宿主在采集那个比对点之前点它，两边在每个比对点上看到的都一样。返回那个比对点的键，没有这种比对点时是 null。
+    private static string? QueuedBefore(List<(string Key, JsonObject Event)> captures, JsonObject action)
+    {
+        if (action["net_action"]?["potionIndex"] is not JsonValue slot)
+        {
+            return null;
+        }
+        int index = slot.GetValue<int>();
+        foreach ((string key, JsonObject capture) in captures)
+        {
+            if (capture["extra"]?["players"]?[0]?["potion_slots"]?[index]?["IsQueued"] is JsonValue queued && queued.GetValue<bool>())
+            {
+                return key;
+            }
+        }
+        return null;
     }
 
     // 队列里还没执行完的动作。正在执行、执行到最后一刻的动作状态已是 Finished。

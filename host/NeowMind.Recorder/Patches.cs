@@ -168,9 +168,7 @@ internal static class Patches
     {
         Recorder.Hook("rest_option", r => r.Write("rest_option", w =>
         {
-            w.WriteNumber("index", index);
-            w.WritePropertyName("options");
-            StateDump.Write(w, __instance.GetLocalOptions(), expandModels: true);
+            CaptureEvents.WriteRestOption(w, __instance, index);
             r.WriteLocalPlayerOptions(w);
         }));
     }
@@ -202,16 +200,7 @@ internal static class Patches
     {
         Recorder.Hook("treasure_pick", r => r.Write("treasure_pick", w =>
         {
-            if (index is int i)
-            {
-                w.WriteNumber("index", i);
-            }
-            else
-            {
-                w.WriteNull("index");
-            }
-            w.WritePropertyName("relics");
-            StateDump.Write(w, __instance.CurrentRelics, expandModels: true);
+            CaptureEvents.WriteTreasurePick(w, __instance, index);
             r.WriteLocalPlayerOptions(w);
         }));
     }
@@ -236,26 +225,14 @@ internal static class Patches
         MerchantInventory? shown = inventory ?? (recorder.Run?.CurrentRoom as MerchantRoom)?.GetLocalInventory();
         recorder.Write("merchant_purchase", w =>
         {
-            w.WriteBoolean("ignore_cost", ignoreCost);
-            if (cancelable is bool c)
-            {
-                w.WriteBoolean("cancelable", c);
-            }
-            w.WritePropertyName("entry");
-            StateDump.Write(w, entry, expandModels: true);
-            w.WritePropertyName("inventory");
-            StateDump.Write(w, shown, expandModels: true);
+            CaptureEvents.WriteMerchantPurchase(w, entry, shown, ignoreCost, cancelable);
             recorder.WriteLocalPlayerOptions(w);
         });
     }
 
     private static void MerchantCardRemoval(int goldCost, bool cancelable)
     {
-        Recorder.Hook("merchant_card_removal", r => r.Write("merchant_card_removal", w =>
-        {
-            w.WriteNumber("gold_cost", goldCost);
-            w.WriteBoolean("cancelable", cancelable);
-        }));
+        Recorder.Hook("merchant_card_removal", r => r.Write("merchant_card_removal", w => CaptureEvents.WriteMerchantCardRemoval(w, goldCost, cancelable)));
     }
 
     // ---------- 选牌 ----------
@@ -317,57 +294,22 @@ internal static class Patches
 
     private static void MinigameStarted(CrystalSphereMinigame __instance)
     {
-        Recorder.Hook("minigame_started", r => r.Write("minigame_started", w =>
-        {
-            w.WritePropertyName("minigame");
-            StateDump.Write(w, __instance);
-        }));
+        Recorder.Hook("minigame_started", r => r.Write("minigame_started", w => CaptureEvents.WriteMinigameStarted(w, __instance)));
     }
 
     private static void MinigameTool(CrystalSphereMinigame __instance, object[] __args)
     {
-        Recorder.Hook("minigame_tool", r => r.Write("minigame_tool", w =>
-        {
-            w.WriteString("tool", __args[0]?.ToString());
-            w.WriteString("previous_tool", __instance.CrystalSphereTool.ToString());
-        }));
+        Recorder.Hook("minigame_tool", r => r.Write("minigame_tool", w => CaptureEvents.WriteMinigameTool(w, __instance, __args[0])));
     }
 
     private static void MinigameClick(CrystalSphereMinigame __instance, CrystalSphereCell clickedCell)
     {
-        Recorder.Hook("minigame_click", r => r.Write("minigame_click", w =>
-        {
-            w.WriteNumber("x", clickedCell.X);
-            w.WriteNumber("y", clickedCell.Y);
-            w.WriteString("tool", __instance.CrystalSphereTool.ToString());
-            w.WriteNumber("divination_count", __instance.DivinationCount);
-            w.WritePropertyName("hidden_cells");
-            w.WriteStartArray();
-            CrystalSphereCell[,] cells = __instance.cells;
-            for (int x = 0; x < cells.GetLength(0); x++)
-            {
-                for (int y = 0; y < cells.GetLength(1); y++)
-                {
-                    if (cells[x, y].IsHidden)
-                    {
-                        w.WriteStartArray();
-                        w.WriteNumberValue(x);
-                        w.WriteNumberValue(y);
-                        w.WriteEndArray();
-                    }
-                }
-            }
-            w.WriteEndArray();
-        }));
+        Recorder.Hook("minigame_click", r => r.Write("minigame_click", w => CaptureEvents.WriteMinigameClick(w, __instance, clickedCell)));
     }
 
     private static void MinigameRewards(List<CrystalSphereItem> revealed)
     {
-        Recorder.Hook("minigame_rewards", r => r.Write("minigame_rewards", w =>
-        {
-            w.WritePropertyName("revealed");
-            StateDump.Write(w, revealed);
-        }));
+        Recorder.Hook("minigame_rewards", r => r.Write("minigame_rewards", w => CaptureEvents.WriteMinigameRewards(w, revealed)));
     }
 
     // ---------- 有效范围 ----------

@@ -2,8 +2,10 @@ using System.Reflection;
 using System.Text.Json;
 using MegaCrit.Sts2.Core.Combat;
 using MegaCrit.Sts2.Core.Entities.Actions;
+using MegaCrit.Sts2.Core.Entities.Merchant;
 using MegaCrit.Sts2.Core.Entities.Multiplayer;
 using MegaCrit.Sts2.Core.Entities.Players;
+using MegaCrit.Sts2.Core.Events.Custom.CrystalSphereEvent;
 using MegaCrit.Sts2.Core.GameActions;
 using MegaCrit.Sts2.Core.GameActions.Multiplayer;
 using MegaCrit.Sts2.Core.Map;
@@ -169,6 +171,99 @@ public static class CaptureEvents
     public static void WriteRewardSkip(Utf8JsonWriter w, RewardsSetSynchronizer synchronizer)
     {
         WriteRewardStates(w, synchronizer);
+    }
+
+    /// <summary>选休息点的一项：序号和此刻的各项。玩家此刻的可选项由调用方接着写。</summary>
+    public static void WriteRestOption(Utf8JsonWriter w, RestSiteSynchronizer synchronizer, int index)
+    {
+        w.WriteNumber("index", index);
+        w.WritePropertyName("options");
+        StateDump.Write(w, synchronizer.GetLocalOptions(), expandModels: true);
+    }
+
+    /// <summary>宝箱里拿一件遗物（序号）或者跳过（null）：序号和此刻箱里的遗物。玩家此刻的可选项由调用方接着写。</summary>
+    public static void WriteTreasurePick(Utf8JsonWriter w, TreasureRoomRelicSynchronizer synchronizer, int? index)
+    {
+        if (index is int i)
+        {
+            w.WriteNumber("index", i);
+        }
+        else
+        {
+            w.WriteNull("index");
+        }
+        w.WritePropertyName("relics");
+        StateDump.Write(w, synchronizer.CurrentRelics, expandModels: true);
+    }
+
+    /// <summary>
+    /// 在商店买一件：是不是不花钱、能不能取消（只有删牌那一项有这个参数）、这件商品和摆着的货架。玩家此刻的可选项由调用方接着写。
+    /// </summary>
+    public static void WriteMerchantPurchase(Utf8JsonWriter w, MerchantEntry entry, MerchantInventory? inventory, bool ignoreCost, bool? cancelable)
+    {
+        w.WriteBoolean("ignore_cost", ignoreCost);
+        if (cancelable is bool c)
+        {
+            w.WriteBoolean("cancelable", c);
+        }
+        w.WritePropertyName("entry");
+        StateDump.Write(w, entry, expandModels: true);
+        w.WritePropertyName("inventory");
+        StateDump.Write(w, inventory, expandModels: true);
+    }
+
+    /// <summary>商店删牌开始选牌：价格和能不能取消。</summary>
+    public static void WriteMerchantCardRemoval(Utf8JsonWriter w, int goldCost, bool cancelable)
+    {
+        w.WriteNumber("gold_cost", goldCost);
+        w.WriteBoolean("cancelable", cancelable);
+    }
+
+    /// <summary>Crystal Sphere 小游戏开始：小游戏的全部字段。</summary>
+    public static void WriteMinigameStarted(Utf8JsonWriter w, CrystalSphereMinigame minigame)
+    {
+        w.WritePropertyName("minigame");
+        StateDump.Write(w, minigame);
+    }
+
+    /// <summary>小游戏里换工具：换成的和原来的。</summary>
+    public static void WriteMinigameTool(Utf8JsonWriter w, CrystalSphereMinigame minigame, object? tool)
+    {
+        w.WriteString("tool", tool?.ToString());
+        w.WriteString("previous_tool", minigame.CrystalSphereTool.ToString());
+    }
+
+    /// <summary>小游戏里点一格：格子、点的那一刻的工具、还剩几次占卜、还遮着的格子。</summary>
+    public static void WriteMinigameClick(Utf8JsonWriter w, CrystalSphereMinigame minigame, CrystalSphereCell clickedCell)
+    {
+        w.WriteNumber("x", clickedCell.X);
+        w.WriteNumber("y", clickedCell.Y);
+        w.WriteString("tool", minigame.CrystalSphereTool.ToString());
+        w.WriteNumber("divination_count", minigame.DivinationCount);
+        w.WritePropertyName("hidden_cells");
+        w.WriteStartArray();
+        CrystalSphereCell[,] cells = minigame.cells;
+        for (int x = 0; x < cells.GetLength(0); x++)
+        {
+            for (int y = 0; y < cells.GetLength(1); y++)
+            {
+                if (cells[x, y].IsHidden)
+                {
+                    w.WriteStartArray();
+                    w.WriteNumberValue(x);
+                    w.WriteNumberValue(y);
+                    w.WriteEndArray();
+                }
+            }
+        }
+        w.WriteEndArray();
+    }
+
+    /// <summary>小游戏结束时揭开的东西。</summary>
+    public static void WriteMinigameRewards(Utf8JsonWriter w, List<CrystalSphereItem> revealed)
+    {
+        w.WritePropertyName("revealed");
+        StateDump.Write(w, revealed);
     }
 
     /// <summary>游戏发起一次选牌：发起的方法和参数。</summary>
