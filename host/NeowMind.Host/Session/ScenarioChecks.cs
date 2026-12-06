@@ -430,7 +430,7 @@ internal static class ScenarioChecks
         return actual.Count == expected.Count && expected.All(actual.Contains);
     }
 
-    // 第三行，情形一：第 193 条实体记录是休息点能升级的那张牌，候选和它们的依赖装得下。
+    // 第三行，情形一：第 193 条实体记录是休息点能升级的那张牌，候选动作和它们的依赖装得下。
     private static JsonObject CapacityFits(Scenario scenario)
     {
         CardModel? upgradable = null;
@@ -477,7 +477,7 @@ internal static class ScenarioChecks
         };
     }
 
-    // 第三行，情形二：选两张的多选，可选的牌比候选上限多，只能舍掉一部分候选。
+    // 第三行，情形二：选两张的多选，可选的牌比候选动作的上限多，只能舍掉一部分候选动作。
     private static JsonObject CapacityTruncates(Scenario scenario)
     {
         SubRun run = scenario.Play("truncates", (s, _) =>
@@ -516,7 +516,7 @@ internal static class ScenarioChecks
         };
     }
 
-    // 第三行，情形三：原版唯一的候选装不下（一包两百张），或者两个候选里只装得下一个（两包各一百张）。拒发帧、报格式容量不足并停下。
+    // 第三行，情形三：原版唯一的候选动作装不下（一包两百张），或者两个候选动作里只装得下一个（两包各一百张）。拒发帧、报格式容量不足并停下。
     private static JsonObject CapacityRefuses(Scenario scenario)
     {
         JsonObject facts = [];
@@ -793,7 +793,7 @@ internal static class ScenarioChecks
         public HostFailure? Failure { get; set; }
     }
 
-    /// <summary>一步看到的东西：帧、帧里留下的候选在截断前列表里的下标、截断前的候选和绑定、选了哪个。</summary>
+    /// <summary>一步看到的东西：帧、帧里留下的候选动作在截断前列表里的下标、截断前的候选动作和绑定、选了哪个。</summary>
     private sealed record SeenFrame(int Step, Occasion Occasion, byte[] Frame, int[] Kept, CandidateDraft[] Candidates, Binding[] Bindings, int Chosen, bool Auto);
 
     /// <summary>

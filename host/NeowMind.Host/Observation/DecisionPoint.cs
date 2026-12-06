@@ -51,7 +51,7 @@ internal readonly record struct Binding(
     RestSiteOption? RestOption = null,
     MerchantEntry? ShopEntry = null);
 
-/// <summary>一个决策点：全局字段、截断前的实体记录和候选动作，以及每个候选的绑定。逐个决策复用。</summary>
+/// <summary>一个决策点：全局字段、截断前的实体记录和候选动作，以及每个候选动作的绑定。逐个决策复用。</summary>
 internal sealed class DecisionPoint
 {
     public readonly int[] Globals = new int[Wire.GlobalFieldCount];

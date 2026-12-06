@@ -210,7 +210,7 @@ public class HostProcessTests
         HostRun english = HostRun.Execute(["replay", "--record", asc10, "--language", "eng"]);
         Assert.True(english.ExitCode == 0, english.Error);
 
-        // 记录被改过（第一步改选另一个候选）时重走报不一致。
+        // 记录被改过（第一步改选另一个候选动作）时重走报不一致。
         string tampered = Path.Combine(work.Path, "tampered.record");
         string[] original = File.ReadAllLines(asc10);
         int firstStep = Array.FindIndex(original, static line => line.StartsWith("step 0 ", StringComparison.Ordinal));
@@ -323,10 +323,10 @@ public class HostProcessTests
     }
 
     [Fact]
-    public void 帧装不下两个完整候选时_宿主报格式容量不足后退出_不接着打下一局()
+    public void 帧装不下两个完整候选动作时_宿主报格式容量不足后退出_不接着打下一局()
     {
         using TemporaryDirectory work = new();
-        // 实体记录上限只有两条：玩家之外只放得下一个 Neow 选项，第一帧就装不下两个完整的候选。
+        // 实体记录上限只有两条：玩家之外只放得下一个 Neow 选项，第一帧就装不下两个完整的候选动作。
         using HostSession session = HostSession.Start(work.Path, ["--entity-limit", "2"]);
 
         Fault fault = Assert.Throws<HostFaultException>(() => session.Play("YJEEMT76YSMP", 0, Ironclad, stepLimit: 100, runId: 1, static _ => 0)).Fault;

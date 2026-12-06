@@ -38,7 +38,7 @@ public class RealBranchTests
     }
 
     [Fact]
-    public void 整包选牌经协议问客户端_每包一个选项一个候选_包里的牌是这个选项的成员()
+    public void 整包选牌经协议问客户端_每包一个选项一个候选动作_包里的牌是这个选项的成员()
     {
         using TemporaryDirectory work = new();
         using HostSession session = HostSession.Start(work.Path, []);

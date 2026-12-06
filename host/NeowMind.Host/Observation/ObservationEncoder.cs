@@ -293,9 +293,9 @@ internal sealed class ObservationEncoder(Vocabulary vocabulary)
             return;
         }
 
-        // 游戏让玩家分别点的每一张各出一个候选，绑定到它自己的那张；公开状态相同、并在一条牌堆记录里的几张
+        // 游戏让玩家分别点的每一张各出一个候选动作，绑定到它自己的那张；公开状态相同、并在一条牌堆记录里的几张
         // 指向同一条记录，帧里不给它们造出区别。
-        // 候选按所指记录的下标排。指向同一条记录的几张不沿用游戏给的先后（抽牌堆的可选牌是按堆里的顺序稳定排序的），
+        // 候选动作按所指记录的下标排。指向同一条记录的几张不沿用游戏给的先后（抽牌堆的可选牌是按堆里的顺序稳定排序的），
         // 按与堆里顺序无关的先后排：战斗中是这场战斗建出它们的先后，不在战斗中是牌组里的先后。
         IReadOnlyList<CardModel> created = CurrentCombat() is { } combat ? CombatCards(combat) : me.Deck.Cards;
         _pickScratch.Clear();
@@ -450,8 +450,8 @@ internal sealed class ObservationEncoder(Vocabulary vocabulary)
     }
 
     /// <summary>
-    /// 休息点：每个选项一条记录，能点的各一个候选。点过一项之后要是还剩选项，可以离开。
-    /// 点不了的选项（例如没有可升级的牌时的锻造）屏幕上照样显示，记为锁住，不给候选。
+    /// 休息点：每个选项一条记录，能点的各一个候选动作。点过一项之后要是还剩选项，可以离开。
+    /// 点不了的选项（例如没有可升级的牌时的锻造）屏幕上照样显示，记为锁住，不给候选动作。
     /// </summary>
     public void EncodeRestSite(DecisionPoint point, RunState run, Player me, IReadOnlyList<RestSiteOption> options, bool canLeave)
     {

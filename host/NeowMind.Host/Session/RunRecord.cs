@@ -28,7 +28,7 @@ internal sealed record RunHeader
 /// 公开的对局记录：一个文本文件，UTF-8，换行是 LF，每行"键 值…"。格式见设计文档。
 /// 只带档案的名字和哈希，不带档案内容，也不带隐藏状态的摘要。
 ///
-/// 一个动作的标识是"这一步截断前有几个候选、选了第几个"。候选的枚举顺序由宿主的代码和游戏状态确定，
+/// 一个动作的标识是"这一步截断前有几个候选动作、选了第几个"。候选动作的枚举顺序由宿主的代码和游戏状态确定，
 /// 所以同一个 commit 构建的宿主拿同一份记录能重走；每步另带帧的哈希和动作的公开描述，重走时逐行核对。
 /// </summary>
 internal sealed class RunRecord
@@ -150,7 +150,7 @@ internal sealed class RecordedRun
 
     public int CandidateLimit { get; }
 
-    /// <summary>第 i 步选的是截断前候选列表里的第几个。</summary>
+    /// <summary>第 i 步选的是截断前候选动作列表里的第几个。</summary>
     public IReadOnlyList<int> Choices { get; }
 
     public static RecordedRun Parse(byte[] bytes)

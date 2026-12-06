@@ -24,14 +24,14 @@ namespace NeowMind.Host.Lockstep;
 /// <remarks>
 /// <para>
 /// 游戏空闲时做的输入在宿主的决策点上走：把记录里的输入解析成游戏里的对象（哪张牌、哪个目标、哪个地图点……），
-/// 在这一步截断前的候选里找绑定到同样对象的那一个。找不到就是两边的可选项或绑定不同，这一局停下报错。
+/// 在这一步截断前的候选动作里找绑定到同样对象的那一个。找不到就是两边的可选项或绑定不同，这一局停下报错。
 /// 一次选牌在记录里是一个结果，宿主拆成一步一张，再加一步确认（要求手动确认、或没选满时）。
 /// </para>
 /// <para>
 /// 记录方在游戏还忙着时排进队列的动作（上一张牌还在结算时点了下一张），宿主在同一个时点直接排进去，
 /// 不经决策点：时点是记录里它前面最后一个两边都会产生的事件（<see cref="RecordedInput.Anchor" />）。
 /// </para>
-/// <para>宿主的候选个数、下标和帧照常产生，每一步的帧哈希另记一份，用来核对开着和关着采集时的帧相同。</para>
+/// <para>宿主的候选动作个数、下标和帧照常产生，每一步的帧哈希另记一份，用来核对开着和关着采集时的帧相同。</para>
 /// </remarks>
 internal sealed class LockstepInputs(LockstepRecord record) : IDecisionSource
 {
@@ -54,7 +54,7 @@ internal sealed class LockstepInputs(LockstepRecord record) : IDecisionSource
     /// <summary>还没走的第一个输入；全走完时是 null。</summary>
     public RecordedInput? Next => _next < _inputs.Count ? _inputs[_next] : null;
 
-    /// <summary>每一步一行：步序、是不是宿主自己走的、截断前的候选个数、所选下标、帧的 SHA-256。</summary>
+    /// <summary>每一步一行：步序、是不是宿主自己走的、截断前的候选动作个数、所选下标、帧的 SHA-256。</summary>
     public string Frames => _frames.ToString();
 
     public int Choose(int step, ReadOnlySpan<byte> frame, IReadOnlyList<int> keptCandidates, DecisionPoint point)
@@ -140,7 +140,7 @@ internal sealed class LockstepInputs(LockstepRecord record) : IDecisionSource
             && (expected.Kind != BindingKind.DiscardPotion || candidate.Index == expected.Index);
     }
 
-    // 不用指定目标的药水，游戏在排进队列时把目标定成使用者自己；宿主的候选里这种药水没有目标。
+    // 不用指定目标的药水，游戏在排进队列时把目标定成使用者自己；宿主的候选动作里这种药水没有目标。
     private static bool IsImplicitSelfTarget(Binding candidate, Binding expected)
     {
         return expected.Kind == BindingKind.UsePotion && candidate.Target == null && ReferenceEquals(expected.Target, expected.Potion!.Owner.Creature);
@@ -369,14 +369,14 @@ internal sealed class LockstepInputs(LockstepRecord record) : IDecisionSource
             }
             if (found >= 0)
             {
-                throw Mismatch($"记录里的输入（{wanted}）在宿主的候选里对上了不止一个：第 {found} 个和第 {i} 个。");
+                throw Mismatch($"记录里的输入（{wanted}）在宿主的候选动作里对上了不止一个：第 {found} 个和第 {i} 个。");
             }
             found = i;
         }
         if (found < 0)
         {
             string offered = string.Join("；", point.Bindings.Select(static b => b.Label));
-            throw Mismatch($"记录里的输入（{wanted}）在宿主这一步（场合 {point.Occasion}）的候选里没有。宿主的候选：{offered}");
+            throw Mismatch($"记录里的输入（{wanted}）在宿主这一步（场合 {point.Occasion}）的候选动作里没有。宿主的候选动作：{offered}");
         }
         return found;
     }
