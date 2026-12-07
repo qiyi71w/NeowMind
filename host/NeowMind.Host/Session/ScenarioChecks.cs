@@ -52,6 +52,7 @@ internal static class ScenarioChecks
         ["shop"] = Shop,
         ["rest-site"] = RestSiteOptions,
         ["potions"] = Potions,
+        ["driftwood-reroll"] = DriftwoodReroll,
         ["discard-costs"] = DiscardCosts,
         ["draw-pile-twins"] = DrawPileTwins,
         ["bundle-groups"] = BundleGroups,
@@ -356,6 +357,37 @@ internal static class ScenarioChecks
             ["combat_potions_before"] = combatBefore,
             ["combat_potions_after"] = combat.Me.Potions.Count(),
         };
+    }
+
+    // 拿着 Driftwood 领一个选牌奖励：先重抽，一局接着选一张牌，选完就停；一局接着跳过，再看一眼回到的那组奖励。
+    private static JsonObject DriftwoodReroll(Scenario scenario)
+    {
+        JsonObject facts = [];
+        foreach ((string label, Func<Binding, bool> then, int stepLimit) in (ReadOnlySpan<(string, Func<Binding, bool>, int)>)[("pick", static binding => binding.Kind == BindingKind.PickRewardCard, 3), ("skip", Label("reward_alternative Skip"), 4)])
+        {
+            List<string> deckBefore = [];
+            SubRun run = scenario.Play(label, (s, _) =>
+            {
+                Obtain<Driftwood>(s);
+                deckBefore = s.Me.Deck.Cards.Select(static card => card.Id.ToString()).ToList();
+                s.RunGame(RewardsCmd.OfferCustom(s.Me, [new CardReward(CardCreationOptions.ForRoom(s.Me, RoomType.Monster), 3, s.Me)]), "给一组只有选牌奖励的奖励");
+            }, [Label("take_reward"), Label("reward_alternative REROLL"), then, Label("leave_rewards")], stepLimit);
+            List<string> added = run.Me.Deck.Cards.Select(static card => card.Id.ToString()).ToList();
+            foreach (string id in deckBefore)
+            {
+                added.Remove(id);
+            }
+            SeenFrame? next = run.Frames.SkipWhile(static frame => frame.Occasion != Occasion.CardReward).SkipWhile(static frame => frame.Occasion == Occasion.CardReward).FirstOrDefault();
+            facts[label] = new JsonObject
+            {
+                ["card_reward_frames"] = new JsonArray(run.Frames.Where(static frame => frame.Occasion == Occasion.CardReward).Select(static frame => (JsonNode)Labels(frame)).ToArray()),
+                ["chosen"] = new JsonArray(run.Frames.Select(static frame => (JsonNode)$"{frame.Occasion} {frame.Bindings[frame.Chosen].Label}").ToArray()),
+                ["deck_added"] = new JsonArray(added.Select(static id => (JsonNode)id).ToArray()),
+                ["next_occasion"] = next?.Occasion.ToString(),
+                ["next_labels"] = next == null ? null : Labels(next),
+            };
+        }
+        return facts;
     }
 
     // ---------- 动作表示的验收：选牌按实例绑定、整包选、容量截断 ----------
