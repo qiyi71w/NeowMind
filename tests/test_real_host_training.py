@@ -212,7 +212,7 @@ def test_killing_a_real_host_with_a_step_in_flight_ends_the_segment_without_a_tr
     record = json.loads((segment / "segment.json").read_text())
 
     assert code == 3
-    assert record["result"] == "ambiguous_step" and "在途" in record["detail"]
+    assert record["result"] == "ambiguous_step" and "在途" in record["detail"] and record["host_crashes"] == 1
     assert (book.in_flight, book.registered) == (True, book.completed + 1)
     assert read_ledger(path) == book
     # 最后一步算不清：这一段不留下新的权重。

@@ -2,8 +2,9 @@
 
 始终保持 已结算的完成步数 C + 在途额度 L ≤ N。额度发给宿主的某一次启动；宿主每执行一个模拟步用掉一步。完成回执按
 （训练段、宿主这一次启动、局）识别，带这一局的完成步序，重复和迟到的回执不重算。宿主退出之后凭它留下的计步账本结清：
-账本里没有在途的动作时，结算完成步序、收回没用掉的额度；有在途的动作时没法认定最后一步，报 AmbiguousStep，这个训练段
-不能再往下走。规则写在 docs/training-design.md 的"全局训练计步"一节，账本文件的布局在 docs/host-design.md。
+账本里没有在途的动作时，结算完成步序、收回没用掉的额度；有在途的动作时，账本里记下完成的步照样结算，在途的那一步没法
+认定，报 AmbiguousStep，这个训练段不能再往下走。规则写在 docs/training-design.md 的"全局训练计步"一节，账本文件的布局在
+docs/host-design.md。
 """
 
 from __future__ import annotations
@@ -82,7 +83,14 @@ class AccountingError(Exception):
 
 
 class AmbiguousStep(Exception):
-    """宿主退出时有一个动作登记了在途、没有记下完成：最后一步不能算成 0，也不能算成 1。"""
+    """宿主退出时有一个动作登记了在途、没有记下完成：最后一步不能算成 0，也不能算成 1。
+
+    settled 是抛出之前凭这份账本新算进 C 的步数：在途的那一步之前记下完成的。
+    """
+
+    def __init__(self, message: str, settled: int = 0) -> None:
+        super().__init__(message)
+        self.settled = settled
 
 
 @dataclass
@@ -167,14 +175,15 @@ class StepAccount:
     def close_launch(self, launch_id: int, ledger: LedgerState) -> tuple[int, int]:
         """宿主的这次启动已经退出、不会再用额度：凭账本结清，返回（新算进 C 的步数，收回的额度）。
 
-        没用掉的额度要凭账本才收得回：宿主一启动就建账本，读不到账本的启动不能结清。账本里有在途的动作时抛
-        AmbiguousStep，什么都不动。
+        没用掉的额度要凭账本才收得回：宿主一启动就建账本，读不到账本的启动不能结清。账本里有在途的动作时，把它
+        记下完成的步结算掉再抛 AmbiguousStep：在途的那一步不算完成，额度不收回，这次启动不结清。
         """
         launch = self._launches[launch_id]
         if launch.closed:
             return 0, 0
         if ledger.in_flight:
-            raise AmbiguousStep(f"启动 {launch_id} 退出时局 {ledger.run_id} 的第 {ledger.run_registered} 步登记了在途、没有记下完成")
+            settled = self.settle(ledger.receipt) if ledger.launch_id == launch_id else 0
+            raise AmbiguousStep(f"启动 {launch_id} 退出时局 {ledger.run_id} 的第 {ledger.run_registered} 步登记了在途、没有记下完成", settled)
         if ledger.launch_id not in (0, launch_id):
             raise AccountingError(f"启动 {launch_id} 的账本里记的是启动 {ledger.launch_id}")
         # 启动编号是 0 的账本：这次启动还没开过计步的局，没有可结算的。

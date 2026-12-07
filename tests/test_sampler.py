@@ -376,11 +376,15 @@ def test_the_last_decision_of_a_run_that_hit_the_step_limit_is_handed_over_with_
     assert [(row.host, row.end) for row in rows] == [(first.slot, None), (first.slot, EndReason.STEP_LIMIT)]
 
 
+@pytest.mark.parametrize("after_stop", [False, True])
 @pytest.mark.parametrize("report_arrives_first", [True, False])
-def test_a_host_that_cannot_fit_a_frame_ends_the_segment(bench, report_arrives_first):
+def test_a_host_that_cannot_fit_a_frame_ends_the_segment(bench, report_arrives_first, after_stop):
     table = bench(hosts=2, batch=2)
     first, _ = table.open(2)
     first.decide()
+    if after_stop:
+        # 停下的命令到的时候，first 还在走它的最后一步。
+        table.master.send(("stop",))
 
     if report_arrives_first:
         first.channel.send(fake_host.FAULT, struct.pack("<i252s", 1, "基本记录放不下".encode()))
@@ -431,3 +435,50 @@ def test_a_launch_whose_ledger_is_gone_ends_the_segment(bench):
 
     verdict = table.verdict()
     assert verdict[0] == "finished" and verdict[1]["result"] == "error" and "账本" in verdict[1]["detail"]
+
+
+def test_a_host_killed_with_a_step_in_flight_leaves_its_crash_and_confirmed_steps_in_the_record(bench):
+    table = bench(hosts=2, batch=2)
+    first, _ = table.open(2)
+    first.decide()
+    first.decide()
+    # 采样端从帧里只结算到第 1 步。账本里记下完成的有 3 步，第 4 步登记了在途。
+    write_ledger(first.ledger, LedgerState(True, 1, launch_id(first.slot, 1), first.run_id, 3, 4, 17, 4, 3))
+
+    table.exited(first)
+
+    verdict = table.verdict()
+    assert verdict[0] == "finished"
+    record = verdict[1]
+    assert (record["result"], record["host_crashes"], record["simulation_steps"]) == ("ambiguous_step", 1, 3)
+    # 发出去的 33 步额度里只结算了确认完成的 3 步：在途的那一步没算，也没收回。
+    assert record["outstanding_quota"] == 30
+    assert table.receive(table.learner) == ("abort", None)
+
+
+@pytest.mark.parametrize("run_had_ended", [True, False])
+def test_a_host_lost_while_stopping_takes_only_an_unfinished_run_out_of_the_waiting_batch(bench, run_had_ended):
+    table = bench(hosts=2, batch=2)
+    first, other = table.open(2)
+    for _ in range(3):
+        first.decide()
+    learning = table.handed_over()
+    first.decide()
+    other.decide()
+    # 第二个批位满了，first 和 other 各一行。学习端还在学上一批，这一批等着。
+    other.ask()
+    table.caught_up()
+    table.master.send(("stop",))
+    if run_had_ended:
+        first.end()
+        table.caught_up()
+
+    table.exited(first)
+    table.learned(learning)
+
+    if run_had_ended:
+        # 那一局在宿主断开之前已经结束：它的行留在等着的那一批里，这一批照常交给学习端。
+        assert [row.host for row in table.rows(table.handed_over())] == [first.slot, other.slot]
+    else:
+        # 没打完的局的行去掉了，那一批不满，停下时丢掉：学习端接着收到的是停下。
+        assert table.receive(table.learner)[0] == "stop"

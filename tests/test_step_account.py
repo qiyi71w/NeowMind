@@ -104,15 +104,16 @@ def test_a_restarted_host_starts_from_its_own_ledger_and_old_receipts_stay_dead(
     assert steps.completed == 4
 
 
-def test_a_launch_that_died_with_a_step_in_flight_cannot_be_settled():
+def test_a_launch_that_died_with_a_step_in_flight_settles_only_the_steps_its_ledger_confirms():
     steps = account()
     steps.grant(A, 4)
     steps.start_run(A, 1)
     steps.settle(Receipt(SEGMENT, A, 1, 1))
-    with pytest.raises(AmbiguousStep, match="第 3 步"):
+    with pytest.raises(AmbiguousStep, match="第 3 步") as ambiguous:
         steps.close_launch(A, ledger(A, 1, 2, in_flight=True))
-    # 没法认定的那一步既没算成完成，额度也没收回。
-    assert (steps.completed, steps.outstanding) == (1, 3)
+    # 账本里记下完成的第 2 步补上了。没法认定的那一步既没算成完成，额度也没收回。
+    assert ambiguous.value.settled == 1
+    assert (steps.completed, steps.outstanding) == (2, 2)
 
 
 def test_a_launch_that_died_before_its_first_metered_run_only_returns_quota():

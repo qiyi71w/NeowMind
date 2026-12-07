@@ -139,7 +139,7 @@ def test_killing_a_host_with_a_step_in_flight_ends_the_segment_without_a_trainin
 
     assert code == 3
     assert record["result"] == "ambiguous_step" and "第 20 步" not in record["detail"] and "在途" in record["detail"]
-    assert record["simulation_steps"] < 2_000
+    assert record["host_crashes"] == 1 and record["simulation_steps"] < 2_000
     assert read_ledger(segment / "ledgers" / "slot-02-launch-0001.ledger").in_flight
     assert not (segment / "weights.pt").exists() and not (segment / "averaged_weights.pt").exists()
 

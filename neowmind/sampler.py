@@ -522,7 +522,7 @@ class Sampler:
             else:
                 raise ProtocolError(f"一局当中收到了 {kind!r}")
         except HostFault as error:
-            if error.code == FAULT_FRAME_CAPACITY and self._stopping is None:
+            if error.code == FAULT_FRAME_CAPACITY:
                 self._abort(RESULT_CAPACITY, f"位置 {host.slot} 的宿主：{error}")
             self._lose(host, str(error))
         except (ProtocolError, TimeoutError, OSError) as error:
@@ -565,6 +565,8 @@ class Sampler:
         self._summaries.flush()
         host.run = None
         if self._stopping is not None:
+            # 这一局结束了：它在等学习端的那一批里的行不再是没打完的局的，宿主之后断开也不丢。
+            host.run_rows = 0
             return
         if host.pending is not None:
             # 触顶的局照常进数据，结尾和死亡一样：之后的价值是 0，不补奖励。
@@ -720,7 +722,7 @@ class Sampler:
         """主控认定这次启动的进程已经退出：凭计步账本结清，然后才让主控重启这个位置。"""
         if launch != host.launch:
             return
-        if returncode == EXIT_FRAME_CAPACITY and self._stopping is None:
+        if returncode == EXIT_FRAME_CAPACITY:
             self._abort(RESULT_CAPACITY, f"位置 {host.slot} 的宿主以退出码 {returncode} 结束：格式容量不足")
         self._lose(host, f"进程以 {returncode} 退出")
         if host.opened:
@@ -728,6 +730,11 @@ class Sampler:
             try:
                 added, _ = self.account.close_launch(host.launch_id, read_ledger(path))
             except AmbiguousStep as error:
+                # 作废的训练段也记下这一次崩溃，和账本里确认完成的步。
+                if host.run is not None:
+                    self._count_steps(host, error.settled)
+                if self._stopping is None:
+                    self._totals.host_crashes += 1
                 self._abort(RESULT_AMBIGUOUS, str(error))
             except (LedgerError, AccountingError) as error:
                 self._abort(RESULT_ERROR, str(error))
