@@ -1,7 +1,7 @@
 """采样端进程：连着全部无界面宿主，把到了的帧攒成一次前向，按概率挑动作，发计步额度，把完整的网络决策写进批位交给学习端。
 
-一个线程、一个循环。进程结构、计步、批位怎么算满、怎么停下，写在 docs/training-design.md 的"训练程序的进程""全局训练计步"
-"停下"几节；改这里要同时改那里。
+一个线程、一个循环。进程结构、计步、批位怎么算满、怎么停下、什么时候写检查点，写在 docs/training-design.md 的
+"训练程序的进程""全局训练计步""停下""检查点"几节；改这里要同时改那里。
 """
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ import selectors
 import sys
 import time
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from multiprocessing.connection import Connection, Listener
 from pathlib import Path
 from typing import TextIO
@@ -23,6 +23,15 @@ import torch
 
 from neowmind.advantages import NextDecision, RunEnd, combat_restarted, step_rewards
 from neowmind.batch_slots import BatchSlot
+from neowmind.checkpoint import (
+    KIND_MILESTONE,
+    KIND_RESUME,
+    CheckpointRefused,
+    check_content,
+    checkpoint_name,
+    read_checkpoint,
+    settings_changes,
+)
 from neowmind.host_protocol import (
     EXIT_FRAME_CAPACITY,
     FAULT_FRAME_CAPACITY,
@@ -52,6 +61,10 @@ RESULT_STOPPED = "stopped"  # 收到了停下的命令
 RESULT_AMBIGUOUS = "ambiguous_step"  # 有宿主退出时留下一个没法认定的在途动作
 RESULT_ERROR = "error"
 RESULT_CAPACITY = "format_capacity"  # 有宿主报格式容量不足：这一局放不进帧的上限，不能跳过它接着训
+RESULT_REFUSED = "checkpoint_refused"  # 检查点和这次握手的内容、或者正式训练里和当前的配置对不上：没有开打
+
+# 组别。候选做法的两种由接进训练的那一步加。
+METHOD_CONTROL = "control"  # 对照组
 
 
 def launch_id(slot: int, launch: int) -> int:
@@ -72,6 +85,9 @@ class SamplerSettings:
     target_steps: int  # 最近的目标：累计模拟步走到这里停下
     start_steps: int = 0  # 这个训练段开始时已有的累计模拟步
     start_seed_count: int = 0  # 训练种子的计数从这里起
+    start_training_seconds: float = 0.0  # 这个训练段开始时已有的累计训练时间
+    method: str = METHOD_CONTROL  # 组别
+    formal: bool = False  # 正式训练；否则是试跑
     hosts: int = 32
     gather_wait: float = 200e-6  # 攒批等待：第一帧到了之后最多再等这么久就前向
     quota_chunk: int = 16  # 每次回宿主时把它手上的额度补到这么多步
@@ -84,6 +100,34 @@ class SamplerSettings:
     fp16: bool = True
     learner_delay: float = 0.0  # 只给验收和测试：学习端每学完一批多睡这么久，用来造出两个批位都满的情形
     host_timeout: float = 120.0  # 一条消息读到一半、或者停下时等宿主停稳，最多等这么久
+    checkpoint_interval: float = 600.0  # 隔这么久写一份续训检查点
+    milestone_interval: float = 3600.0  # 累计训练时间每过这么久留一份里程碑检查点
+    checkpoint_write_pause: float = 0.0  # 只给验收和测试：检查点写到一半时停这么久
+
+
+def fixing_list(settings: SamplerSettings) -> dict:
+    """定数清单里训练程序自己配的数（网络档位另记在身份项的结构那一组）。帧的两个上限由宿主握手时报，采样端补上。"""
+    return {
+        "hosts": settings.hosts,
+        "gather_wait": settings.gather_wait,
+        "step_limit": settings.step_limit,
+        "common_length": settings.common_length,
+    }
+
+
+def method_settings(settings: SamplerSettings, learner_settings: LearnerSettings) -> dict:
+    """取法各数：学习端的全部定数，加角色和前向的两个开关。"""
+    return {**asdict(learner_settings), "character": settings.character, "fp16": settings.fp16, "compiled": settings.compiled}
+
+
+@dataclass(frozen=True)
+class CheckpointPlan:
+    """这个训练段和检查点有关的安排，主控定的。里面有本机路径，不进训练段的记录。"""
+
+    directory: Path  # 这一遍的检查点目录，新的检查点写在这里
+    start: Path | None = None  # 从哪份检查点起；None 是从零起
+    fork: bool = False  # start 是另一条运行的检查点：从它分出这一次运行
+    environment: dict = field(default_factory=dict)  # 写进检查点的 commit 和环境各项，主控启动时读的
 
 
 @dataclass
@@ -165,6 +209,7 @@ class _Totals:
     slot_wait: float = 0.0
     slot_waits: int = 0
     learner_busy: float = 0.0
+    checkpoint_pause: float = 0.0  # 为写检查点暂停的时间
     decisions: int = 0
     runs_finished: int = 0
     runs_by_end: dict[str, int] = field(default_factory=dict)
@@ -180,12 +225,38 @@ class _Finished(Exception):
 
 
 class Sampler:
-    def __init__(self, settings: SamplerSettings, learner_settings: LearnerSettings, directory: Path, socket_directory: Path) -> None:
+    def __init__(
+        self, settings: SamplerSettings, learner_settings: LearnerSettings, directory: Path, socket_directory: Path, checkpoints: CheckpointPlan
+    ) -> None:
         self.settings = settings
         self.learner_settings = learner_settings
         self.directory = directory
         self.account = StepAccount(settings.segment, settings.target_steps, settings.start_steps)
         self.seeds = TrainingSeeds(settings.stream, settings.start_seed_count)
+        self.checkpoints = checkpoints
+        # 从检查点起时，这里只留采样端要的：按概率挑动作用的随机数状态，和拿来核对的身份项。
+        self._start_generator: dict | None = None
+        self._start_identity: dict | None = None
+        self._sequence = 0  # 这一遍已经写到第几份检查点
+        self._forked_from: dict | None = None
+        if checkpoints.start is not None:
+            saved = read_checkpoint(checkpoints.start)
+            self._start_generator = saved["state"]["action_generator"]
+            self._start_identity = saved["identity"]
+            provenance = saved["identity"]["provenance"]
+            if checkpoints.fork:
+                self._forked_from = {
+                    "stream": saved["state"]["stream"],
+                    "sequence": provenance["sequence"],
+                    "kind": provenance["kind"],
+                    "simulation_steps": saved["state"]["simulation_steps"],
+                }
+            else:
+                self._sequence = provenance["sequence"]
+                self._forked_from = provenance["forked_from"]
+        self._identity: dict | None = None
+        self._static = None
+        self._settings_changed: dict[str, list] = {}
         self.device = torch.device(settings.device)
         self._control_path = socket_directory / "control.sock"
         self._control_listener = Listener(str(self._control_path), family="AF_UNIX")
@@ -211,6 +282,13 @@ class Sampler:
         self._stopping: str | None = None
         self._stop_deadline = math.inf
         self._learner_stopping = False
+        self._stop_started: float | None = None
+        self._pause: float | None = None  # 为写检查点暂停着：从这一刻起不回动作、不开局、不发额度
+        self._checkpoint_requested = False  # 已经让学习端写了，等它写完
+        self._last_checkpoint = math.inf  # 上一份检查点是什么时候取的；开打时从那一刻算起
+        self._next_milestone = (settings.start_training_seconds // settings.milestone_interval + 1) * settings.milestone_interval
+        self._checkpoints_written = 0
+        self._last_checkpoint_name: str | None = None
         self._started = time.monotonic()
         self._window = _Window(self._started)
         self._totals = _Totals()
@@ -270,7 +348,7 @@ class Sampler:
         if stalled:
             self._window.slot_wait += waited
             self._totals.slot_wait += waited
-        elif not ready:
+        elif not ready and self._pause is None:
             self._window.host_wait += waited
             self._totals.host_wait += waited
         # 主控的消息先读完：一台宿主连上来之前，主控说它是第几次启动的那条消息已经在路上了。
@@ -299,6 +377,7 @@ class Sampler:
                 self._gather_deadline = None
                 self._drain_results()
         self._check_stop()
+        self._check_pause()
 
     # ---- 主控和学习端 ----
 
@@ -330,7 +409,11 @@ class Sampler:
             self._build_forward()
         elif kind == "learned":
             self._on_learned(message)
+        elif kind == "checkpointed":
+            self._on_checkpointed(message["name"])
         elif kind == "stopped":
+            self._checkpoints_written += 1
+            self._last_checkpoint_name = message["checkpoint"]
             self._finish(self._stopping)
         else:
             self._abort(RESULT_ERROR, f"学习端发来不认得的消息 {kind!r}")
@@ -338,8 +421,7 @@ class Sampler:
     def _build_forward(self) -> None:
         """学习端发来了初始权重：建采样端的前向，把各档长度先走一遍，然后全部连上的宿主开局。"""
         hello = self._hello
-        static = build_static_inputs(hello.vocabulary, hello.content_table)
-        network = PolicyNetwork(self.settings.network_size, static).to(self.device)
+        network = PolicyNetwork(self.settings.network_size, self._static).to(self.device)
         self._forward = SamplingForward(
             network,
             entity_limit=hello.entity_limit,
@@ -349,10 +431,16 @@ class Sampler:
             fp16=self.settings.fp16,
         ).to(self.device)
         self._forward.warm_up(self.settings.hosts)
-        self._generator = torch.Generator(device=self.device).manual_seed(stream_seed(SAMPLER_ACTION_STRING, self.settings.stream))
+        # 按概率挑动作用的随机数：从零起时由流名定起点，从检查点起时接着检查点里的状态。
+        self._generator = torch.Generator(device=self.device)
+        if self._start_generator is None:
+            self._generator.manual_seed(stream_seed(SAMPLER_ACTION_STRING, self.settings.stream))
+        else:
+            self._generator.set_state(self._start_generator["state"])
         self._start_filling(0)
         now = time.monotonic()
         self._started = now
+        self._last_checkpoint = now
         self._window = _Window(now)
         self._totals.host_wait = self._totals.slot_wait = 0.0
         self._resume()
@@ -385,6 +473,9 @@ class Sampler:
         if self._queued is not None:
             self._send_batch(self._queued)
             self._queued = None
+        if self._stopping is None and self._pause is None and self._checkpoint_due(time.monotonic()):
+            # 到了该写检查点的时候：从这个批的边界起暂停，等在途的动作结清。
+            self._pause = time.monotonic()
         if self._filling is None and self._stopping is None:
             self._start_filling(freed)
             self._resume()
@@ -396,7 +487,9 @@ class Sampler:
         self._learner.send(("learn", batch))
 
     def _resume(self) -> None:
-        """有批位可填了：压着没回的动作现在回，没开局的宿主开局，等额度的宿主发额度。"""
+        """有批位可填了：压着没回的动作现在回，没开局的宿主开局，等额度的宿主发额度。为写检查点暂停着时不做。"""
+        if self._pause is not None:
+            return
         for host in self._hosts:
             if host.connection is None:
                 continue
@@ -423,6 +516,9 @@ class Sampler:
         if self._hello is None:
             self._hello = hello
             self._character = hello.vocabulary_names().index(f"model:{self.settings.character}")
+            self._static = build_static_inputs(hello.vocabulary, hello.content_table)
+            self._identity = self._describe(hello)
+            self._check_start_identity()
             rows = self.learner_settings.batch_decisions
             self._slots = [
                 BatchSlot.create(f"neowmind-{os.getpid()}-{index}", rows, self.settings.hosts, hello.step_bytes) for index in range(2)
@@ -442,6 +538,7 @@ class Sampler:
                         "hosts": self.settings.hosts,
                         "fp16": self.settings.fp16,
                         "learner_delay": self.settings.learner_delay,
+                        "resume": None if self.checkpoints.start is None else str(self.checkpoints.start),
                         "learner_settings": self.learner_settings.__dict__,
                         "slots": [slot.name for slot in self._slots],
                     },
@@ -462,8 +559,43 @@ class Sampler:
         host.quiet = True
         self.account.open_launch(host.launch_id)
         self._selector.register(connection, selectors.EVENT_READ, ("host", host))
-        if self._forward is not None and self._stopping is None:
+        if self._forward is not None and not self._holding:
             self._start_run(host)
+
+    def _describe(self, hello) -> dict:
+        """检查点的身份项里不随时间变的三组：内容、结构、写入时的取法和环境。"""
+        settings = self.settings
+        environment = dict(self.checkpoints.environment)
+        commit = environment.pop("commit", None)
+        environment.update(main_assembly_sha256=hello.main_assembly_sha256.hex(), game_version=hello.game_version)
+        return {
+            "content": {
+                "vocabulary_sha256": self._static.vocabulary_sha256.hex(),
+                "content_columns_sha256": self._static.columns_sha256.hex(),
+            },
+            "structure": {"network_size": settings.network_size, "method": settings.method},
+            "written": {
+                "commit": commit,
+                "environment": environment,
+                "fixing_list": {**fixing_list(settings), "entity_limit": hello.entity_limit, "candidate_limit": hello.candidate_limit},
+                "method_settings": method_settings(settings, self.learner_settings),
+            },
+        }
+
+    def _check_start_identity(self) -> None:
+        """第一台宿主握了手：拿它报的内容和帧的上限核对要接着训的那份检查点。词表哈希或内容表列清单的哈希对不上就不加载；
+        定数清单各数、取法各数不一样时，正式训练不启动，试跑照跑、把差别记进训练段的记录。"""
+        saved = self._start_identity
+        if saved is None:
+            return
+        try:
+            check_content(saved["content"], self._static.vocabulary_sha256, self._static.columns_sha256)
+        except CheckpointRefused as error:
+            self._abort(RESULT_REFUSED, str(error))
+        self._settings_changed = settings_changes(saved["written"], self._identity["written"])
+        if self._settings_changed and self.settings.formal:
+            changed = "；".join(f"{key} 从 {before!r} 变成 {now!r}" for key, (before, now) in self._settings_changed.items())
+            self._abort(RESULT_REFUSED, f"正式训练里定数清单各数和取法各数要和检查点里记下的一样：{changed}")
 
     def _start_run(self, host: _Host) -> None:
         index, seed, ascension = self.seeds.take()
@@ -544,7 +676,7 @@ class Sampler:
 
     def _serve_quota(self, host: _Host) -> None:
         """给一台停在动作之前等额度的宿主发额度；没有可发的、或者两个批位都满着，就让它等着。"""
-        if self._stopping is not None or self._filling is None or self.account.available == 0:
+        if self._holding or self._filling is None or self.account.available == 0:
             return
         grant = self._top_up(host)
         host.waiting_quota = False
@@ -571,14 +703,14 @@ class Sampler:
         if host.pending is not None:
             # 触顶的局照常进数据，结尾和死亡一样：之后的价值是 0，不补奖励。
             self._commit(host, outcome.facts, RunEnd(outcome.end_reason, outcome.hp, outcome.max_hp))
-        if self._filling is not None:
+        if self._filling is not None and self._pause is None:
             self._start_run(host)
 
     # ---- 前向和批位 ----
 
     def _ready_requests(self) -> list[_Host]:
         """有帧等着回答、而且这一步的额度有着落的宿主。额度发完了的留着不前向，也就不回动作。"""
-        if self._stopping is not None or self._forward is None:
+        if self._holding or self._forward is None:
             return []
         ready = []
         for host in self._hosts:
@@ -621,7 +753,7 @@ class Sampler:
     def _drain_results(self) -> None:
         """把前向出来的结果一台一台处理掉：上一个网络决策成行，这一个留作待定，然后回动作。
         批位都满时停在这里；让批位满的那一台，动作压着不回，等腾出批位。"""
-        while self._results and self._filling is not None and self._stopping is None:
+        while self._results and self._filling is not None and not self._holding:
             host, action, log_prob, values = self._results.popleft()
             request = host.request
             if request is None or host.connection is None:
@@ -794,14 +926,35 @@ class Sampler:
         self._sealed_window.extend(self._window)
         self._window = self._sealed_window
 
-    # ---- 停下 ----
+    # ---- 停下和检查点 ----
+
+    @property
+    def _holding(self) -> bool:
+        """正在停下，或者为写检查点暂停着：不回动作、不开局、不发额度，只读宿主的消息来结清在途的动作。"""
+        return self._stopping is not None or self._pause is not None
 
     def _begin_stop(self, reason: str) -> None:
         """停发额度，不再回动作。之后只读宿主的消息来结清在途的动作。"""
         if self._stopping is None:
             self._stopping = reason
-            self._stop_deadline = time.monotonic() + self.settings.host_timeout
+            self._stop_started = time.monotonic()
+            self._stop_deadline = self._stop_started + self.settings.host_timeout
             self._results.clear()
+            if not self._checkpoint_requested:
+                # 为周期性检查点暂停着、还没让学习端写：不写那一份了，停下时写的就是它。
+                self._end_pause()
+
+    def _hosts_settled(self, deadline: float) -> bool:
+        """在途的动作都结清了：每台连着的宿主都停在等回答的地方，退出了的都凭账本结清了。过了 deadline 还没停稳的
+        宿主当作断了。没有发出去还没结算的额度时，没有宿主还能执行动作。"""
+        if not self.account.outstanding:
+            return True
+        busy = [host for host in self._hosts if host.connection is not None and not host.quiet]
+        if busy and time.monotonic() < deadline:
+            return False
+        for host in busy:
+            self._lose(host, "等不到它停稳")
+        return not any(host.opened and host.connection is None for host in self._hosts)
 
     def _check_stop(self) -> None:
         if self._stopping is None:
@@ -809,26 +962,84 @@ class Sampler:
                 self._begin_stop(RESULT_TARGET)
             else:
                 return
-        # 在途的动作结清：每台连着的宿主都停在等回答的地方。走到目标时额度已经全部结算，没有宿主还能执行动作。
-        if self.account.outstanding:
-            busy = [host for host in self._hosts if host.connection is not None and not host.quiet]
-            if busy and time.monotonic() < self._stop_deadline:
-                return
-            for host in busy:
-                self._lose(host, "停下时等不到它停稳")
-            if any(host.opened and host.connection is None for host in self._hosts):
-                return
+        # 走到目标时额度已经全部结算，没有宿主还能执行动作。
+        if not self._hosts_settled(self._stop_deadline):
+            return
         if self._forward is None:
             # 还没开打就要停：学习端没有可学的，也没有可写的。
             self._abort(self._stopping, "还没有开打")
         if self._learning is not None or self._queued is not None or self._learner_stopping:
             return
-        # 学习端把交给它的满批都学完了：让它写下权重文件。没攒满的那一批和各台宿主待定的那一行丢掉。
+        # 学习端把交给它的满批都学完了：让它写下检查点和权重文件。没攒满的那一批和各台宿主待定的那一行丢掉。
         self._discarded_decisions = (self._slots[self._filling].count if self._filling is not None else 0) + sum(
             host.pending is not None for host in self._hosts
         )
         self._learner_stopping = True
-        self._learner.send(("stop", {"directory": str(self.directory)}))
+        self._learner.send(("stop", {"directory": str(self.directory), "checkpoint": self._checkpoint_request()}))
+
+    def _training_seconds(self, now: float) -> float:
+        """累计训练时间：这个训练段开始时已有的，加这个训练段从开打到现在的。停着的时间不在里面。"""
+        return self.settings.start_training_seconds + now - self._started
+
+    def _checkpoint_due(self, now: float) -> bool:
+        return now - self._last_checkpoint >= self.settings.checkpoint_interval or self._training_seconds(now) >= self._next_milestone
+
+    def _check_pause(self) -> None:
+        """为写检查点暂停着：在途的动作都结清、学习端把交给它的满批都学完的那一刻，让学习端写。这一刻两边的状态
+        和在这个批的边界上正常停下时的一样；没攒满的那一批和各台宿主待定的那一行不进检查点，暂停完接着用。"""
+        if self._pause is None or self._checkpoint_requested or self._stopping is not None:
+            return
+        if not self._hosts_settled(self._pause + self.settings.host_timeout) or self._learning is not None or self._queued is not None:
+            return
+        self._checkpoint_requested = True
+        self._learner.send(("checkpoint", self._checkpoint_request()))
+
+    def _checkpoint_request(self) -> dict:
+        """让学习端写一份检查点：采样端这一刻的累计模拟步、累计训练时间、流名、训练种子的计数、按概率挑动作用的
+        随机数状态，和身份项。累计训练时间过了下一个里程碑的点，这一份就是里程碑检查点，否则是续训检查点。"""
+        now = time.monotonic()
+        seconds = self._training_seconds(now)
+        interval = self.settings.milestone_interval
+        kind = KIND_RESUME
+        if seconds >= self._next_milestone:
+            kind = KIND_MILESTONE
+            self._next_milestone = (seconds // interval + 1) * interval
+        self._last_checkpoint = now
+        self._sequence += 1
+        provenance = {
+            "kind": kind,
+            "segment": self.settings.segment,
+            "sequence": self._sequence,
+            "written_at": time.time(),
+            "forked_from": self._forked_from,
+        }
+        return {
+            "directory": str(self.checkpoints.directory),
+            "name": checkpoint_name(self._sequence, kind),
+            "pause": self.settings.checkpoint_write_pause,
+            "state": {
+                "simulation_steps": self.account.completed,
+                "training_seconds": seconds,
+                "stream": self.settings.stream,
+                "training_seed_count": self.seeds.count,
+                "action_generator": {"device": self.device.type, "state": bytes(self._generator.get_state().tolist())},
+            },
+            "identity": {**self._identity, "provenance": provenance},
+        }
+
+    def _on_checkpointed(self, name: str) -> None:
+        """学习端写完了一份周期性检查点：接着发额度、回动作。"""
+        self._checkpoints_written += 1
+        self._last_checkpoint_name = name
+        self._checkpoint_requested = False
+        self._end_pause()
+        if self._stopping is None and self._filling is not None:
+            self._resume()
+
+    def _end_pause(self) -> None:
+        if self._pause is not None:
+            self._totals.checkpoint_pause += time.monotonic() - self._pause
+            self._pause = None
 
     def _abort(self, result: str, detail: str) -> None:
         print(f"训练段中止（{result}）：{detail}", flush=True)
@@ -842,6 +1053,7 @@ class Sampler:
         elapsed = max(time.monotonic() - self._started, 1e-9)
         totals = self._totals
         steps = self.account.completed - self.settings.start_steps
+        stopped = time.monotonic()
         status = {
             "result": result,
             "detail": detail,
@@ -856,6 +1068,13 @@ class Sampler:
             "network_decisions": totals.decisions,
             "discarded_decisions": self._discarded_decisions,
             "seconds": elapsed,
+            "training_seconds": self.settings.start_training_seconds + elapsed,
+            "stop_seconds": None if self._stop_started is None else stopped - self._stop_started,
+            "checkpoints_written": self._checkpoints_written,
+            "last_checkpoint": self._last_checkpoint_name,
+            "checkpoint_pause_share": totals.checkpoint_pause / elapsed,
+            "forked_from": self._forked_from,
+            "settings_changed": self._settings_changed,
             "steps_per_second": steps / elapsed,
             "runs_finished": totals.runs_finished,
             "runs_by_end": totals.runs_by_end,
@@ -930,11 +1149,18 @@ def main(argv: list[str] | None = None) -> int:
     arguments = parser.parse_args(argv)
     config = json.loads(Path(arguments.config).read_text(encoding="utf-8"))
     torch.set_num_threads(1)
+    checkpoints = config["checkpoints"]
     sampler = Sampler(
         SamplerSettings(**config["sampler"]),
         LearnerSettings(**config["learner"]),
         Path(config["directory"]),
         Path(config["socket_directory"]),
+        CheckpointPlan(
+            Path(checkpoints["directory"]),
+            None if checkpoints["start"] is None else Path(checkpoints["start"]),
+            checkpoints["fork"],
+            checkpoints["environment"],
+        ),
     )
     status = sampler.run()
     return 0 if status["result"] in (RESULT_TARGET, RESULT_STOPPED) else 1

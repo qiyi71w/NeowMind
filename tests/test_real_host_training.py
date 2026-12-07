@@ -16,6 +16,7 @@ from pathlib import Path
 import pytest
 import torch
 
+from neowmind.checkpoint import list_checkpoints, read_checkpoint
 from neowmind.step_account import LedgerError, LedgerState, StepAccount, read_ledger
 from neowmind.training_seeds import training_ascension, training_seed
 
@@ -236,3 +237,84 @@ def test_real_runs_that_hit_the_step_limit_are_counted_and_still_learned_from(tm
     assert record["step_limit_runs"] == len(capped) > 0
     assert all(summary["steps"] == 25 for summary in capped)
     assert record["batches_learned"] >= 1
+
+
+def test_a_real_host_killed_between_checkpoints_keeps_its_steps_and_training_goes_on_after_a_stop(tmp_path):
+    out = tmp_path / "out"
+    first = out / "segment-0001"
+    # 每份检查点都当里程碑留着，好看出被杀的那一台落在哪两份之间。
+    intervals = ("--checkpoint-interval-seconds", "0.5", "--milestone-interval-seconds", "0.001")
+    process = subprocess.Popen(command(out, 16_000, "--no-compile", *intervals), cwd=REPO_ROOT)
+    try:
+        while not list_checkpoints(out / "checkpoints"):
+            assert process.poll() is None, "训练程序先退出了"
+            time.sleep(0.05)
+        path, book = kill_a_host(process, in_flight=False)
+    finally:
+        code = finish(process)
+    record = json.loads((first / "segment.json").read_text())
+
+    assert code == 0
+    assert (record["result"], record["simulation_steps"], record["host_crashes"]) == ("target_reached", 16_000, 1)
+    saved = [read_checkpoint(checkpoint) for _, _, checkpoint in list_checkpoints(out / "checkpoints")]
+    times = [checkpoint["identity"]["provenance"]["written_at"] for checkpoint in saved]
+    assert times[0] < path.stat().st_mtime < times[-1]
+    # 对得上账：被杀的那次启动完成的步留在之后的检查点里。
+    assert ledgers(first)[path.name] == book
+    assert saved[-1]["state"]["simulation_steps"] == sum(ledger.completed for ledger in ledgers(first).values()) == 16_000
+    assert saved[-1]["state"]["action_generator"]["device"] == "cuda"
+
+    # 停下之后再启动：从停下时的那份检查点接着训。
+    code = subprocess.run(command(out, 22_000, "--no-compile"), cwd=REPO_ROOT, timeout=900).returncode
+    second = out / "segment-0002"
+    resumed = json.loads((second / "segment.json").read_text())
+
+    assert code == 0
+    assert resumed["started_from"]["checkpoint"] == record["last_checkpoint"]
+    assert (resumed["result"], resumed["simulation_steps"], resumed["segment_steps"]) == ("target_reached", 22_000, 6_000)
+    assert sum(ledger.completed for ledger in ledgers(second).values()) == 6_000
+    summaries = lines(second / "summaries.jsonl")
+    assert min(summary["seed_index"] for summary in summaries) >= record["training_seed_count"]
+    assert {summary["segment"] for summary in summaries} == {2}
+    assert resumed["training_seconds"] == pytest.approx(saved[-1]["state"]["training_seconds"] + resumed["seconds"])
+    assert not (out / "interruptions.jsonl").exists()
+
+
+def test_a_real_step_left_in_flight_sends_training_back_to_the_last_checkpoint(tmp_path):
+    out = tmp_path / "out"
+    process = subprocess.Popen(command(out, 10**9, "--no-compile", "--checkpoint-interval-seconds", "0.5"), cwd=REPO_ROOT)
+    try:
+        while not list_checkpoints(out / "checkpoints"):
+            assert process.poll() is None, "训练程序先退出了"
+            time.sleep(0.05)
+        kill_a_host(process, in_flight=True)
+    finally:
+        code = finish(process)
+    broken = json.loads((out / "segment-0001" / "segment.json").read_text())
+
+    assert code == 3 and broken["result"] == "ambiguous_step"
+    # 没有写新的检查点：最新的一份是中止之前写的。
+    sequence, _, path = list_checkpoints(out / "checkpoints")[-1]
+    state = read_checkpoint(path)["state"]
+    assert (broken["last_checkpoint"], broken["checkpoints_written"]) == (path.name, sequence)
+    assert state["simulation_steps"] < broken["simulation_steps"] and state["training_seed_count"] <= broken["training_seed_count"]
+
+    target = state["simulation_steps"] + 6_000
+    code = subprocess.run(command(out, target, "--no-compile"), cwd=REPO_ROOT, timeout=900).returncode
+    resumed = json.loads((out / "segment-0002" / "segment.json").read_text())
+
+    assert code == 0
+    # 累计模拟步、训练种子的计数、累计训练时间一起回到那份检查点；之后发过的训练种子再发一次。
+    start = resumed["settings"]["sampler"]
+    assert resumed["started_from"]["checkpoint"] == path.name
+    assert (start["start_steps"], start["start_seed_count"], start["start_training_seconds"]) == (
+        state["simulation_steps"],
+        state["training_seed_count"],
+        state["training_seconds"],
+    )
+    assert (resumed["result"], resumed["simulation_steps"]) == ("target_reached", target)
+    summaries = lines(out / "segment-0002" / "summaries.jsonl")
+    assert min(summary["seed_index"] for summary in summaries) == state["training_seed_count"]
+    (entry,) = lines(out / "interruptions.jsonl")
+    assert (entry["segment"], entry["result"], entry["resumed_from"]) == (1, "ambiguous_step", path.name)
+    assert entry["lost_simulation_steps"] == broken["simulation_steps"] - state["simulation_steps"]

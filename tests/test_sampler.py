@@ -20,12 +20,13 @@ import torch
 
 import fake_host
 from neowmind.batch_slots import BatchSlot
+from neowmind.checkpoint import write_checkpoint
 from neowmind.host_protocol import EndReason
 from neowmind.learner import LearnerSettings
 from neowmind.learner_process import weights_message
 from neowmind.network_inputs import build_static_inputs
 from neowmind.policy_network import PolicyNetwork
-from neowmind.sampler import Sampler, SamplerSettings, launch_id, ledger_name
+from neowmind.sampler import CheckpointPlan, Sampler, SamplerSettings, launch_id, ledger_name
 from neowmind.step_account import LedgerState, write_ledger
 
 WAIT = 20.0  # 等一条该来的消息最多等这么久
@@ -106,12 +107,15 @@ class Host:
 
 
 class Bench:
-    def __init__(self, directory: Path, *, hosts: int, batch: int, target: int = 10**6, gather_wait: float = 0.05) -> None:
+    def __init__(
+        self, directory: Path, *, hosts: int, batch: int, target: int = 10**6, gather_wait: float = 0.05, start: Path | None = None, **settings
+    ) -> None:
         self.directory = directory
         (directory / "ledgers").mkdir(parents=True)
+        (directory / "checkpoints").mkdir()
         # Unix 域套接字的路径有长度上限：不放在测试的临时目录下。
         self.sockets = Path(tempfile.mkdtemp(prefix="nm-"))
-        settings = SamplerSettings(
+        sampler_settings = SamplerSettings(
             stream="bench",
             segment=1,
             target_steps=target,
@@ -122,8 +126,10 @@ class Bench:
             compiled=False,
             fp16=False,
             host_timeout=1.0,
+            **settings,
         )
-        self.sampler = Sampler(settings, LearnerSettings(batch_decisions=batch), directory, self.sockets)
+        plan = CheckpointPlan(directory / "checkpoints", start)
+        self.sampler = Sampler(sampler_settings, LearnerSettings(batch_decisions=batch), directory, self.sockets, plan)
         self.status: dict | None = None
         self.error: BaseException | None = None
         self.thread = threading.Thread(target=self._run, daemon=True)
@@ -225,7 +231,7 @@ class Bench:
                 if kind == "learn":
                     self.learned(message)
                 elif kind == "stop":
-                    self.learner.send(("stopped", {}))
+                    self.learner.send(("stopped", {"checkpoint": message["checkpoint"]["name"]}))
             if self.master.poll(0.01):
                 message = self.master.recv()
                 if message[0] == "kill":
@@ -235,6 +241,8 @@ class Bench:
         raise AssertionError("采样端没有收场")
 
     def close(self) -> None:
+        if self.thread is None:
+            return
         # 主控和学习端的连接一断采样端就收场；宿主的连接等它收场之后再关，免得它这时还在给宿主发东西。
         for connection in (self.master, self.learner):
             connection.close()
@@ -244,7 +252,9 @@ class Bench:
         for slot in self.slots:
             slot.close()
         shutil.rmtree(self.sockets, ignore_errors=True)
-        assert not self.thread.is_alive(), "采样端没有退出"
+        alive = self.thread.is_alive()
+        self.thread = None
+        assert not alive, "采样端没有退出"
         if self.error is not None:
             raise self.error
 
@@ -485,3 +495,160 @@ def test_a_host_lost_while_stopping_takes_only_an_unfinished_run_out_of_the_wait
     else:
         # 没打完的局的行去掉了，那一批不满，停下时丢掉：学习端接着收到的是停下。
         assert table.receive(table.learner)[0] == "stop"
+
+
+# ---------------------------------------------------------------------------
+# 检查点：什么时候让学习端写，写进去的是哪一刻的数，接着训时核对什么
+# ---------------------------------------------------------------------------
+
+
+def paused_for_a_checkpoint(table: Bench) -> tuple[Host, Host]:
+    """走到学完第一批、该写检查点的那一刻：first 和 other 各有一步发了动作还没走完。"""
+    first, other = table.open(2)
+    for _ in range(3):
+        first.decide()
+    learning = table.handed_over()
+    other.decide()
+    table.learned(learning)
+    return first, other
+
+
+def write_out(request: dict, change=None) -> Path:
+    """把采样端让学习端写的那份检查点写成文件。学习端自己的那几项这里的测试用不到，不放。"""
+    state = dict(request["state"])
+    generator = state["action_generator"]
+    state["action_generator"] = {"device": generator["device"], "state": torch.frombuffer(bytearray(generator["state"]), dtype=torch.uint8)}
+    identity = copy.deepcopy(request["identity"])
+    if change is not None:
+        change(identity)
+    write_checkpoint(Path(request["directory"]), request["name"], {"state": state, "identity": identity})
+    return Path(request["directory"]) / request["name"]
+
+
+def first_checkpoint(table: Bench) -> dict:
+    """一份周期性检查点的内容：两台宿主各走到一半时取的。取完这张台子就收掉，一个进程里只放得下一个采样端的批位。"""
+    first, other = paused_for_a_checkpoint(table)
+    first.ask()
+    other.ask()
+    kind, request = table.receive(table.learner)
+    assert kind == "checkpoint"
+    table.close()
+    return request
+
+
+def test_a_periodic_checkpoint_waits_for_steps_in_flight_and_leaves_the_runs_going(bench):
+    table = bench(hosts=2, batch=2, checkpoint_interval=0.01)
+    first, other = paused_for_a_checkpoint(table)
+
+    # 两台宿主的动作都还在途：这时不取检查点。
+    assert not table.learner.poll(SILENCE)
+    first.ask()
+    other.ask()
+
+    kind, request = table.receive(table.learner)
+    assert kind == "checkpoint"
+    # 取的是在途的动作都结清的那一刻：first 完成 3 步、other 完成 1 步，各开了一局。
+    state = request["state"]
+    assert (state["simulation_steps"], state["training_seed_count"], state["stream"]) == (4, 2, "bench")
+    assert request["identity"]["provenance"]["sequence"] == 1 and request["name"] == "checkpoint-000001-resume.pt"
+    # 学习端写的时候，采样端不回动作。
+    assert first.silent() and other.silent()
+
+    table.learner.send(("checkpointed", {"name": request["name"], "seconds": 0.0}))
+    # 写完接着发：两台都接着打手上的那一局，没有重新开局。
+    first.answered()
+    other.answered()
+
+
+def test_stopping_with_a_full_batch_waiting_learns_it_before_the_checkpoint_is_written(bench):
+    table = bench(hosts=2, batch=2)
+    first, idle = table.open(2)
+    for _ in range(3):
+        first.decide()
+    learning = table.handed_over()
+    first.decide()
+    first.ask()
+    table.caught_up()
+    # 第二个批位满了，学习端还在学上一批。这时停下。
+    table.master.send(("stop",))
+    idle.ask()
+    table.learned(learning)
+
+    waiting = table.handed_over()
+    assert [row.host for row in table.rows(waiting)] == [first.slot, first.slot]
+    table.learned(waiting)
+    kind, message = table.receive(table.learner)
+    assert kind == "stop"
+    # 检查点里的累计模拟步是全部结清之后的；没攒满的只有 first 待定的那一行，丢掉。
+    assert message["checkpoint"]["state"]["simulation_steps"] == 4
+    table.learner.send(("stopped", {"checkpoint": message["checkpoint"]["name"]}))
+    record = table.verdict()[1]
+    assert (record["result"], record["batches_learned"], record["discarded_decisions"]) == ("stopped", 2, 1)
+    assert record["last_checkpoint"] == "checkpoint-000001-resume.pt"
+
+
+def test_a_step_that_cannot_be_settled_ends_the_segment_without_a_new_checkpoint(bench):
+    table = bench(hosts=2, batch=2, checkpoint_interval=0.01)
+    first, other = paused_for_a_checkpoint(table)
+    # 采样端在等在途的动作结清。other 的那一步登记了在途、没有记下完成，进程就退出了。
+    write_ledger(other.ledger, LedgerState(True, 1, launch_id(other.slot, 1), other.run_id, 1, 2, 17, 2, 1))
+    first.ask()
+
+    table.exited(other)
+
+    verdict = table.verdict()
+    assert verdict[0] == "finished" and (verdict[1]["result"], verdict[1]["checkpoints_written"]) == ("ambiguous_step", 0)
+    assert table.receive(table.learner) == ("abort", None)
+
+
+def test_resuming_takes_the_counts_and_the_sequence_on_from_the_checkpoint(bench):
+    request = first_checkpoint(bench(hosts=2, batch=2, checkpoint_interval=0.01))
+    path = write_out(request)
+
+    table = bench(hosts=2, batch=2, start=path, start_steps=4, start_seed_count=2, checkpoint_interval=0.01)
+    hosts = [Host(table, slot) for slot in range(2)]
+    kind, start = table.receive(table.learner)
+    assert kind == "init" and start["resume"] == str(path)
+    table.learner.send(("weights", {"version": 0}))
+    table.learner.send_bytes(weights_message(PolicyNetwork(start["network_size"], build_static_inputs(start["vocabulary"], start["content_table"]))))
+    for host in hosts:
+        host.started()
+    # 训练种子的计数从检查点里的数接着发；累计模拟步从检查点里的数接着算。
+    assert sorted(host.run_id for host in hosts) == [2, 3]
+    table.hosts = hosts
+    record = table.stop()
+    assert (record["simulation_steps"], record["training_seed_count"], record["last_checkpoint"]) == (4, 4, "checkpoint-000002-resume.pt")
+    assert record["settings_changed"] == {}
+
+
+@pytest.mark.parametrize("key", ["vocabulary_sha256", "content_columns_sha256"])
+def test_a_checkpoint_for_other_content_is_not_loaded(bench, key):
+    request = first_checkpoint(bench(hosts=2, batch=2, checkpoint_interval=0.01))
+    path = write_out(request, lambda identity: identity["content"].update({key: "00" * 32}))
+
+    table = bench(hosts=2, batch=2, start=path, start_steps=4, start_seed_count=2)
+    Host(table, 0)
+
+    verdict = table.verdict()
+    assert verdict[0] == "finished" and verdict[1]["result"] == "checkpoint_refused" and key in verdict[1]["detail"]
+    # 学习端没有收到开工消息：检查点没有被加载。
+    assert table.receive(table.learner) == ("abort", None)
+
+
+@pytest.mark.parametrize("formal", [True, False])
+def test_a_frame_limit_that_differs_from_the_checkpoint_stops_formal_training_and_is_recorded_in_a_trial(bench, formal):
+    request = first_checkpoint(bench(hosts=2, batch=2, checkpoint_interval=0.01))
+    # 检查点是在实体记录条数上限 192 的宿主上写的，这次握手的宿主是 8。
+    path = write_out(request, lambda identity: identity["written"]["fixing_list"].update(entity_limit=192))
+
+    table = bench(hosts=2, batch=2, start=path, start_steps=4, start_seed_count=2, formal=formal)
+    table.hosts = [Host(table, 0)]
+
+    if formal:
+        verdict = table.verdict()
+        assert verdict[0] == "finished" and verdict[1]["result"] == "checkpoint_refused" and "entity_limit" in verdict[1]["detail"]
+        assert table.receive(table.learner) == ("abort", None)
+    else:
+        assert table.receive(table.learner)[0] == "init"
+        record = table.stop()
+        assert record["settings_changed"] == {"fixing_list.entity_limit": [192, fake_host.ENTITY_LIMIT]}

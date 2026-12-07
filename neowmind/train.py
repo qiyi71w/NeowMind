@@ -1,17 +1,21 @@
-"""主控：一条命令起采样端、学习端和一组无界面宿主，从零训练一个训练段，累计模拟步走到目标或者收到停下的命令时停下。
+"""主控：一条命令起采样端、学习端和一组无界面宿主，训练一个训练段，累计模拟步走到目标或者收到停下的命令时停下。
 
     uv run python -m neowmind.train --host <neowmind-host> --out <目录> --stream <流名> --target-steps <目标>
 
-主控只管进程：起、停、认定宿主退出、在采样端结清之后重启那一台。计步、批位和权重都不经过它。
-进程结构和停下的顺序写在 docs/training-design.md 的"训练程序的进程""停下"两节。
+输出目录里已经有检查点时，从最新的一份接着训；没有时从零起。--fork-from 从另一条运行的检查点分出这一次运行。
+
+主控只管进程：定这个训练段从哪里起，起、停、认定宿主退出、在采样端结清之后重启那一台。计步、批位和权重都不经过它。
+进程结构、停下的顺序和检查点写在 docs/training-design.md 的"训练程序的进程""停下""检查点"几节。
 """
 
 from __future__ import annotations
 
 import argparse
 import ctypes
+import importlib.metadata
 import json
 import os
+import re
 import selectors
 import shutil
 import signal
@@ -20,12 +24,36 @@ import subprocess
 import sys
 import tempfile
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
+from datetime import datetime, timezone
 from multiprocessing.connection import Client, Connection
 from pathlib import Path
 
+import torch
+
+from neowmind.checkpoint import (
+    CheckpointError,
+    CheckpointRefused,
+    check_start,
+    clear_partial,
+    latest_checkpoint,
+    list_checkpoints,
+    read_checkpoint,
+    settings_changes,
+)
 from neowmind.learner import LearnerSettings
-from neowmind.sampler import RESULT_AMBIGUOUS, RESULT_ERROR, RESULT_STOPPED, RESULT_TARGET, SamplerSettings, ledger_name
+from neowmind.sampler import (
+    RESULT_AMBIGUOUS,
+    RESULT_ERROR,
+    RESULT_REFUSED,
+    RESULT_STOPPED,
+    RESULT_TARGET,
+    SamplerSettings,
+    fixing_list,
+    ledger_name,
+    method_settings,
+)
+from neowmind.step_account import LedgerError, read_ledger
 
 REPOSITORY = Path(__file__).resolve().parents[1]
 # 退出码：正常停下（走到目标或收到停下的命令）是 0；留下没法认定的在途动作是 3，这个训练段不产生新的训练状态。
@@ -40,6 +68,10 @@ RESTART_WINDOW = 60.0
 RESTART_LIMIT = 5
 SHUTDOWN_WAIT = 60.0
 _PR_SET_PDEATHSIG = 1
+# 一遍的输出目录里：各训练段的目录、检查点的目录、意外中断的记录。
+CHECKPOINTS_DIRECTORY = "checkpoints"
+INTERRUPTIONS_FILE = "interruptions.jsonl"
+_SEGMENT = re.compile(r"segment-(\d{4})")
 
 
 def physical_cores(available: set[int]) -> list[set[int]]:
@@ -122,18 +154,142 @@ def read_machine_state(gpu: bool) -> dict[str, float]:
     return readings
 
 
+def read_environment(gpu: bool) -> dict:
+    """写进检查点和训练段记录的环境各项：启动用的 commit、工作区有没有没提交的改动、torch 和 triton 的版本、显卡驱动的版本。
+    读不到的项是 None。"""
+
+    def output(*command: str) -> str | None:
+        try:
+            return subprocess.run(command, capture_output=True, text=True, timeout=10, check=True).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            return None
+
+    dirty = output("git", "-C", str(REPOSITORY), "status", "--porcelain")
+    try:
+        triton = importlib.metadata.version("triton")
+    except importlib.metadata.PackageNotFoundError:
+        triton = None
+    driver = output("nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader") if gpu and shutil.which("nvidia-smi") else None
+    return {
+        "commit": output("git", "-C", str(REPOSITORY), "rev-parse", "HEAD"),
+        "commit_dirty": None if dirty is None else bool(dirty),
+        "torch": torch.__version__,
+        "triton": triton,
+        "gpu_driver": driver.splitlines()[0] if driver else None,
+    }
+
+
+@dataclass(frozen=True)
+class _Start:
+    """这个训练段从哪里起。"""
+
+    segment: int  # 训练段序号：输出目录里已有的最大序号加 1
+    checkpoint: Path | None = None  # 从哪份检查点起；None 是从零起
+    fork: bool = False
+    simulation_steps: int = 0
+    training_seed_count: int = 0
+    training_seconds: float = 0.0
+    started_from: dict | None = None  # 进训练段记录的那几项
+    interruption: dict | None = None  # 上一个训练段是意外中断的：要记的那一笔
+
+
+def plan_start(out: Path, settings: SamplerSettings, learner_settings: LearnerSettings, fork_from: Path | None) -> _Start:
+    """看输出目录里有什么，定这个训练段从哪里起。检查点和当前的配置对不上时抛 CheckpointRefused；这里什么都不写。"""
+    checkpoints = out / CHECKPOINTS_DIRECTORY
+    segments = sorted(int(match.group(1)) for path in out.iterdir() if (match := _SEGMENT.fullmatch(path.name))) if out.is_dir() else []
+    segment = segments[-1] + 1 if segments else 1
+    fork = fork_from is not None
+    if fork:
+        if settings.formal:
+            raise CheckpointRefused("正式训练的每一遍都从零起，不从检查点分出")
+        if segments or list_checkpoints(checkpoints):
+            raise CheckpointRefused("分出的运行要写进自己的目录：输出目录里已经有训练段或检查点")
+        source = fork_from
+    else:
+        source = latest_checkpoint(checkpoints)
+    saved = None if source is None else read_checkpoint(source)
+    interruption = _interruption(out, segments[-1], saved, source) if segments else None
+    if saved is None:
+        return _Start(segment, interruption=interruption)
+    check_start(saved, stream=settings.stream, method=settings.method, network_size=settings.network_size, device=settings.device, fork=fork)
+    state, provenance = saved["state"], saved["identity"]["provenance"]
+    if state["simulation_steps"] >= settings.target_steps:
+        raise CheckpointRefused(f"检查点的累计模拟步已经是 {state['simulation_steps']}，不小于目标 {settings.target_steps}")
+    current = {"fixing_list": fixing_list(settings), "method_settings": method_settings(settings, learner_settings)}
+    changes = settings_changes(saved["identity"]["written"], current, partial=True)
+    if changes and settings.formal:
+        changed = "；".join(f"{key} 从 {before!r} 变成 {now!r}" for key, (before, now) in changes.items())
+        raise CheckpointRefused(f"正式训练里定数清单各数和取法各数要和检查点里记下的一样：{changed}")
+    started_from = {
+        "checkpoint": source.name,
+        "fork": fork,
+        "stream": state["stream"],
+        "sequence": provenance["sequence"],
+        "kind": provenance["kind"],
+        "simulation_steps": state["simulation_steps"],
+        "training_seed_count": state["training_seed_count"],
+        "training_seconds": state["training_seconds"],
+    }
+    return _Start(
+        segment,
+        source,
+        fork,
+        state["simulation_steps"],
+        # 分出的运行换了流名，训练种子的计数从 0 起；其余接着检查点里的。
+        0 if fork else state["training_seed_count"],
+        state["training_seconds"],
+        started_from,
+        interruption,
+    )
+
+
+def _interruption(out: Path, segment: int, saved: dict | None, source: Path | None) -> dict | None:
+    """上一个训练段不是正常停下的：给出要记进意外中断记录的那一笔；正常停下的返回 None。
+
+    丢掉的时长是墙钟时间：从要接着训的那份检查点写下的时刻（它比那个训练段开始得早、或者没有检查点时，从那个训练段
+    开始的时刻）到那个训练段的文件最后一次改动。丢掉的模拟步只算确认完成了的：那个训练段收场时记的累计模拟步，没有
+    收场的记录时按各台宿主的计步账本合计。
+    """
+    directory = out / f"segment-{segment:04d}"
+    try:
+        record = json.loads((directory / "segment.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        record = {}
+    result = record.get("result")
+    if result in (RESULT_TARGET, RESULT_STOPPED, RESULT_REFUSED):
+        return None
+    ledgers = sorted((directory / "ledgers").glob("*.ledger"))
+    files = [directory / name for name in ("segment.json", "batches.jsonl", "summaries.jsonl")] + ledgers + list((directory / "logs").glob("*"))
+    last = max((path.stat().st_mtime for path in files if path.exists()), default=None)
+    since = max(saved["identity"]["provenance"]["written_at"] if saved else 0.0, record.get("started_at", 0.0))
+    known = record.get("simulation_steps")
+    if known is None:
+        known = (record.get("started_from") or {}).get("simulation_steps", 0)
+        for path in ledgers:
+            try:
+                known += read_ledger(path).completed
+            except LedgerError:
+                pass
+    return {
+        "segment": segment,
+        "result": result,
+        "detected_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "resumed_from": None if source is None else source.name,
+        "lost_seconds": None if last is None or not since else max(0.0, last - since),
+        "lost_simulation_steps": max(0, known - (saved["state"]["simulation_steps"] if saved else 0)),
+    }
+
+
 class Master:
     def __init__(self, arguments: argparse.Namespace) -> None:
+        """定下这个训练段从哪里起，建它的目录。检查点和当前的配置对不上时抛 CheckpointRefused，这时什么都还没建。"""
         self.arguments = arguments
-        self.directory = Path(arguments.out) / f"segment-{arguments.segment:04d}"
-        self.directory.mkdir(parents=True)
-        for name in ("ledgers", "records", "states", "logs"):
-            (self.directory / name).mkdir()
-        self.sockets = Path(tempfile.mkdtemp(prefix="neowmind-"))
-        self.sampler_settings = SamplerSettings(
+        out = Path(arguments.out)
+        settings = SamplerSettings(
             stream=arguments.stream,
-            segment=arguments.segment,
+            segment=1,
             target_steps=arguments.target_steps,
+            formal=arguments.formal,
             hosts=arguments.hosts,
             gather_wait=arguments.gather_wait_us / 1e6,
             quota_chunk=arguments.quota_chunk,
@@ -144,8 +300,46 @@ class Master:
             compiled=not arguments.no_compile,
             fp16=not arguments.no_fp16,
             learner_delay=arguments.learner_delay_seconds,
+            checkpoint_interval=arguments.checkpoint_interval_seconds,
+            milestone_interval=arguments.milestone_interval_seconds,
+            checkpoint_write_pause=arguments.checkpoint_write_pause_seconds,
         )
         self.learner_settings = LearnerSettings(batch_decisions=arguments.batch_decisions)
+        fork_from = None if arguments.fork_from is None else Path(arguments.fork_from)
+        self.start = start = plan_start(out, settings, self.learner_settings, fork_from)
+        self.sampler_settings = replace(
+            settings,
+            segment=start.segment,
+            start_steps=start.simulation_steps,
+            start_seed_count=start.training_seed_count,
+            start_training_seconds=start.training_seconds,
+        )
+        self.environment = read_environment(settings.device != "cpu")
+        self.checkpoints = out / CHECKPOINTS_DIRECTORY
+        self.checkpoints.mkdir(parents=True, exist_ok=True)
+        clear_partial(self.checkpoints)
+        self.directory = out / f"segment-{start.segment:04d}"
+        self.directory.mkdir()
+        for name in ("ledgers", "records", "states", "logs"):
+            (self.directory / name).mkdir()
+        if start.interruption is not None:
+            # 意外中断的次数和丢掉的时长记在检查点之外：存在检查点里，回退时会跟着一起退回去。
+            with open(out / INTERRUPTIONS_FILE, "a", encoding="utf-8") as file:
+                file.write(json.dumps(start.interruption, sort_keys=True) + "\n")
+        # 训练段一开始就留下它从哪里起；收场时补全。没有收场的训练段，记录里的 result 一直是空的。
+        self.opening = {
+            "result": None,
+            "detail": None,
+            "stream": settings.stream,
+            "segment": start.segment,
+            "started_at": time.time(),
+            "started_from": start.started_from,
+            "formal": settings.formal,
+            "commit": self.environment["commit"],
+            "commit_dirty": self.environment["commit_dirty"],
+        }
+        self._write_json(self.opening)
+        self.sockets = Path(tempfile.mkdtemp(prefix="neowmind-"))
         cores = physical_cores(os.sched_getaffinity(0))
         pin = len(cores) >= MINIMUM_PHYSICAL_CORES_FOR_PINNING
         self.sampler_cores = cores[0] if pin else None
@@ -161,6 +355,9 @@ class Master:
         self.stop_sent = False
         self.status: dict | None = None
         self.failure: str | None = None
+
+    def _write_json(self, record: dict) -> None:
+        (self.directory / "segment.json").write_text(json.dumps(record, indent=2, sort_keys=True, ensure_ascii=False) + "\n", encoding="utf-8")
 
     def run(self) -> int:
         wake_read, wake_write = socket.socketpair()
@@ -192,6 +389,7 @@ class Master:
         if self.host_cores is not None:
             os.sched_setaffinity(0, self.host_cores)
         # 给采样端的设置放在临时目录里：里面有本机路径，不进训练段的记录。
+        start = self.start
         config = self.sockets / "config.json"
         config.write_text(
             json.dumps(
@@ -200,6 +398,12 @@ class Master:
                     "socket_directory": str(self.sockets),
                     "sampler": asdict(self.sampler_settings),
                     "learner": asdict(self.learner_settings),
+                    "checkpoints": {
+                        "directory": str(self.checkpoints),
+                        "start": None if start.checkpoint is None else str(start.checkpoint.resolve()),
+                        "fork": start.fork,
+                        "environment": self.environment,
+                    },
                 }
             ),
             encoding="utf-8",
@@ -361,6 +565,7 @@ class Master:
         if self.failure is not None:
             status = {**status, "result": RESULT_ERROR, "detail": self.failure}
         record = {
+            **self.opening,
             **status,
             "settings": {"sampler": asdict(self.sampler_settings), "learner": asdict(self.learner_settings)},
             "hosts": len(self.hosts),
@@ -368,7 +573,7 @@ class Master:
             "host_exit_codes": {str(host.slot): host.exit_codes for host in self.hosts if host.exit_codes},
             "machine": self.telemetry.summary() if self.telemetry.samples else None,
         }
-        (self.directory / "segment.json").write_text(json.dumps(record, indent=2, sort_keys=True, ensure_ascii=False) + "\n", encoding="utf-8")
+        self._write_json(record)
         print(json.dumps({key: record.get(key) for key in ("result", "detail", "simulation_steps", "batches_learned", "steps_per_second")}, ensure_ascii=False))
         if status["result"] in (RESULT_TARGET, RESULT_STOPPED):
             return EXIT_OK
@@ -377,12 +582,15 @@ class Master:
 
 def main(argv: list[str] | None = None) -> int:
     defaults = SamplerSettings(stream="", segment=1, target_steps=0)
-    parser = argparse.ArgumentParser(description="起主控、采样端、学习端和一组无界面宿主，用对照组做法从零训练一个训练段")
+    parser = argparse.ArgumentParser(
+        description="起主控、采样端、学习端和一组无界面宿主，用对照组做法训练一个训练段；输出目录里有检查点时从最新的一份接着训"
+    )
     parser.add_argument("--host", required=True, help="宿主的可执行文件")
-    parser.add_argument("--out", required=True, help="这一遍的输出目录；这个训练段写在它下面的 segment-<序号> 里")
+    parser.add_argument("--out", required=True, help="这一遍的输出目录；训练段写在它下面的 segment-<序号> 里，检查点写在 checkpoints 里")
     parser.add_argument("--stream", required=True, help="这一遍的流名：训练种子、网络初始化和各处随机数的起点都由它定")
     parser.add_argument("--target-steps", type=int, required=True, help="累计模拟步走到这里停下")
-    parser.add_argument("--segment", type=int, default=1, help="训练段序号")
+    parser.add_argument("--formal", action="store_true", help="正式训练；不给是试跑")
+    parser.add_argument("--fork-from", help="只给试跑：从另一条运行的这份检查点分出这一次运行，要用新的流名和空的输出目录")
     parser.add_argument("--hosts", type=int, default=defaults.hosts)
     parser.add_argument("--gather-wait-us", type=float, default=defaults.gather_wait * 1e6, help="攒批等待，微秒")
     parser.add_argument("--network", default=defaults.network_size, help="网络档位")
@@ -394,10 +602,24 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-fp16", action="store_true")
     parser.add_argument("--batch-decisions", type=int, default=LearnerSettings().batch_decisions, help="只给验收和测试：一批的网络决策数")
     parser.add_argument("--learner-delay-seconds", type=float, default=0.0, help="只给验收和测试：学习端每学完一批多睡这么久")
+    parser.add_argument(
+        "--checkpoint-interval-seconds", type=float, default=defaults.checkpoint_interval, help="只给验收和测试：隔多久写一份续训检查点"
+    )
+    parser.add_argument(
+        "--milestone-interval-seconds", type=float, default=defaults.milestone_interval, help="只给验收和测试：累计训练时间每过多久留一份里程碑检查点"
+    )
+    parser.add_argument("--checkpoint-write-pause-seconds", type=float, default=0.0, help="只给验收和测试：检查点写到一半时停这么久")
     arguments = parser.parse_args(argv)
-    if arguments.segment < 1 or arguments.target_steps < 1 or arguments.hosts < 1:
-        parser.error("--segment、--target-steps 和 --hosts 都要是正数")
-    return Master(arguments).run()
+    if arguments.target_steps < 1 or arguments.hosts < 1:
+        parser.error("--target-steps 和 --hosts 都要是正数")
+    if arguments.checkpoint_interval_seconds <= 0 or arguments.milestone_interval_seconds <= 0:
+        parser.error("写检查点的两个间隔都要是正数")
+    try:
+        master = Master(arguments)
+    except (CheckpointRefused, CheckpointError) as error:
+        print(f"拒绝启动：{error}", file=sys.stderr)
+        return EXIT_ERROR
+    return master.run()
 
 
 if __name__ == "__main__":
