@@ -1141,10 +1141,13 @@ internal sealed class RunSession : IPlayerAtScreens
 
         // 游戏同步地问这一次，没法让它等着：停下之后抛出去，由领奖励的那一层接住，不选任何一项。
         // 选的是不结束这次领取的替代选项（重抽）时，游戏做完它会在同一次领取里再问一次：选择器重新登记上，领完这一项时撤掉。
+        // 游戏每次问的都是点开时生成的那一份替代选项；重抽之后界面摆的是游戏重抽时另生成的一份（不再有重抽），给模型的是界面摆的这一份。
+        // 界面报的是摆出的第几项，游戏按这个位置取它交给选择器的那一份里的对象（CardReward.OnSelect）：选中的同样按位置交回。
         public CardRewardSelection GetSelectedCardReward(IReadOnlyList<CardCreationResult> options, IReadOnlyList<CardRewardAlternative> alternatives)
         {
             session.EndCardRewardScope();
-            session.Encode(p => session._encoder.EncodeCardReward(p, session._run, session._me, options, alternatives));
+            IReadOnlyList<CardRewardAlternative> shown = ShownCardRewardAlternatives.For(options);
+            session.Encode(p => session._encoder.EncodeCardReward(p, session._run, session._me, options, shown));
             Binding binding = session.Decide(session._point);
             if (session.Stopped)
             {

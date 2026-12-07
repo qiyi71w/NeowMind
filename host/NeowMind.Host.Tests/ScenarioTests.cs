@@ -127,6 +127,34 @@ public class ScenarioTests
     }
 
     [Fact]
+    public void 带Driftwood的选牌奖励一次领取只重抽一次_重抽之后只剩选牌和跳过_选牌跳过照常生效()
+    {
+        JsonObject facts = Check("driftwood-reroll");
+
+        foreach (string label in (string[])["pick", "skip"])
+        {
+            JsonArray frames = facts[label]!["card_reward_frames"]!.AsArray();
+            Assert.Equal(2, frames.Count);
+            // 重抽之前：三张牌、跳过、重抽。重抽之后界面上只剩三张新牌和跳过。
+            string[] before = Strings(frames[0]);
+            Assert.Equal(3, before.Count(static offered => offered.StartsWith("reward_card ", StringComparison.Ordinal)));
+            Assert.Equal(["reward_alternative Skip", "reward_alternative REROLL"], before[3..]);
+            string[] after = Strings(frames[1]);
+            Assert.Equal(3, after.Count(static offered => offered.StartsWith("reward_card ", StringComparison.Ordinal)));
+            Assert.Equal(["reward_alternative Skip"], after[3..]);
+            Assert.Equal("CardReward reward_alternative REROLL", Strings(facts[label]!["chosen"])[1]);
+        }
+        // 选的那张进了牌组；跳过不加牌，回到的那组奖励里选牌奖励还在。
+        string picked = Strings(facts["pick"]!["chosen"])[2];
+        Assert.StartsWith("CardReward reward_card ", picked, StringComparison.Ordinal);
+        Assert.Equal([picked["CardReward reward_card ".Length..].Split('+')[0]], Strings(facts["pick"]!["deck_added"]));
+        Assert.Equal("CardReward reward_alternative Skip", Strings(facts["skip"]!["chosen"])[2]);
+        Assert.Empty(Strings(facts["skip"]!["deck_added"]));
+        Assert.Equal("Rewards", facts["skip"]!["next_occasion"]!.GetValue<string>());
+        Assert.Contains(Strings(facts["skip"]!["next_labels"]), static offered => offered.StartsWith("take_reward", StringComparison.Ordinal));
+    }
+
+    [Fact]
     public void 商店买牌遗物药水各一件再删一张牌_删过之后删牌服务不再出现()
     {
         JsonObject facts = Check("shop");
