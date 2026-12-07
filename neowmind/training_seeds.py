@@ -12,10 +12,12 @@ from neowmind.host_protocol import SEED_ALPHABET, SEED_LENGTH
 
 TRAINING_SEED_STRING = "neowmind/training-seed/v1"
 TRAINING_ASCENSION_STRING = "neowmind/training-ascension/v1"
-# 一遍训练开头几处随机数的起点各用一条固定串：网络初始化、学习端打乱、采样端按概率挑动作。
+# 一遍训练开头几处随机数的起点各用一条固定串：网络初始化、学习端打乱、采样端按概率挑动作、采样端抽整局偏好的方向和正负
+# （最后一处在候选做法接进训练时用）。各条互不相同，定后不改；规则写在 docs/training-design.md 的"随机数从哪起"。
 NETWORK_INIT_STRING = "neowmind/network-init/v1"
 LEARNER_SHUFFLE_STRING = "neowmind/learner-shuffle/v1"
 SAMPLER_ACTION_STRING = "neowmind/sampler-action/v1"
+SAMPLER_PREFERENCE_STRING = "neowmind/sampler-preference/v1"
 
 # 训练局只打这两个进阶（ADR 0009）：种子的哈希落在最前面这一份里的打低的那个。
 LOW_ASCENSION = 0

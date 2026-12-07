@@ -246,6 +246,30 @@ class Learner:
         """滑动平均权重，能直接交给 load_state_dict（例如 SamplingForward.load_weights，静态表示的表随之重算）。"""
         return dict(self.average)
 
+    def state(self) -> dict:
+        """学习端这一刻进检查点的几项：原始权重、滑动平均权重、AdamW 的状态（各参数的一阶、二阶矩和步数）、
+        GradScaler 的状态、打乱用的随机数状态、折算整局偏好长度用的量。只在两批之间取。"""
+        return {
+            "weights": {name: tensor.detach().cpu() for name, tensor in self.network.state_dict().items()},
+            "averaged_weights": {name: tensor.cpu() for name, tensor in self.average.items()},
+            "optimizer": self.optimizer.state_dict()["state"],
+            "grad_scaler": self.scaler.state_dict(),
+            "shuffle_state": self.generator.get_state(),
+            "preference_scale": self.preference_scale,
+        }
+
+    def load_state(self, state: dict) -> None:
+        """放回 state() 取出的几项。学习率、权重衰减这些定数不在里面，用的是这个学习端自己的设置。"""
+        self.network.load_state_dict(state["weights"])
+        for name, tensor in state["averaged_weights"].items():
+            self.average[name].copy_(tensor)
+        self.optimizer.load_state_dict({**self.optimizer.state_dict(), "state": state["optimizer"]})
+        # 写的时候没开 fp16 的检查点里没有缩放系数：这次开了就从默认值起。
+        if state["grad_scaler"]:
+            self.scaler.load_state_dict(state["grad_scaler"])
+        self.generator.set_state(state["shuffle_state"])
+        self.preference_scale = state["preference_scale"]
+
     def learn(self, segments: Sequence[Segment], simulation_steps: int) -> BatchReport:
         """学一批：simulation_steps 是这一批交给学习端时的累计模拟步，只用来定学习率。"""
         settings = self.settings

@@ -1,8 +1,9 @@
 """学习端进程：等采样端交来满的批位，学一批，把新的原始权重发回去。
 
-它连到采样端的控制套接字，先收一条开工消息（网络档位、词表、内容表、帧的上限、学习端的定数、两个批位的名字），建好网络
-和学习端的状态，把初始权重发回去；之后每收到一个批位就学一批。停下时写下权重文件再退出；中止时什么都不写。
-进程结构写在 docs/training-design.md 的"训练程序的进程"一节。
+它连到采样端的控制套接字，先收一条开工消息（网络档位、词表、内容表、帧的上限、学习端的定数、两个批位的名字、从哪份
+检查点起），建好网络和学习端的状态，把初始权重发回去；之后每收到一个批位就学一批。采样端要检查点时，把自己的状态和
+采样端交来的那几项写成一份检查点。停下时写检查点和权重文件再退出；中止时什么都不写。
+进程结构写在 docs/training-design.md 的"训练程序的进程"一节，检查点写在"检查点"一节。
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ from pathlib import Path
 import torch
 
 from neowmind.batch_slots import BatchSlot
+from neowmind.checkpoint import prune_resume_checkpoints, read_checkpoint, write_checkpoint
 from neowmind.learner import Learner, LearnerSettings
 from neowmind.network_inputs import build_static_inputs
 from neowmind.policy_network import PolicyNetwork, save_weights
@@ -37,6 +39,18 @@ def weights_message(network: PolicyNetwork) -> bytes:
 
 def read_weights_message(data: bytes) -> dict[str, torch.Tensor]:
     return torch.load(io.BytesIO(data), map_location="cpu", weights_only=True)
+
+
+def save_checkpoint(learner: Learner, request: dict) -> str:
+    """写一份检查点：学习端这一刻的状态，加采样端在同一个批的边界上交来的累计模拟步、累计训练时间、流名、训练种子的
+    计数和按概率挑动作用的随机数状态，以及身份项。返回文件名。"""
+    state = {**learner.state(), **request["state"]}
+    generator = state["action_generator"]
+    state["action_generator"] = {"device": generator["device"], "state": torch.frombuffer(bytearray(generator["state"]), dtype=torch.uint8)}
+    directory = Path(request["directory"])
+    write_checkpoint(directory, request["name"], {"state": state, "identity": request["identity"]}, pause=request["pause"])
+    prune_resume_checkpoints(directory)
+    return request["name"]
 
 
 def serve(connection: Connection) -> None:
@@ -61,6 +75,9 @@ def serve(connection: Connection) -> None:
         settings=settings,
         fp16=start["fp16"],
     )
+    if start["resume"] is not None:
+        # 从检查点起：权重、优化器、滑动平均和打乱用的随机数都换成检查点里的。
+        learner.load_state(read_checkpoint(Path(start["resume"]))["state"])
     slots = [BatchSlot.attach(name, settings.batch_decisions, start["hosts"], start["step_bytes"]) for name in start["slots"]]
     delay = start["learner_delay"]
     connection.send(("weights", {"version": 0}))
@@ -89,14 +106,19 @@ def serve(connection: Connection) -> None:
                     )
                 )
                 connection.send_bytes(weights_message(network))
+            elif kind == "checkpoint":
+                started = time.monotonic()
+                name = save_checkpoint(learner, message)
+                connection.send(("checkpointed", {"name": name, "seconds": time.monotonic() - started}))
             elif kind == "stop":
-                # 正常停下：这一刻的原始权重和滑动平均权重各写一份权重文件。
+                # 正常停下：写检查点，再把这一刻的原始权重和滑动平均权重各写一份权重文件。
+                name = save_checkpoint(learner, message["checkpoint"])
                 directory = Path(message["directory"])
                 save_weights(network, directory / RAW_WEIGHTS_FILE)
                 averaged = copy.deepcopy(network)
                 averaged.load_state_dict(learner.averaged_state())
                 save_weights(averaged, directory / AVERAGED_WEIGHTS_FILE)
-                connection.send(("stopped", {"batches": learner.batches}))
+                connection.send(("stopped", {"batches": learner.batches, "checkpoint": name}))
                 return
             elif kind == "abort":
                 return

@@ -5,6 +5,7 @@
 
 import json
 import os
+import shutil
 import signal
 import stat
 import subprocess
@@ -14,6 +15,8 @@ from pathlib import Path
 
 import pytest
 
+from neowmind.checkpoint import list_checkpoints, read_checkpoint, write_checkpoint
+from neowmind.learner import learning_rate
 from neowmind.step_account import read_ledger
 from neowmind.training_seeds import training_ascension, training_seed
 
@@ -24,18 +27,22 @@ BATCH = 256
 RUN = {"decisions": 6, "autos": 1}
 
 
-@pytest.fixture
-def fake_host(tmp_path: Path) -> Path:
-    script = tmp_path / "fake-host"
+def make_fake_host(directory: Path) -> Path:
+    script = directory / "fake-host"
     script.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{REPO_ROOT / "tests" / "fake_host.py"}" "$@"\n')
     script.chmod(script.stat().st_mode | stat.S_IXUSR)
     return script
 
 
-def command(fake_host: Path, out: Path, target: int, *extra: str) -> list[str]:
+@pytest.fixture
+def fake_host(tmp_path: Path) -> Path:
+    return make_fake_host(tmp_path)
+
+
+def command(fake_host: Path, out: Path, target: int, *extra: str, stream: str = "test-stream") -> list[str]:
     return [
         sys.executable, "-m", "neowmind.train",
-        "--host", str(fake_host), "--out", str(out), "--stream", "test-stream", "--target-steps", str(target),
+        "--host", str(fake_host), "--out", str(out), "--stream", stream, "--target-steps", str(target),
         "--hosts", str(HOSTS), "--device", "cpu", "--no-compile", "--no-fp16", "--batch-decisions", str(BATCH),
         # 假宿主的帧只有 8 条实体记录的位置：常用档跟着取小。
         "--common-length", "10",
@@ -51,6 +58,50 @@ def train(fake_host: Path, out: Path, target: int, *extra: str, **behaviour: obj
     done = subprocess.run(command(fake_host, out, target, *extra), cwd=REPO_ROOT, env=environment(**behaviour), timeout=600)
     segment = out / "segment-0001"
     return done.returncode, json.loads((segment / "segment.json").read_text()), segment
+
+
+def run(fake_host: Path, out: Path, target: int, *extra: str, stream: str = "test-stream", **behaviour: object) -> subprocess.CompletedProcess:
+    """跑一个训练段到它收场。out 里已经有检查点时是接着训。"""
+    return subprocess.run(
+        command(fake_host, out, target, *extra, stream=stream), cwd=REPO_ROOT, env=environment(**behaviour), timeout=600, capture_output=True, text=True
+    )
+
+
+def record(out: Path, segment: int = 1) -> dict:
+    return json.loads((out / f"segment-{segment:04d}" / "segment.json").read_text())
+
+
+def checkpoints(out: Path) -> list[tuple[int, str, Path]]:
+    return list_checkpoints(out / "checkpoints")
+
+
+def latest(out: Path) -> tuple[Path, dict]:
+    path = checkpoints(out)[-1][2]
+    return path, read_checkpoint(path)
+
+
+def doctor(path: Path, change) -> None:
+    """改写一份检查点里的几项，当作它是在别的配置下写的。"""
+    saved = read_checkpoint(path)
+    del saved["format"]
+    change(saved)
+    write_checkpoint(path.parent, path.name, saved)
+
+
+@pytest.fixture(scope="module")
+def trained(tmp_path_factory) -> Path:
+    """从零训到 1,500 步正常停下的一遍。各测试拷一份去接着用。"""
+    directory = tmp_path_factory.mktemp("trained")
+    done = run(make_fake_host(directory), directory / "out", 1_500)
+    assert done.returncode == 0, done.stderr
+    return directory / "out"
+
+
+@pytest.fixture
+def stopped(trained: Path, tmp_path: Path) -> Path:
+    out = tmp_path / "out"
+    shutil.copytree(trained, out)
+    return out
 
 
 def ledgers(segment: Path) -> list:
@@ -168,3 +219,280 @@ def test_a_stop_signal_settles_every_step_and_lets_the_learner_finish(tmp_path, 
     assert sum(book.completed for book in books) == record["simulation_steps"]
     assert record["batches_learned"] == len(lines(segment / "batches.jsonl")) >= 1
     assert (segment / "weights.pt").is_file()
+    # 停下时写的检查点里是同一个数。
+    path, saved = latest(out)
+    assert record["last_checkpoint"] == path.name and saved["state"]["simulation_steps"] == record["simulation_steps"]
+    assert 0 < record["stop_seconds"] < 60
+
+
+# ---------------------------------------------------------------------------
+# 检查点和接着训
+# ---------------------------------------------------------------------------
+
+
+def test_training_started_again_goes_on_from_the_checkpoint_of_the_stop(stopped, fake_host):
+    first = record(stopped)
+    path, saved = latest(stopped)
+    state, identity = saved["state"], saved["identity"]
+    assert first["last_checkpoint"] == path.name
+    assert (state["simulation_steps"], state["training_seed_count"], state["stream"]) == (1_500, first["training_seed_count"], "test-stream")
+    # 检查点带 4 组身份项。
+    assert identity.keys() == {"content", "structure", "written", "provenance"}
+    assert identity["content"].keys() == {"vocabulary_sha256", "content_columns_sha256"}
+    assert identity["structure"] == {"network_size": "128x4", "method": "control"}
+    written = identity["written"]
+    assert written["commit"] == first["commit"] and written["environment"]["game_version"] == "fake"
+    assert written["fixing_list"] == {"hosts": HOSTS, "gather_wait": 200e-6, "step_limit": 20_000, "common_length": 10, "entity_limit": 8, "candidate_limit": 4}
+    assert written["method_settings"]["batch_decisions"] == BATCH and written["method_settings"]["learning_rate"] == 3e-4
+    provenance = identity["provenance"]
+    assert (provenance["kind"], provenance["segment"], provenance["sequence"], provenance["forked_from"]) == ("resume", 1, 1, None)
+
+    done = run(fake_host, stopped, 3_000)
+
+    assert done.returncode == 0, done.stderr
+    second = record(stopped, 2)
+    assert second["started_from"]["checkpoint"] == path.name and not second["started_from"]["fork"]
+    assert (second["result"], second["simulation_steps"], second["segment_steps"]) == ("target_reached", 3_000, 1_500)
+    segment = stopped / "segment-0002"
+    assert sum(book.completed for book in ledgers(segment)) == 1_500
+    # 训练种子的计数接着发，不重发；每局摘要带训练段序号。
+    summaries = lines(segment / "summaries.jsonl")
+    assert min(summary["seed_index"] for summary in summaries) == first["training_seed_count"]
+    assert {summary["segment"] for summary in summaries} == {2}
+    # 学习率是累计模拟步的函数，累计模拟步接着数。
+    batches = lines(segment / "batches.jsonl")
+    assert batches[0]["simulation_steps"] > 1_500
+    for batch in batches:
+        assert batch["learner"]["learning_rate"] == pytest.approx(learning_rate(batch["simulation_steps"]))
+    # 累计训练时间从检查点里的数接着算：两个训练段之间停着的时间不在里面。
+    assert second["settings"]["sampler"]["start_training_seconds"] == state["training_seconds"]
+    assert second["training_seconds"] == pytest.approx(state["training_seconds"] + second["seconds"])
+    after = latest(stopped)[1]
+    assert after["identity"]["provenance"]["sequence"] == 2
+    assert state["training_seconds"] < after["state"]["training_seconds"] <= second["training_seconds"]
+    assert not (stopped / "interruptions.jsonl").exists()
+
+
+def test_checkpoints_written_during_training_keep_three_resume_ones_and_every_milestone(tmp_path, fake_host):
+    out = tmp_path / "out"
+    intervals = ("--checkpoint-interval-seconds", "0.01", "--milestone-interval-seconds", "4")
+    done = run(fake_host, out, 16_000, *intervals)
+
+    assert done.returncode == 0, done.stderr
+    written = record(out)["checkpoints_written"]
+    found = checkpoints(out)
+    assert found[-1][0] == written
+    # 续训检查点只留最近 3 份，删掉的都是更早的续训检查点。
+    resume = [sequence for sequence, kind, _ in found if kind == "resume"]
+    missing = set(range(1, written + 1)) - {sequence for sequence, _, _ in found}
+    assert len(resume) == 3 and missing and max(missing) < resume[0]
+    # 里程碑检查点：累计训练时间每过 4 秒留一份，都还在。
+    marks = [int(read_checkpoint(path)["state"]["training_seconds"] // 4) for _, kind, path in found if kind == "milestone"]
+    assert len(marks) >= 2 and marks == sorted(set(marks)) and marks[0] >= 1
+    steps = [read_checkpoint(path)["state"]["simulation_steps"] for _, _, path in found]
+    assert steps == sorted(steps) and steps[-1] == 16_000
+    assert not list((out / "checkpoints").glob("*.tmp"))
+
+
+def test_a_host_killed_between_two_checkpoints_keeps_the_steps_it_had_completed(tmp_path, fake_host):
+    out = tmp_path / "out"
+    crash = {"slot": 1, "launch": 1, "step": 301, "phase": "completed"}
+    # 每份都当里程碑留着，好看出崩溃落在哪两份之间。
+    intervals = ("--checkpoint-interval-seconds", "0.01", "--milestone-interval-seconds", "0.001")
+    done = run(fake_host, out, 2_500, *intervals, crashes=[crash])
+
+    assert done.returncode == 0, done.stderr
+    result = record(out)
+    assert (result["host_crashes"], result["simulation_steps"]) == (1, 2_500)
+    crashed = out / "segment-0001" / "ledgers" / "slot-01-launch-0001.ledger"
+    assert read_ledger(crashed).completed == 301
+    saved = [read_checkpoint(path) for _, _, path in checkpoints(out)]
+    times = [checkpoint["identity"]["provenance"]["written_at"] for checkpoint in saved]
+    assert times[0] < crashed.stat().st_mtime < times[-1]
+    # 崩溃的那一次启动完成的 301 步在之后的检查点里：最后一份的累计模拟步正好是各账本的合计。
+    assert saved[-1]["state"]["simulation_steps"] == sum(book.completed for book in ledgers(out / "segment-0001")) == 2_500
+
+
+def test_after_a_step_that_could_not_be_settled_training_goes_back_to_the_last_checkpoint(tmp_path, fake_host):
+    out = tmp_path / "out"
+    crash = {"slot": 2, "launch": 1, "step": 500, "phase": "in_flight"}
+    done = run(fake_host, out, 10**9, "--checkpoint-interval-seconds", "0.01", crashes=[crash])
+
+    assert done.returncode == 3
+    broken = record(out)
+    path, saved = latest(out)
+    state = saved["state"]
+    # 作废的训练段没有写新的检查点：最新的一份是它中止之前写的。
+    assert broken["result"] == "ambiguous_step" and broken["last_checkpoint"] == path.name
+    assert saved["identity"]["provenance"]["sequence"] == broken["checkpoints_written"]
+    assert state["simulation_steps"] < broken["simulation_steps"] and state["training_seed_count"] <= broken["training_seed_count"]
+
+    done = run(fake_host, out, state["simulation_steps"] + 1_500)
+
+    assert done.returncode == 0, done.stderr
+    resumed = record(out, 2)
+    start = resumed["settings"]["sampler"]
+    # 累计模拟步、训练种子的计数、累计训练时间一起回到那份检查点里的数。
+    assert resumed["started_from"]["checkpoint"] == path.name
+    assert (start["start_steps"], start["start_seed_count"], start["start_training_seconds"]) == (
+        state["simulation_steps"],
+        state["training_seed_count"],
+        state["training_seconds"],
+    )
+    assert resumed["simulation_steps"] == state["simulation_steps"] + 1_500
+    summaries = lines(out / "segment-0002" / "summaries.jsonl")
+    assert min(summary["seed_index"] for summary in summaries) == state["training_seed_count"]
+    assert {summary["segment"] for summary in summaries} == {2}
+    # 中断记在检查点之外。
+    (entry,) = lines(out / "interruptions.jsonl")
+    assert (entry["segment"], entry["result"], entry["resumed_from"]) == (1, "ambiguous_step", path.name)
+    assert entry["lost_simulation_steps"] == broken["simulation_steps"] - state["simulation_steps"] and entry["lost_seconds"] >= 0
+
+
+def test_a_checkpoint_cut_off_half_written_is_ignored_and_the_last_complete_one_is_used(stopped, fake_host):
+    complete = latest(stopped)[0]
+    slow = ("--checkpoint-interval-seconds", "0.01", "--checkpoint-write-pause-seconds", "600")
+    process = subprocess.Popen(command(fake_host, stopped, 10**9, *slow), cwd=REPO_ROOT, env=environment())
+    try:
+        deadline = time.monotonic() + 300
+        while not any(path.stat().st_size for path in (stopped / "checkpoints").glob("*.tmp")):
+            assert process.poll() is None and time.monotonic() < deadline, "没等到写了一半的检查点"
+            time.sleep(0.05)
+    finally:
+        # 整个训练程序在检查点写到一半时被杀。
+        process.kill()
+        process.wait()
+    assert [path for _, _, path in checkpoints(stopped)] == [complete]
+
+    done = run(fake_host, stopped, 3_000)
+
+    assert done.returncode == 0, done.stderr
+    resumed = record(stopped, 3)
+    assert resumed["started_from"]["checkpoint"] == complete.name and resumed["settings"]["sampler"]["start_steps"] == 1_500
+    assert resumed["simulation_steps"] == 3_000
+    assert not list((stopped / "checkpoints").glob("*.tmp"))
+    # 被杀的那个训练段没有收场的记录；中断记了一笔。
+    assert record(stopped, 2)["result"] is None
+    (entry,) = lines(stopped / "interruptions.jsonl")
+    assert (entry["segment"], entry["result"], entry["resumed_from"]) == (2, None, complete.name)
+
+
+def test_a_trial_forked_from_a_checkpoint_gets_a_new_stream_and_its_own_directory(stopped, tmp_path, fake_host):
+    source, saved = latest(stopped)
+    # 分出另一次试跑时可以换组别：来源记的是别的组。
+    doctor(source, lambda checkpoint: checkpoint["identity"]["structure"].update(method="another"))
+    before = {path.name: path.read_bytes() for _, _, path in checkpoints(stopped)}
+    out = tmp_path / "fork"
+
+    done = run(fake_host, out, 3_000, "--fork-from", str(source), stream="fork-stream")
+
+    assert done.returncode == 0, done.stderr
+    result = record(out)
+    origin = {"stream": "test-stream", "sequence": 1, "kind": "resume", "simulation_steps": 1_500}
+    assert result["forked_from"] == origin
+    assert result["started_from"]["fork"] and result["started_from"]["checkpoint"] == source.name
+    # 累计模拟步和累计训练时间接着用，训练种子的计数从 0 起、用新的流名。
+    assert (result["simulation_steps"], result["segment_steps"]) == (3_000, 1_500)
+    start = result["settings"]["sampler"]
+    assert (start["start_seed_count"], start["start_training_seconds"]) == (0, saved["state"]["training_seconds"])
+    summaries = lines(out / "segment-0001" / "summaries.jsonl")
+    assert min(summary["seed_index"] for summary in summaries) == 0
+    assert all(summary["seed"] == training_seed("fork-stream", summary["seed_index"]) for summary in summaries)
+    # 它的检查点写在自己的目录里，记着从哪份分出来的；原来那条运行的检查点没动。
+    path, forked = latest(out)
+    assert path.name == "checkpoint-000001-resume.pt" and forked["state"]["stream"] == "fork-stream"
+    assert forked["identity"]["provenance"]["forked_from"] == origin and forked["identity"]["structure"]["method"] == "control"
+    assert {path.name: path.read_bytes() for _, _, path in checkpoints(stopped)} == before
+    # 分出的运行不能在下一段变成正式训练：正式训练的每一遍都从零起。
+    done = run(fake_host, out, 4_000, "--formal", stream="fork-stream")
+    assert done.returncode == 1 and "分出" in done.stderr and not (out / "segment-0002").exists()
+
+
+@pytest.mark.parametrize(
+    "extra, stream, reason",
+    [
+        ((), "another-stream", "流名"),
+        (("--network", "192x4"), "test-stream", "网络档位"),
+        (("--formal", "--hosts", "3"), "test-stream", "fixing_list.hosts"),
+        (("--formal", "--batch-decisions", "128"), "test-stream", "method_settings.batch_decisions"),
+    ],
+)
+def test_resuming_is_refused_when_the_configuration_differs_from_the_checkpoint(stopped, fake_host, extra, stream, reason):
+    done = run(fake_host, stopped, 3_000, *extra, stream=stream)
+
+    assert done.returncode == 1 and "拒绝启动" in done.stderr and reason in done.stderr
+    assert not (stopped / "segment-0002").exists()
+
+
+def test_resuming_a_checkpoint_of_another_method_is_refused(stopped, fake_host):
+    doctor(latest(stopped)[0], lambda checkpoint: checkpoint["identity"]["structure"].update(method="another"))
+
+    done = run(fake_host, stopped, 3_000)
+
+    assert done.returncode == 1 and "组别" in done.stderr
+    assert not (stopped / "segment-0002").exists()
+
+
+@pytest.mark.parametrize("extra, stream, reason", [((), "test-stream", "流名"), (("--formal",), "fork-stream", "正式训练")])
+def test_forking_is_refused_without_a_new_stream_or_in_formal_training(stopped, tmp_path, fake_host, extra, stream, reason):
+    out = tmp_path / "fork"
+
+    done = run(fake_host, out, 3_000, "--fork-from", str(latest(stopped)[0]), *extra, stream=stream)
+
+    assert done.returncode == 1 and reason in done.stderr
+    assert not out.exists()
+
+
+def test_a_trial_goes_on_with_changed_settings_and_records_what_changed(stopped, fake_host):
+    done = run(fake_host, stopped, 2_500, "--hosts", "3")
+
+    assert done.returncode == 0, done.stderr
+    result = record(stopped, 2)
+    assert (result["simulation_steps"], result["formal"]) == (2_500, False)
+    assert result["settings_changed"] == {"fixing_list.hosts": [HOSTS, 3]}
+
+
+def test_formal_training_goes_on_when_nothing_in_the_configuration_changed(tmp_path, fake_host):
+    out = tmp_path / "out"
+    assert run(fake_host, out, 1_500, "--formal").returncode == 0
+
+    done = run(fake_host, out, 2_500, "--formal")
+
+    assert done.returncode == 0, done.stderr
+    result = record(out, 2)
+    assert (result["formal"], result["simulation_steps"], result["settings_changed"]) == (True, 2_500, {})
+
+
+def test_a_fork_interrupted_before_its_first_checkpoint_starts_again_from_the_source(stopped, tmp_path, fake_host):
+    source, saved = latest(stopped)
+    out = tmp_path / "fork"
+    fork = ("--fork-from", str(source))
+    slow = ("--checkpoint-interval-seconds", "0.01", "--checkpoint-write-pause-seconds", "600")
+    process = subprocess.Popen(command(fake_host, out, 10**9, *fork, *slow, stream="fork-stream"), cwd=REPO_ROOT, env=environment())
+    try:
+        deadline = time.monotonic() + 300
+        while not (out / "checkpoints").is_dir() or not any(path.stat().st_size for path in (out / "checkpoints").glob("*.tmp")):
+            assert process.poll() is None and time.monotonic() < deadline, "没等到写了一半的检查点"
+            time.sleep(0.05)
+    finally:
+        process.kill()
+        process.wait()
+    assert not checkpoints(out)
+
+    # 这时不带 --fork-from 会从零起：拒绝，让人带上原来的来源。
+    plain = run(fake_host, out, 3_000, stream="fork-stream")
+    assert plain.returncode == 1 and "--fork-from" in plain.stderr and not (out / "segment-0002").exists()
+
+    done = run(fake_host, out, 3_000, *fork, stream="fork-stream")
+
+    assert done.returncode == 0, done.stderr
+    result = record(out, 2)
+    assert result["started_from"]["fork"] and result["started_from"]["checkpoint"] == source.name
+    assert (result["simulation_steps"], result["segment_steps"]) == (3_000, 1_500)
+    assert result["settings"]["sampler"]["start_training_seconds"] == saved["state"]["training_seconds"]
+    assert min(summary["seed_index"] for summary in lines(out / "segment-0002" / "summaries.jsonl")) == 0
+    (entry,) = lines(out / "interruptions.jsonl")
+    assert (entry["segment"], entry["result"], entry["resumed_from"]) == (1, None, source.name)
+    # 有了自己的检查点之后，接着训不再带 --fork-from。
+    again = run(fake_host, out, 4_000, *fork, stream="fork-stream")
+    assert again.returncode == 1 and "--fork-from" in again.stderr and not (out / "segment-0003").exists()
