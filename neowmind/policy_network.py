@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 import copy
 from pathlib import Path
+from typing import NamedTuple
 
 import torch
 import torch.nn.functional as F
@@ -63,6 +64,14 @@ class Block(nn.Module):
         attended = F.scaled_dot_product_attention(q, k, v, attn_mask=key_mask)
         x = x + self.proj(attended.transpose(1, 2).reshape(rows, length, width))
         return x + self.ff2(F.gelu(self.ff1(self.norm2(x))))
+
+
+class ForwardOutputs(NamedTuple):
+    """一次前向的结果。"""
+
+    scores: torch.Tensor  # (行, 候选动作) float32，没有的候选动作是 -inf
+    values: torch.Tensor  # (行, 8) float32
+    score_inputs: torch.Tensor  # (行, 候选动作, 宽度)，打分头最后一层的输入；学习端拿它折算整局偏好的长度
 
 
 class PolicyNetwork(nn.Module):
@@ -144,7 +153,19 @@ class PolicyNetwork(nn.Module):
         table: torch.Tensor,
         offsets: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """分数 (行, 候选) float32，没有的候选动作是 -inf；价值头 (行, 8) float32。
+        """分数和价值头的 8 个输出，见 outputs。"""
+        outputs = self.outputs(batch, plan, attention_length, table, offsets)
+        return outputs.scores, outputs.values
+
+    def outputs(
+        self,
+        batch: RawBatch,
+        plan: SlotPlan,
+        attention_length: int,
+        table: torch.Tensor,
+        offsets: torch.Tensor,
+    ) -> ForwardOutputs:
+        """分数 (行, 候选动作) float32，没有的候选动作是 -inf；价值头 (行, 8) float32；打分头最后一层的输入。
 
         attention_length 必须不小于这次前向里最多的过注意力条数：网络一侧不截断。offsets 是每一行加在战斗外
         那组权重上的偏移 (行, 宽度)，战斗内的行不加。
@@ -167,7 +188,7 @@ class PolicyNetwork(nn.Module):
         final_input = F.gelu(self.score_hidden(F.gelu(hidden)))
         vector = torch.where(plan.in_combat[:, None], self.score_weights[IN_COMBAT], self.score_weights[OUT_OF_COMBAT] + offsets)
         scores = torch.einsum("bcd,bd->bc", final_input, vector.to(final_input.dtype)).float()
-        return scores.masked_fill(~plan.candidate_valid, float("-inf")), values
+        return ForwardOutputs(scores.masked_fill(~plan.candidate_valid, float("-inf")), values, final_input)
 
     def encode(self, batch: RawBatch, plan: SlotPlan, attention_length: int, table: torch.Tensor) -> torch.Tensor:
         """进主干之前的注意力序列 (行, attention_length, 宽度)。"""
@@ -225,7 +246,7 @@ def learner_forward(
     offsets: torch.Tensor | None = None,
     *,
     fp16: bool = True,
-) -> tuple[torch.Tensor, torch.Tensor]:
+) -> ForwardOutputs:
     """学习端的前向：静态表示的表这一次现算（带梯度），过注意力的条数补到本小批最多的那一帧。
 
     实体记录和候选动作的长度由 raw_batch 补到本小批最长；换哪种长度都用同一份权重。
@@ -236,7 +257,7 @@ def learner_forward(
     with _autocast(device, fp16):
         plan = network.encoder.plan(batch)
         length = int(plan.attention_count.max())
-        return network(batch, plan, length, network.static_table(), offsets)
+        return network.outputs(batch, plan, length, network.static_table(), offsets)
 
 
 class SamplingForward(nn.Module):

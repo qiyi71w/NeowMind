@@ -517,6 +517,15 @@ def raw_batch(
     return batch
 
 
+def player_hp_ratio(batch: RawBatch) -> torch.Tensor:
+    """每一帧玩家记录的生命占最大生命的比例 (行,) float32。每一帧恰有一条玩家记录。"""
+    entities = batch.entities
+    player = entities[..., _KIND] == PLAYER
+    hp = torch.where(player, entities[..., _VALUE + 0], 0).sum(dim=1)
+    max_hp = torch.where(player, entities[..., _VALUE + 1], 0).sum(dim=1)
+    return hp.float() / max_hp.float()
+
+
 class SlotPlan(NamedTuple):
     """一批帧压缩成注意力序列时的安排。序列是：全局槽、这种帧的池化槽、逐条过注意力的记录（按帧里的顺序）。"""
 
@@ -527,8 +536,8 @@ class SlotPlan(NamedTuple):
     pool_weight: torch.Tensor  # (行, 记录) float32
     pool_position: torch.Tensor  # (行, 1 + 池化槽种类) long，每种池化槽在序列里的位置；这种帧没有的是 -1
     attention_count: torch.Tensor  # (行,) long，过注意力的条数
-    candidate_valid: torch.Tensor  # (行, 候选) bool
-    pointer_slot: torch.Tensor  # (行, 候选, 2) long，指针所指记录自己的槽；没有指针是 -1
+    candidate_valid: torch.Tensor  # (行, 候选动作) bool
+    pointer_slot: torch.Tensor  # (行, 候选动作, 2) long，指针所指记录自己的槽；没有指针是 -1
     in_combat: torch.Tensor  # (行,) bool
 
 
@@ -550,8 +559,8 @@ class GlobalInputs(NamedTuple):
 
 
 class CandidateInputs(NamedTuple):
-    category: torch.Tensor  # (行, 候选) long
-    numbers: torch.Tensor  # (行, 候选, 3 × 数值列数) float32
+    category: torch.Tensor  # (行, 候选动作) long
+    numbers: torch.Tensor  # (行, 候选动作, 3 × 数值列数) float32
 
 
 def _lookup(kinds: Sequence[int], size: int = KIND_SLOTS, value: int | bool = True, default: int | bool = False, dtype=torch.bool) -> torch.Tensor:
@@ -729,3 +738,16 @@ class FrameEncoder(nn.Module):
             pointer_slot=pointer_slot,
             in_combat=in_combat,
         )
+
+    def expanded(self, batch: RawBatch) -> torch.Tensor:
+        """每一帧有没有展开 (行,) bool：有效的候选动作里有指向地图点、牌堆记录或遗物的。
+
+        选路线的帧和从牌堆里挑牌的帧都在这一组；与 plan 里"被指到才逐条过注意力"是同一条规则。
+        """
+        globals_, entities, candidates = batch
+        valid = torch.arange(candidates.shape[1], device=candidates.device) < globals_[:, GLOBAL_CANDIDATE_COUNT, None]
+        pointer = candidates[..., _CANDIDATE_POINTERS].long()
+        pointed = valid[..., None] & (pointer >= 0)
+        kind = entities[..., _KIND].long()
+        pointed_kind = torch.gather(kind, 1, pointer.clamp(min=0).flatten(1)).view_as(pointer)
+        return (pointed & self.expands_when_pointed[pointed_kind]).flatten(1).any(dim=1)

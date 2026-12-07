@@ -273,8 +273,8 @@ def test_step_index_and_bookkeeping_fields_do_not_reach_the_network():
     other.globals[0] = 123  # 步序：网络看不到自己离步数上限还有多远
     other.globals[25] = 4  # 上一帧以来宿主自己走了几步
     net = network()
-    scores, values = learner_forward(net, batch_of(frame), fp16=False)
-    other_scores, other_values = learner_forward(net, batch_of(other), fp16=False)
+    scores, values, _ = learner_forward(net, batch_of(frame), fp16=False)
+    other_scores, other_values, _ = learner_forward(net, batch_of(other), fp16=False)
     assert torch.equal(scores, other_scores) and torch.equal(values, other_values)
 
 
@@ -388,7 +388,7 @@ def test_sampling_table_is_recomputed_when_weights_change():
     other = network(seed=1)
     sampler.load_weights(other.state_dict())
     after, _, _ = sampler(batch)
-    expected, _ = learner_forward(other, batch, fp16=False)
+    expected = learner_forward(other, batch, fp16=False).scores
     assert not torch.allclose(before, after)
     assert torch.allclose(after, expected, atol=1e-5)
 
@@ -405,7 +405,7 @@ def test_each_sampler_keeps_its_own_weights_and_table():
     # 经一个换了权重，另一个仍完整地用原来那一份：不会出现新权重配旧静态表示的混合。
     kept, kept_values, _ = second(batch)
     assert torch.equal(kept, old) and torch.equal(kept_values, old_values)
-    expected, _ = learner_forward(other, batch, fp16=False)
+    expected = learner_forward(other, batch, fp16=False).scores
     assert torch.allclose(first(batch)[0], expected, atol=1e-5)
 
 
@@ -605,7 +605,7 @@ def test_two_same_id_cards_with_different_costs_each_reach_their_own_slot():
     # 只改第二张的费用：第一张的槽和它的分数不动，第二张的跟着变。
     changed, _, _ = two_same_cards_frame(second_cost=3)
     both = batch_of(frame, changed)
-    scores, _ = learner_forward(net, both, fp16=False)
+    scores = learner_forward(net, both, fp16=False).scores
     with torch.no_grad():
         inputs_both = net.encode(both, net.encoder.plan(both), int(plan.attention_count.max()), table)
     assert torch.allclose(inputs_both[0, targets[0]], inputs_both[1, targets[0]])
@@ -630,23 +630,23 @@ def test_run_preference_offset_moves_only_out_of_combat_rows():
     outside, _ = map_frame(route=True)
     net = network()
     batch = batch_of(combat, outside)
-    plain, _ = learner_forward(net, batch, fp16=False)
-    shifted, _ = learner_forward(net, batch, torch.ones(2, net.width), fp16=False)
+    plain = learner_forward(net, batch, fp16=False).scores
+    shifted = learner_forward(net, batch, torch.ones(2, net.width), fp16=False).scores
     assert torch.equal(plain[0], shifted[0])
     assert not torch.allclose(plain[1, :2], shifted[1, :2])
     with torch.no_grad():
         net.score_weights[IN_COMBAT] += 1.0
-    moved, _ = learner_forward(net, batch, fp16=False)
+    moved = learner_forward(net, batch, fp16=False).scores
     assert torch.equal(moved[1], plain[1]) and not torch.allclose(moved[0, :3], plain[0, :3])
     with torch.no_grad():
         net.score_weights[OUT_OF_COMBAT] += 1.0
-    moved_out, _ = learner_forward(net, batch, fp16=False)
+    moved_out = learner_forward(net, batch, fp16=False).scores
     assert torch.equal(moved_out[0], moved[0]) and not torch.allclose(moved_out[1, :2], moved[1, :2])
 
 
 def test_scores_cover_valid_candidates_and_value_head_has_eight_outputs():
     frame, _ = combat_frame()
-    scores, values = learner_forward(network(), batch_of(frame, full=True), fp16=False)
+    scores, values, _ = learner_forward(network(), batch_of(frame, full=True), fp16=False)
     assert scores.shape == (1, CANDIDATE_LIMIT) and values.shape == (1, 8)
     assert torch.isfinite(scores[0, :3]).all() and torch.isinf(scores[0, 3:]).all()
 
@@ -654,8 +654,8 @@ def test_scores_cover_valid_candidates_and_value_head_has_eight_outputs():
 def test_learner_padding_lengths_change_without_changing_weights():
     frames = [combat_frame()[0], map_frame(route=True)[0], two_same_cards_frame(2)[0]]
     net = network()
-    tight, tight_values = learner_forward(net, batch_of(*frames), fp16=False)
-    wide, wide_values = learner_forward(net, batch_of(*frames, full=True), fp16=False)
+    tight, tight_values, _ = learner_forward(net, batch_of(*frames), fp16=False)
+    wide, wide_values, _ = learner_forward(net, batch_of(*frames, full=True), fp16=False)
     assert tight.shape[1] < wide.shape[1]
     assert torch.allclose(tight, wide[:, : tight.shape[1]], atol=1e-5)
     assert torch.allclose(tight_values, wide_values, atol=1e-5)
