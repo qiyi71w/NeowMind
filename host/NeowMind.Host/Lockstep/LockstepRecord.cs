@@ -26,6 +26,9 @@ internal enum InputKind
     /// <summary>Crystal Sphere 小游戏里点一格（带着点的那一刻用的工具）。</summary>
     MinigameClick,
 
+    /// <summary>Crystal Sphere 小游戏里换一次工具。</summary>
+    MinigameTool,
+
     /// <summary>选休息点的一项。</summary>
     RestOption,
 
@@ -168,7 +171,7 @@ internal sealed class LockstepRecord
         string? lastAnchor = null;
         string? choiceMethod = null;
         int saves = 0;
-        // 上一个输入之后的比对点（键和事件）。
+        // 上一个输入之后的比对点（键和事件）。出牌阶段之外点的药水不清空它（见 QueuedBefore）。
         var capturesSinceInput = new List<(string Key, JsonObject Event)>();
         foreach (JsonObject e in events)
         {
@@ -179,6 +182,7 @@ internal sealed class LockstepRecord
             }
             string kind = Kind(e);
             int inputsBefore = inputs.Count;
+            bool queuedEarly = false;
             switch (kind)
             {
                 case "action_enqueued":
@@ -188,6 +192,8 @@ internal sealed class LockstepRecord
                     string type = action["type"]!.GetValue<string>();
                     if (action["player_driven"]!.GetValue<bool>() && !EnqueuedByGame.Contains(type))
                     {
+                        string? queuedBefore = type == "UsePotionAction" ? QueuedBefore(capturesSinceInput, action) : null;
+                        queuedEarly = queuedBefore != null;
                         inputs.Add(new RecordedInput
                         {
                             Seq = seq,
@@ -196,9 +202,7 @@ internal sealed class LockstepRecord
                             Event = e,
                             ActionType = type,
                             NetAction = action["net_action"]?.AsObject(),
-                            Anchor = type == "UsePotionAction" && QueuedBefore(capturesSinceInput, action) is { } early
-                                ? BeforeKey(early)
-                                : pending.Count > 0 ? lastAnchor : null,
+                            Anchor = queuedBefore != null ? BeforeKey(queuedBefore) : pending.Count > 0 ? lastAnchor : null,
                         });
                     }
                     pending.Add(id);
@@ -253,6 +257,9 @@ internal sealed class LockstepRecord
                 case "minigame_click":
                     inputs.Add(new RecordedInput { Seq = seq, EventKind = kind, Kind = InputKind.MinigameClick, Event = e });
                     break;
+                case "minigame_tool":
+                    inputs.Add(new RecordedInput { Seq = seq, EventKind = kind, Kind = InputKind.MinigameTool, Event = e });
+                    break;
                 case "rest_option":
                     inputs.Add(new RecordedInput { Seq = seq, EventKind = kind, Kind = InputKind.RestOption, Event = e });
                     break;
@@ -265,10 +272,9 @@ internal sealed class LockstepRecord
                 case "merchant_purchase":
                     inputs.Add(new RecordedInput { Seq = seq, EventKind = kind, Kind = InputKind.MerchantPurchase, Event = e });
                     break;
-                // 换工具不单算一个输入：点格子的那一行记着点的那一刻用的是哪种工具。
                 // 商店删牌开始选牌（merchant_card_removal）是买删牌服务的一部分，不是另一个输入。
             }
-            if (inputs.Count != inputsBefore)
+            if (inputs.Count != inputsBefore && !queuedEarly)
             {
                 capturesSinceInput.Clear();
             }
@@ -277,8 +283,11 @@ internal sealed class LockstepRecord
     }
 
     // 战斗中在出牌阶段之外（敌方回合、开战时）点的药水：游戏当场把药水标成"已排队"，动作却要等到出牌阶段才排进队列。
-    // 记录只记下排进队列的那一刻，点下的时刻在上一个输入之后、第一个显示这格药水已排队的比对点之前；
-    // 宿主在采集那个比对点之前点它，两边在每个比对点上看到的都一样。返回那个比对点的键，没有这种比对点时是 null。
+    // 记录只记下排进队列的那一刻。药水从点下到排进队列一直显示已排队，所以点下的时刻在这格药水最后一段一直显示已排队的
+    // 比对点里第一个之前、再前一个比对点之后；宿主在采集那个比对点之前点它，两边在每个比对点上看到的都一样。
+    // 返回那个比对点的键；排进队列之前最后一个比对点上这格药水没显示已排队（出牌阶段里点的）时是 null。
+    // 连点的几瓶在出牌阶段开始时按点下的先后接连排进队列，每一瓶点下的时刻都在它们之前最后一个别的输入之后，
+    // 所以这样的药水不清空比对点列表，后面几瓶各自在同一份列表里找。
     private static string? QueuedBefore(List<(string Key, JsonObject Event)> captures, JsonObject action)
     {
         if (action["net_action"]?["potionIndex"] is not JsonValue slot)
@@ -286,14 +295,16 @@ internal sealed class LockstepRecord
             return null;
         }
         int index = slot.GetValue<int>();
-        foreach ((string key, JsonObject capture) in captures)
+        string? first = null;
+        for (int i = captures.Count - 1; i >= 0; i--)
         {
-            if (capture["extra"]?["players"]?[0]?["potion_slots"]?[index]?["IsQueued"] is JsonValue queued && queued.GetValue<bool>())
+            if (captures[i].Event["extra"]?["players"]?[0]?["potion_slots"]?[index]?["IsQueued"] is not JsonValue queued || !queued.GetValue<bool>())
             {
-                return key;
+                break;
             }
+            first = captures[i].Key;
         }
-        return null;
+        return first;
     }
 
     // 队列里还没执行完的动作。正在执行、执行到最后一刻的动作状态已是 Finished。

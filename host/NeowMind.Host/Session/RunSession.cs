@@ -46,10 +46,18 @@ internal interface IDecisionSource
 
     /// <summary>
     /// Crystal Sphere 小游戏里下一次点哪一格。训练和评测由写死的规则代打（<see cref="CrystalSphereRule" />），不问客户端；
-    /// 对拍重走照记录里玩家的点击。
+    /// 对拍重走照记录里玩家的换工具和点击。
     /// </summary>
     /// <param name="step">这一次点击的步序。</param>
     CrystalSphereMove CrystalSphere(int step, CrystalSphereMinigame game) => CrystalSphereRule.Next(game);
+
+    /// <summary>
+    /// Crystal Sphere 小游戏里刚点下一格，点的结算还没走完（最后一下之后还没发奖励）。训练和评测什么都不做；
+    /// 对拍重走在这里照记录走玩家最后一下点完之后的换工具。
+    /// </summary>
+    void CrystalSphereClicked(CrystalSphereMinigame game)
+    {
+    }
 
     /// <summary>这一局停下了（结局已定或出了错）：之后游戏里发生的事不算这一局的。可能被调用不止一次。</summary>
     void Stopped()
@@ -1032,7 +1040,9 @@ internal sealed class RunSession : IPlayerAtScreens
                 {
                     game.SetTool(move.Tool);
                 }
-                await game.CellClicked(game.cells[move.X, move.Y]);
+                Task click = game.CellClicked(game.cells[move.X, move.Y]);
+                _source.CrystalSphereClicked(game);
+                await click;
                 // 揭开的诅咒当场加进牌组（有遗物挡下时不加）。
                 _crystalSphereCurses += Curses() - cursesBefore;
             }

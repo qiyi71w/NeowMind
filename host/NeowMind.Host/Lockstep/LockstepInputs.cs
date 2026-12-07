@@ -19,6 +19,7 @@ using NeowMind.Host.Observation;
 using NeowMind.Host.Session;
 using NeowMind.Protocol;
 using NeowMind.Recorder.Capture;
+using ToolType = MegaCrit.Sts2.Core.Events.Custom.CrystalSphereEvent.CrystalSphereMinigame.CrystalSphereToolType;
 
 namespace NeowMind.Host.Lockstep;
 
@@ -82,10 +83,12 @@ internal sealed class LockstepInputs(LockstepRecord record) : IDecisionSource
     }
 
     /// <summary>
-    /// Crystal Sphere 小游戏：照记录里玩家点的那一格和当时的工具点。点之前两边看得到的盘面（还剩几次、哪些格子遮着）要相同。
+    /// Crystal Sphere 小游戏：记录里这一下之前玩家换了几次工具就照样换几次，再照玩家点的那一格和当时的工具点。
+    /// 点之前两边看得到的盘面（还剩几次、当前的工具、哪些格子遮着）要相同。
     /// </summary>
     public CrystalSphereMove CrystalSphere(int step, CrystalSphereMinigame game)
     {
+        SwitchTools(game, step);
         RecordedInput input = Next ?? throw Exhaust("Crystal Sphere 小游戏里等点击");
         if (input.Kind != InputKind.MinigameClick)
         {
@@ -93,8 +96,9 @@ internal sealed class LockstepInputs(LockstepRecord record) : IDecisionSource
         }
         JsonObject click = input.Event;
         int remaining = click["divination_count"]!.GetValue<int>();
+        ToolType tool = Enum.Parse<ToolType>(click["tool"]!.GetValue<string>());
         HashSet<(int, int)> hidden = click["hidden_cells"]!.AsArray().Select(static cell => (cell![0]!.GetValue<int>(), cell[1]!.GetValue<int>())).ToHashSet();
-        bool sameBoard = remaining == game.DivinationCount;
+        bool sameBoard = remaining == game.DivinationCount && tool == game.CrystalSphereTool;
         CrystalSphereCell[,] cells = game.cells;
         for (int x = 0; x < cells.GetLength(0) && sameBoard; x++)
         {
@@ -105,15 +109,35 @@ internal sealed class LockstepInputs(LockstepRecord record) : IDecisionSource
         }
         if (!sameBoard)
         {
-            throw Mismatch($"{input.Describe()}点之前记录方的盘面（还剩 {remaining} 次、{hidden.Count} 格遮着）与宿主的（还剩 {game.DivinationCount} 次）不同。");
+            throw Mismatch($"{input.Describe()}点之前记录方的盘面（还剩 {remaining} 次、工具 {tool}、{hidden.Count} 格遮着）与宿主的（还剩 {game.DivinationCount} 次、工具 {game.CrystalSphereTool}）不同。");
         }
-        CrystalSphereMove move = new(
-            Enum.Parse<CrystalSphereMinigame.CrystalSphereToolType>(click["tool"]!.GetValue<string>()),
-            click["x"]!.GetValue<int>(),
-            click["y"]!.GetValue<int>());
+        CrystalSphereMove move = new(tool, click["x"]!.GetValue<int>(), click["y"]!.GetValue<int>());
         _next++;
         NoteInput(input, "minigame", step, move.Label);
         return move;
+    }
+
+    /// <summary>
+    /// Crystal Sphere 小游戏里点下了一格。最后一下点完、发奖励之前界面上还能换工具：记录里这时换的，宿主在这里照样换。
+    /// 两次点击之间换的留到下一次点之前换（<see cref="CrystalSphere" />），中间两边都没有比对点，先后一样。
+    /// </summary>
+    public void CrystalSphereClicked(CrystalSphereMinigame game)
+    {
+        if (game.IsFinished)
+        {
+            SwitchTools(game, step: null);
+        }
+    }
+
+    private void SwitchTools(CrystalSphereMinigame game, int? step)
+    {
+        while (!_stopped && Next is { Kind: InputKind.MinigameTool } input)
+        {
+            ToolType tool = Enum.Parse<ToolType>(input.Event["tool"]!.GetValue<string>());
+            _next++;
+            NoteInput(input, "minigame", step, $"crystal_sphere_tool {tool}");
+            game.SetTool(tool);
+        }
     }
 
     public void Stopped()
