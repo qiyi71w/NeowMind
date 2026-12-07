@@ -51,6 +51,9 @@ internal sealed class LockstepInputs(LockstepRecord record) : IDecisionSource
     private string? _planLabel;
     private bool _stopped;
 
+    // 正在玩的 Crystal Sphere 小游戏：发奖励之前照记录换最后一下之后的工具要用它。
+    private CrystalSphereMinigame? _minigame;
+
     /// <summary>把一个动作直接排进游戏的队列（<see cref="RunSession.ApplyQueued" />）。</summary>
     public Action<Binding>? ApplyQueued { get; set; }
 
@@ -88,6 +91,7 @@ internal sealed class LockstepInputs(LockstepRecord record) : IDecisionSource
     /// </summary>
     public CrystalSphereMove CrystalSphere(int step, CrystalSphereMinigame game)
     {
+        _minigame = game;
         SwitchTools(game, step);
         RecordedInput input = Next ?? throw Exhaust("Crystal Sphere 小游戏里等点击");
         if (input.Kind != InputKind.MinigameClick)
@@ -117,18 +121,6 @@ internal sealed class LockstepInputs(LockstepRecord record) : IDecisionSource
         return move;
     }
 
-    /// <summary>
-    /// Crystal Sphere 小游戏里点下了一格。最后一下点完、发奖励之前界面上还能换工具：记录里这时换的，宿主在这里照样换。
-    /// 两次点击之间换的留到下一次点之前换（<see cref="CrystalSphere" />），中间两边都没有比对点，先后一样。
-    /// </summary>
-    public void CrystalSphereClicked(CrystalSphereMinigame game)
-    {
-        if (game.IsFinished)
-        {
-            SwitchTools(game, step: null);
-        }
-    }
-
     private void SwitchTools(CrystalSphereMinigame game, int? step)
     {
         while (!_stopped && Next is { Kind: InputKind.MinigameTool } input)
@@ -146,9 +138,19 @@ internal sealed class LockstepInputs(LockstepRecord record) : IDecisionSource
         Hooks?.Stop();
     }
 
-    /// <summary>宿主走到了一个能与记录对上的时点：记录在这个时点之后、游戏还忙着时排进去的动作，现在排进去。</summary>
+    /// <summary>
+    /// 宿主走到了一个能与记录对上的时点：记录在这个时点之后、游戏还忙着时排进去的动作，现在排进去。
+    /// Crystal Sphere 小游戏发奖励之前：最后一下点完、发奖励之前界面上还能换工具，记录里这时换的现在照样换；
+    /// 两次点击之间换的在下一次点之前换（<see cref="CrystalSphere" />），中间两边都没有比对点，先后一样。
+    /// </summary>
     public void OnAnchor(string key)
     {
+        if (key == LockstepRecord.BeforeMinigameRewards && _minigame is { } game)
+        {
+            _minigame = null;
+            SwitchTools(game, step: null);
+            return;
+        }
         while (!_stopped && Next is { Kind: InputKind.QueuedAction, Anchor: { } anchor } input && anchor == key)
         {
             RunState run = Run();

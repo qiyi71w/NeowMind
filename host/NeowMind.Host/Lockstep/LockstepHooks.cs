@@ -414,11 +414,13 @@ internal sealed class LockstepHooks
         }
     }
 
+    // 发奖励之前交出一个时点（LockstepRecord.BeforeMinigameRewards）：最后一下点完之后换的工具在这一刻换。
     private static void MinigameRewardsPrefix(List<CrystalSphereItem> revealed)
     {
         LockstepHooks? hooks = _current;
         if (hooks != null && hooks.Active(out _))
         {
+            hooks._anchor(LockstepRecord.BeforeMinigameRewards);
             hooks.Log("minigame_rewards", w => CaptureEvents.WriteMinigameRewards(w, revealed));
         }
     }

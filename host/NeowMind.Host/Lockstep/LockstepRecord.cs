@@ -158,6 +158,9 @@ internal sealed class LockstepRecord
     /// <summary>比对点采集之前的那一刻（比对点的键见 <see cref="AnchorKey" />）。</summary>
     public static string BeforeKey(string captureKey) => $"before {captureKey}";
 
+    /// <summary>Crystal Sphere 小游戏发奖励（<c>minigame_rewards</c>）之前的那一刻。</summary>
+    public static readonly string BeforeMinigameRewards = BeforeKey("minigame_rewards");
+
     // 玩家驱动、但由游戏在玩家的一次选择里自己排进队列的动作：投票选点之后的移动、宝箱里拿遗物之后的 PickRelicAction
     // （PickRelicLocally 排的）、准备进下一幕之后的投票（SetLocalPlayerReady 排的）。它们不是输入：宿主走那次选择时游戏照样排它们。
     private static readonly HashSet<string> EnqueuedByGame = ["MoveToMapCoordAction", "PickRelicAction", "VoteToMoveToNextActAction"];

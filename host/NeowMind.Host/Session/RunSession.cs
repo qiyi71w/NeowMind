@@ -51,14 +51,6 @@ internal interface IDecisionSource
     /// <param name="step">这一次点击的步序。</param>
     CrystalSphereMove CrystalSphere(int step, CrystalSphereMinigame game) => CrystalSphereRule.Next(game);
 
-    /// <summary>
-    /// Crystal Sphere 小游戏里刚点下一格，点的结算还没走完（最后一下之后还没发奖励）。训练和评测什么都不做；
-    /// 对拍重走在这里照记录走玩家最后一下点完之后的换工具。
-    /// </summary>
-    void CrystalSphereClicked(CrystalSphereMinigame game)
-    {
-    }
-
     /// <summary>这一局停下了（结局已定或出了错）：之后游戏里发生的事不算这一局的。可能被调用不止一次。</summary>
     void Stopped()
     {
@@ -1040,9 +1032,7 @@ internal sealed class RunSession : IPlayerAtScreens
                 {
                     game.SetTool(move.Tool);
                 }
-                Task click = game.CellClicked(game.cells[move.X, move.Y]);
-                _source.CrystalSphereClicked(game);
-                await click;
+                await game.CellClicked(game.cells[move.X, move.Y]);
                 // 揭开的诅咒当场加进牌组（有遗物挡下时不加）。
                 _crystalSphereCurses += Curses() - cursesBefore;
             }
