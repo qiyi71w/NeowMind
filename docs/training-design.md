@@ -4,7 +4,7 @@
 
 检查点和接着训、评测，随各自的实现补进本文。
 
-源码：`neowmind/network_inputs.py` 是输入，`neowmind/policy_network.py` 是网络、前向和权重文件，`neowmind/advantages.py` 是奖励、优势和价值头的学习目标，`neowmind/learner.py` 是学习端的权重更新；`neowmind/train.py` 是主控，`neowmind/sampler.py` 是采样端，`neowmind/learner_process.py` 是学习端的进程，`neowmind/batch_slots.py` 是批位，`neowmind/step_account.py` 是全局训练计步，`neowmind/training_seeds.py` 是训练种子和进阶。测试在 `tests/` 下：`test_policy_network.py`、`test_advantages.py`、`test_learner.py`、`test_step_account.py` 只算数；`test_sampler.py` 只起采样端，测试自己当主控、学习端和各台宿主，一条消息一条消息地走；`test_train.py` 起整套进程、宿主用假的（`tests/fake_host.py`）；`test_real_host_step_accounting.py`、`test_real_host_training.py`、`test_action_representation.py` 对着真的宿主，要有构建好的宿主和固定版本副本。
+源码：`neowmind/network_inputs.py` 是输入，`neowmind/policy_network.py` 是网络、前向和权重文件，`neowmind/advantages.py` 是奖励、优势和价值头的学习目标，`neowmind/learner.py` 是学习端的权重更新；`neowmind/train.py` 是主控，`neowmind/sampler.py` 是采样端，`neowmind/learner_process.py` 是学习端的进程，`neowmind/batch_slots.py` 是批位，`neowmind/step_account.py` 是全局训练计步，`neowmind/training_seeds.py` 是训练种子和进阶。测试在 `tests/` 下：`test_policy_network.py`、`test_advantages.py`、`test_learner.py`、`test_step_account.py` 在测试进程里直接调这些模块，不起训练程序的进程（`test_policy_network.py` 另有一项从真的宿主取帧）；`test_sampler.py` 只起采样端，测试自己当主控、学习端和各台宿主，一条消息一条消息地走；`test_train.py` 起整套进程、宿主用假的（`tests/fake_host.py`）；`test_real_host_step_accounting.py`、`test_real_host_training.py`、`test_action_representation.py` 对着真的宿主，要有构建好的宿主和固定版本副本。
 
 ## 输入
 
@@ -394,7 +394,7 @@ uv run python -m neowmind.train --host <宿主的可执行文件> --out <目录>
 
 一台宿主的连接断了、握手不成、发来不合协议的消息（包括不是它这次启动的完成回执）或者报了故障，采样端关掉这条连接、请主控确保那个进程退出。那一局打不下去了，采样端当场丢掉它还没交给学习端的部分：这台宿主待定的那一行，和它在还没交出去的批位里属于这一局的行。满了、还在等学习端的那一批也是还没交出去的：去掉这些行之后它不满了，采样端接着填它。已经交出去的不追回，不在崩溃点补价值，也不补死亡标签；这个训练种子不重打。
 
-进程退出由主控认定，再告诉采样端。采样端这时读那次启动的计步账本结清它的额度（见下一节）。训练段记宿主崩溃的次数和因此丢弃的局数。结清之后采样端才告诉主控，主控这时才重启这个位置；新的一次启动用新的启动编号和新的账本文件，从下一个训练种子开局。同一个位置 60 秒里重启超过 5 次，主控当它起不来，整个训练段以出错停下。
+进程退出由主控认定，再告诉采样端。采样端这时读那次启动的计步账本结清它的额度（见下一节）。训练段记宿主崩溃的次数和因此丢弃的局数。结清之后采样端才告诉主控，主控这时才重启这个位置；新的一次启动用新的启动编号和新的账本文件，从下一个训练种子开局。同一个位置 60 秒里启动超过 5 次（头一次启动也算），主控当它起不来，整个训练段以出错停下。
 
 宿主报格式容量不足（故障消息的原因是 1，或者进程以退出码 8 结束）不照上面走：这一局放不进帧的上限，跳过它接着训，训练数据里就少了这一类局面。训练段以 `format_capacity` 停下，不写权重文件。
 
@@ -436,7 +436,7 @@ uv run python -m neowmind.train --host <宿主的可执行文件> --out <目录>
 
 文本都按 UTF-8 编码；流名不能为空、不能带换行。宿主空出来就领下一个计数，计数同时是这一局的局编号。崩溃的局、停下时没打完的局用掉的计数不回收。
 
-一遍训练里另外三处随机数的起点同样由流名定，各用一条固定串，取 SHA-256(固定串 ‖ 换行 ‖ 流名) 的前 8 个字节按大端读成整数、去掉最高位：网络初始化 `neowmind/network-init/v1`，学习端打乱 `neowmind/learner-shuffle/v1`，采样端按概率抽动作 `neowmind/sampler-action/v1`。
+一遍训练里另外三处随机数的起点同样由流名定，各用一条固定串，取 SHA-256(固定串 ‖ 换行 ‖ 流名) 的前 8 个字节按大端读成整数、右移一位（丢掉最低位，得到一个 63 位的数）：网络初始化 `neowmind/network-init/v1`，学习端打乱 `neowmind/learner-shuffle/v1`，采样端按概率抽动作 `neowmind/sampler-action/v1`。
 
 ## 一个训练段留下什么
 
@@ -475,7 +475,7 @@ uv run python -m neowmind.train --host <宿主的可执行文件> --out <目录>
 | `stream`、`segment`、`target_steps` | 流名、训练段序号、目标 |
 | `simulation_steps`、`segment_steps`、`outstanding_quota` | 累计模拟步，其中这个训练段走的，收场时发出去还没结算的额度 |
 | `training_seed_count` | 下一个训练种子的计数 |
-| `batches_learned`、`network_decisions`、`discarded_decisions` | 学完的批数；写进过批位的网络决策数；停下时丢掉的网络决策数（没攒满的那一批和各台宿主待定的那一行） |
+| `batches_learned`、`network_decisions`、`discarded_decisions` | 学完的批数；写进批位的网络决策数，宿主退出时从批位里去掉的不算；停下时丢掉的网络决策数（没攒满的那一批和各台宿主待定的那一行） |
 | `seconds`、`steps_per_second` | 从开打到收场的时间，和这段时间里的训练速率 |
 | `runs_finished`、`runs_by_end`、`step_limit_runs` | 打完的训练局数，按结束原因分，其中触顶的 |
 | `host_crashes`、`runs_discarded_by_crash` | 宿主崩溃的次数，因此丢弃的训练局数 |
@@ -487,4 +487,4 @@ uv run python -m neowmind.train --host <宿主的可执行文件> --out <目录>
 | `learner` | 学习端每批记的量按训练段汇总：各批的平均，`value_losses` 逐项平均；`gradient_norm_max` 取各批里最大的，`skipped_steps` 取合计；每 100 批才记一次的两项不汇总 |
 | `machine` | 主控每 10 秒读一次的机器状态，给出平均和最大：CPU 频率 `cpu_mhz`，显卡温度 `gpu_temperature_c`、功率 `gpu_power_w`、利用率 `gpu_utilization_percent`。读不到的项不出现 |
 | `settings` | 采样端和学习端这一次用的设置 |
-| `hosts`、`host_launches`、`host_exit_codes` | 宿主数，各位置启动次数的合计，各位置的宿主历次退出码 |
+| `hosts`、`host_launches`、`host_exit_codes` | 宿主数，各位置启动次数的合计，各位置的宿主自己退出时的退出码（按先后；收场时由主控结束的不记，没有退出过的位置不出现） |

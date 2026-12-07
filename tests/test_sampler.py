@@ -364,6 +364,18 @@ def test_only_the_pending_decision_of_a_host_is_carried_across_a_change_of_weigh
     assert [row.values[0] > SHIFT / 2 for row in rows] == [False, True]
 
 
+def test_the_last_decision_of_a_run_that_hit_the_step_limit_is_handed_over_with_its_end(bench):
+    table = bench(hosts=2, batch=2)
+    first, _ = table.open(2)
+    first.decide()
+    first.decide()
+
+    first.end(fake_host.STEP_LIMIT)
+
+    rows = table.rows(table.handed_over())
+    assert [(row.host, row.end) for row in rows] == [(first.slot, None), (first.slot, EndReason.STEP_LIMIT)]
+
+
 @pytest.mark.parametrize("report_arrives_first", [True, False])
 def test_a_host_that_cannot_fit_a_frame_ends_the_segment(bench, report_arrives_first):
     table = bench(hosts=2, batch=2)

@@ -61,11 +61,16 @@ class Seen:
             candidate_length=forward.candidate_limit,
         )
         captured: list[torch.Tensor] = []
-        hook = forward.network.pointers[0].register_forward_hook(lambda _module, inputs, _output: captured.append(inputs[0]))
+        trunk: list[torch.Tensor] = []
+        hooks = [
+            forward.network.pointers[0].register_forward_hook(lambda _module, inputs, _output: captured.append(inputs[0])),
+            forward.network.final_norm.register_forward_hook(lambda _module, _inputs, output: trunk.append(output)),
+        ]
         try:
             scores, _values, self.length = forward(batch)
         finally:
-            hook.remove()
+            for hook in hooks:
+                hook.remove()
         encoder = forward.network.encoder
         with torch.no_grad():
             plan = encoder.plan(batch)
@@ -73,6 +78,8 @@ class Seen:
         self.scores = scores[0]
         # 打分头第一个指针那一路实际收到的输入：主干在目标槽上的输出，(候选动作, 宽度)。
         self.pointer_inputs = captured[0][0]
+        # 同一次前向里主干在每个槽上的输出，(槽, 宽度)。
+        self.trunk_outputs = trunk[0][0]
         self.target_slots = plan.pointer_slot[0, :, 0].tolist()
         self.record_slots = plan.record_slot[0].tolist()
         self.record_targets = plan.record_target[0].tolist()
@@ -175,6 +182,9 @@ def test_two_copies_of_a_card_with_different_costs_reach_the_scoring_head_in_the
     assert differing and all(COST_COLUMN <= column < COST_COLUMN + 3 for column in differing)
     assert not torch.equal(selection.slot_features[slots[0]], selection.slot_features[slots[1]])
     assert not torch.equal(selection.pointer_inputs[first], selection.pointer_inputs[second])
+    # 每个指针收到的是主干在它自己那个槽上的输出：两个对调了过不了。
+    assert torch.equal(selection.pointer_inputs[first], selection.trunk_outputs[slots[0]])
+    assert torch.equal(selection.pointer_inputs[second], selection.trunk_outputs[slots[1]])
     assert torch.isfinite(selection.scores[[first, second]]).all()
 
     # 照网络输入里的费用选，放到抽牌堆顶的就是那一张；照记录重走也是。

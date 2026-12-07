@@ -25,7 +25,7 @@ _ASCENSION_SPAN = 2**64
 
 
 def stream_seed(fixed: str, stream: str) -> int:
-    """这一遍在一处随机数上的起点：SHA-256(固定串 ‖ 换行 ‖ 流名) 的前 8 个字节按大端读成整数，去掉最高位。"""
+    """这一遍在一处随机数上的起点：SHA-256(固定串 ‖ 换行 ‖ 流名) 的前 8 个字节按大端读成整数，右移一位（63 位的数）。"""
     return int.from_bytes(hashlib.sha256(f"{fixed}\n{stream}".encode()).digest()[:8], "big") >> 1
 
 

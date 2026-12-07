@@ -184,6 +184,7 @@ def play(channel: Channel, meter: Meter, start: bytes, decisions: int, autos: in
     seed, ascension, _character, step_limit, run_id, grant, segment_id, launch = struct.unpack("<16s3i4xQi4xQQ", start)
     meter.begin_run(segment_id, launch, run_id, grant)
     steps = 0
+    answered = 0
     autos_before = 0
     facts: list[tuple[int, int, int]] = [(1, 0, 1)]
     reason = DEATH
@@ -202,6 +203,7 @@ def play(channel: Channel, meter: Meter, start: bytes, decisions: int, autos: in
         meter.grant(more)
         meter.register(wait=False)
         steps += 1
+        answered += 1
         facts = [(1, 0, decision + 2)] if decision % 2 else []
         autos_before = 0
         for _ in range(autos):
@@ -218,7 +220,7 @@ def play(channel: Channel, meter: Meter, start: bytes, decisions: int, autos: in
         Path(directories["record"], name + ".record").write_bytes(record)
     if directories["state"]:
         Path(directories["state"], name + ".states").write_bytes(b"fake-room-states\n")
-    channel.send(OUTCOME, outcome(run_id, reason, steps, min(decisions, steps), facts, record))
+    channel.send(OUTCOME, outcome(run_id, reason, steps, answered, facts, record))
 
 
 def main(argv: list[str]) -> int:

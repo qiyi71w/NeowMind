@@ -35,7 +35,7 @@ EXIT_AMBIGUOUS = 3
 # 采样端和学习端各占一个专用的物理核（它的全部逻辑核），宿主和主控用其余的。物理核不到这么多时不绑。
 MINIMUM_PHYSICAL_CORES_FOR_PINNING = 4
 TELEMETRY_INTERVAL = 10.0
-# 同一个位置在这么长的时间里重启超过这么多次，就当作起不来，整个训练段停下。
+# 同一个位置在这么长的时间里启动超过这么多次（头一次启动也算），就当作起不来，整个训练段停下。
 RESTART_WINDOW = 60.0
 RESTART_LIMIT = 5
 SHUTDOWN_WAIT = 60.0

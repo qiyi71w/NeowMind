@@ -161,9 +161,11 @@ def test_ascension_depends_only_on_the_seed_and_one_in_twenty_seeds_play_ascensi
 
 
 def test_each_random_number_start_of_a_stream_has_its_own_fixed_string():
-    assert stream_seed("neowmind/network-init/v1", "control-1") != stream_seed("neowmind/learner-shuffle/v1", "control-1")
+    # 公布的规则算出来的数：SHA-256 的前 8 个字节按大端读成整数，右移一位。
+    assert stream_seed("neowmind/network-init/v1", "control-1") == 0xABABA335485D8122 >> 1 == 6185080125372940433
+    assert stream_seed("neowmind/learner-shuffle/v1", "control-1") == 2201074906817471811
+    assert stream_seed("neowmind/sampler-action/v1", "control-1") == 5747059472173548226
     assert stream_seed("neowmind/network-init/v1", "control-1") != stream_seed("neowmind/network-init/v1", "control-2")
-    assert 0 <= stream_seed("neowmind/sampler-action/v1", "control-1") < 2**63
 
 
 STEP_BYTES = 16

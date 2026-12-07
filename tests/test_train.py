@@ -109,7 +109,10 @@ def test_a_run_that_hits_the_step_limit_is_counted_and_training_goes_on(tmp_path
 
     assert code == 0 and record["simulation_steps"] == 1_500
     assert record["step_limit_runs"] == record["runs_finished"] > 0
-    assert {summary["end_reason"] for summary in lines(segment / "summaries.jsonl")} == {"step_limit"}
+    summaries = lines(segment / "summaries.jsonl")
+    assert {summary["end_reason"] for summary in summaries} == {"step_limit"}
+    # 一局 9 步：5 个网络决策，其余是宿主自己走的。
+    assert {(summary["steps"], summary["client_decisions"]) for summary in summaries} == {(9, 5)}
     assert record["batches_learned"] >= 1
 
 
