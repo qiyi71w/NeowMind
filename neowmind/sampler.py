@@ -24,6 +24,8 @@ import torch
 from neowmind.advantages import NextDecision, RunEnd, combat_restarted, step_rewards
 from neowmind.batch_slots import BatchSlot
 from neowmind.host_protocol import (
+    EXIT_FRAME_CAPACITY,
+    FAULT_FRAME_CAPACITY,
     GLOBAL_STEP,
     EndReason,
     HostConnection,
@@ -49,6 +51,7 @@ RESULT_TARGET = "target_reached"  # 累计模拟步走到了目标
 RESULT_STOPPED = "stopped"  # 收到了停下的命令
 RESULT_AMBIGUOUS = "ambiguous_step"  # 有宿主退出时留下一个没法认定的在途动作
 RESULT_ERROR = "error"
+RESULT_CAPACITY = "format_capacity"  # 有宿主报格式容量不足：这一局放不进帧的上限，不能跳过它接着训
 
 
 def launch_id(slot: int, launch: int) -> int:
@@ -127,6 +130,7 @@ class _Host:
     slot_rows: int = 0  # 它在正在填的批位里有几行
     run_rows: int = 0  # 其中属于当前这一局的行数（宿主崩溃时丢的就是这些）
     last_ended: bool = True  # 它在正在填的批位里的最后一行是不是一局的最后一行
+    held: tuple[int, int, int] | None = None  # 选好了、压着没回的动作（步序、候选动作、随它追加的额度）：两个批位都满时不回
 
     @property
     def launch_id(self) -> int:
@@ -145,6 +149,11 @@ class _Window:
     fallback_forwards: int = 0
     host_wait: float = 0.0
     slot_wait: float = 0.0
+
+    def extend(self, later: _Window) -> None:
+        """把紧接着的一段并进来。"""
+        for name in ("steps", "low_ascension_steps", "forwards", "requests", "fallback_forwards", "host_wait", "slot_wait"):
+            setattr(self, name, getattr(self, name) + getattr(later, name))
 
 
 @dataclass
@@ -197,6 +206,7 @@ class Sampler:
         self._learned = 0
         self._weights: bytes | None = None  # 学习端发来、还没换上的权重
         self._results: deque[tuple[_Host, int, float, tuple[float, ...]]] = deque()  # 前向出来、还没处理完的
+        self._sealed_window: _Window | None = None  # 最近满的那一批之前攒的量：那一批要是又不满了，接着攒
         self._gather_deadline: float | None = None
         self._stopping: str | None = None
         self._stop_deadline = math.inf
@@ -238,8 +248,13 @@ class Sampler:
         for host in self._hosts:
             self._selector.register(host.listener, selectors.EVENT_READ, ("listener", host))
 
+    @property
+    def _stalled(self) -> bool:
+        """两个批位都满着：不回动作、不开局、不发额度，也不读宿主的消息，只等学习端。"""
+        return self._filling is None and self._forward is not None and self._stopping is None
+
     def _turn(self) -> None:
-        stalled = self._filling is None and self._forward is not None and self._stopping is None
+        stalled = self._stalled
         ready = self._ready_requests()
         now = time.monotonic()
         if not ready:
@@ -266,7 +281,7 @@ class Sampler:
                     self._on_master()
             elif kind == "learner":
                 self._on_learner()
-            elif self._filling is None and self._stopping is None and self._forward is not None:
+            elif self._stalled:
                 # 这一轮里批位刚满：宿主的消息留在套接字里，等学习端腾出批位再读。
                 continue
             elif kind == "listener":
@@ -340,9 +355,7 @@ class Sampler:
         self._started = now
         self._window = _Window(now)
         self._totals.host_wait = self._totals.slot_wait = 0.0
-        for host in self._hosts:
-            if host.connection is not None and host.run is None:
-                self._start_run(host)
+        self._resume()
 
     def _start_filling(self, slot: int) -> None:
         """开始填一个批位。新权重在这里换上：批的边界。"""
@@ -354,6 +367,8 @@ class Sampler:
         if self._weights is not None:
             self._forward.load_weights(read_weights_message(self._weights))
             self._weights = None
+            # 旧权重算出来、还没处理的结果不用了，那些帧用新权重重新前向：每台宿主只有待定的那一行是换权重之前抽的。
+            self._results.clear()
 
     def _on_learned(self, message: dict) -> None:
         self._learned += 1
@@ -372,10 +387,25 @@ class Sampler:
             self._queued = None
         if self._filling is None and self._stopping is None:
             self._start_filling(freed)
+            self._resume()
 
     def _send_batch(self, batch: dict) -> None:
+        """把满的批位交给学习端，连同这一刻的累计模拟步：学习率按它算。"""
+        batch["simulation_steps"] = self._seal_windows[batch["batch"]]["simulation_steps"] = self.account.completed
         self._learning = batch["slot"]
         self._learner.send(("learn", batch))
+
+    def _resume(self) -> None:
+        """有批位可填了：压着没回的动作现在回，没开局的宿主开局，等额度的宿主发额度。"""
+        for host in self._hosts:
+            if host.connection is None:
+                continue
+            if host.held is not None:
+                self._reply(host)
+            elif host.run is None:
+                self._start_run(host)
+            elif host.waiting_quota:
+                self._serve_quota(host)
 
     # ---- 宿主 ----
 
@@ -482,6 +512,8 @@ class Sampler:
                 host.request = _Request(payload, globals_, facts)
             elif kind == MessageType.RECEIPT:
                 receipt = parse_receipt(payload)
+                if receipt.launch_id != host.launch_id:
+                    raise ProtocolError(f"完成回执是启动 {receipt.launch_id} 的，这条连接上是启动 {host.launch_id}")
                 self._count_steps(host, self.account.settle(receipt))
                 host.waiting_quota = True
                 self._serve_quota(host)
@@ -489,7 +521,11 @@ class Sampler:
                 self._on_outcome(host, parse_outcome(payload))
             else:
                 raise ProtocolError(f"一局当中收到了 {kind!r}")
-        except (ProtocolError, HostFault, TimeoutError, OSError) as error:
+        except HostFault as error:
+            if error.code == FAULT_FRAME_CAPACITY and self._stopping is None:
+                self._abort(RESULT_CAPACITY, f"位置 {host.slot} 的宿主：{error}")
+            self._lose(host, str(error))
+        except (ProtocolError, TimeoutError, OSError) as error:
             self._lose(host, str(error))
         except AccountingError as error:
             self._abort(RESULT_ERROR, f"位置 {host.slot} 的宿主：{error}")
@@ -507,8 +543,8 @@ class Sampler:
                 self._window.low_ascension_steps += added
 
     def _serve_quota(self, host: _Host) -> None:
-        """给一台停在动作之前等额度的宿主发额度；没有可发的就让它等着。"""
-        if self._stopping is not None or self.account.available == 0:
+        """给一台停在动作之前等额度的宿主发额度；没有可发的、或者两个批位都满着，就让它等着。"""
+        if self._stopping is not None or self._filling is None or self.account.available == 0:
             return
         grant = self._top_up(host)
         host.waiting_quota = False
@@ -533,7 +569,7 @@ class Sampler:
         if host.pending is not None:
             # 触顶的局照常进数据，结尾和死亡一样：之后的价值是 0，不补奖励。
             self._commit(host, outcome.facts, RunEnd(outcome.end_reason, outcome.hp, outcome.max_hp))
-        if self._stopping is None:
+        if self._filling is not None:
             self._start_run(host)
 
     # ---- 前向和批位 ----
@@ -581,7 +617,8 @@ class Sampler:
             tally.fallback_forwards += int(length == self._forward.fallback_length)
 
     def _drain_results(self) -> None:
-        """把前向出来的结果一台一台处理掉：上一个网络决策成行，这一个留作待定，然后回动作。批位都满时停在这里。"""
+        """把前向出来的结果一台一台处理掉：上一个网络决策成行，这一个留作待定，然后回动作。
+        批位都满时停在这里；让批位满的那一台，动作压着不回，等腾出批位。"""
         while self._results and self._filling is not None and self._stopping is None:
             host, action, log_prob, values = self._results.popleft()
             request = host.request
@@ -593,10 +630,18 @@ class Sampler:
             sealed = pending is not None and self._commit(host, request.facts, None, seal=False)
             host.pending = _Pending(request.payload, request.globals, action, log_prob, values)
             host.request = None
-            host.quiet = False
+            host.held = (request.globals[GLOBAL_STEP], action, request.grant)
             if sealed:
                 self._seal()
-            self._send(host, lambda: host.connection.act(request.globals[GLOBAL_STEP], action, request.grant))
+            if self._filling is not None:
+                self._reply(host)
+
+    def _reply(self, host: _Host) -> None:
+        """把选好的动作回给这台宿主。"""
+        step, action, grant = host.held
+        host.held = None
+        host.quiet = False
+        self._send(host, lambda: host.connection.act(step, action, grant))
 
     def _commit(self, host: _Host, facts: tuple[tuple[int, int, int], ...], end: RunEnd | None, *, seal: bool = True) -> bool:
         """这台宿主待定的那个网络决策成了完整的一行，写进正在填的批位。批位满了返回真；seal 为真时当场交出去。"""
@@ -631,10 +676,9 @@ class Sampler:
         now = time.monotonic()
         window = self._window
         elapsed = max(now - window.started, 1e-9)
-        batch = {"slot": index, "batch": self._sealed, "simulation_steps": self.account.completed}
+        batch = {"slot": index, "batch": self._sealed}
         self._seal_windows[self._sealed] = {
             "batch": self._sealed,
-            "simulation_steps": self.account.completed,
             "seconds_since_start": now - self._started,
             "window_seconds": elapsed,
             "window_steps": window.steps,
@@ -645,6 +689,7 @@ class Sampler:
             "host_wait_share": window.host_wait / elapsed,
             "slot_wait_share": window.slot_wait / elapsed,
         }
+        self._sealed_window = window
         self._window = _Window(now)
         self._sealed += 1
         self._filling = None
@@ -652,14 +697,15 @@ class Sampler:
             self._send_batch(batch)
             self._start_filling(1 - index)
         else:
-            # 两个批位都满了：不再回动作，等学习端学完手上那一批。
+            # 两个批位都满了：不回动作、不开局、不发额度，等学习端学完手上那一批。
             self._queued = batch
             self._totals.slot_waits += 1
 
     # ---- 宿主退出 ----
 
     def _lose(self, host: _Host, why: str) -> None:
-        """这台宿主的连接坏了。它的进程死没死由主控认定：让主控确保它退出，等退出的消息再结清。"""
+        """这台宿主的连接坏了：它没打完的那一局打不下去了，还没交给学习端的部分这就丢掉。
+        它的进程死没死由主控认定：让主控确保它退出，等退出的消息再结清。"""
         if host.connection is None:
             return
         print(f"位置 {host.slot} 第 {host.launch} 次启动的宿主断了：{why}", flush=True)
@@ -667,25 +713,29 @@ class Sampler:
         host.connection.close()
         host.connection = None
         host.request = None
+        self._drop_rows(host)
         self._master.send(("kill", host.slot, host.launch))
 
     def _on_exited(self, host: _Host, launch: int, returncode: int) -> None:
         """主控认定这次启动的进程已经退出：凭计步账本结清，然后才让主控重启这个位置。"""
         if launch != host.launch:
             return
+        if returncode == EXIT_FRAME_CAPACITY and self._stopping is None:
+            self._abort(RESULT_CAPACITY, f"位置 {host.slot} 的宿主以退出码 {returncode} 结束：格式容量不足")
         self._lose(host, f"进程以 {returncode} 退出")
         if host.opened:
             path = self.directory / "ledgers" / ledger_name(host.slot, launch)
             try:
-                ledger = read_ledger(path) if path.exists() else None
-                added, _ = self.account.close_launch(host.launch_id, ledger)
+                added, _ = self.account.close_launch(host.launch_id, read_ledger(path))
             except AmbiguousStep as error:
                 self._abort(RESULT_AMBIGUOUS, str(error))
             except (LedgerError, AccountingError) as error:
                 self._abort(RESULT_ERROR, str(error))
             if host.run is not None:
                 self._count_steps(host, added)
-            self._discard_run(host)
+                host.run = None
+                if self._stopping is None:
+                    self._totals.runs_discarded_by_crash += 1
             host.opened = False
             if self._stopping is None:
                 self._totals.host_crashes += 1
@@ -698,30 +748,45 @@ class Sampler:
         if self._stopping is None:
             self._master.send(("settled", host.slot, launch))
 
-    def _discard_run(self, host: _Host) -> None:
-        """宿主崩溃时没打完的那一局：还没交给学习端的部分丢掉，已经交出去的不追回。"""
-        if host.run is None:
-            return
-        host.run = None
+    def _drop_rows(self, host: _Host) -> None:
+        """这台宿主没打完的那一局还没交给学习端的部分丢掉，已经交出去的不追回。
+        丢的是它待定的那一行、压着没回的动作，和它在还没交出去的批位里属于这一局的行。"""
         host.pending = None
+        host.held = None
         host.claimed = 0
-        if self._stopping is None:
-            self._totals.runs_discarded_by_crash += 1
-        if host.run_rows and self._filling is not None:
-            slot = self._slots[self._filling]
-            keep = [True] * slot.count
-            left = host.run_rows
-            for row in range(slot.count - 1, -1, -1):
-                if left == 0:
-                    break
-                if slot.host_of(row) == host.slot:
-                    keep[row] = False
-                    left -= 1
-            slot.remove(keep)
-            self._totals.decisions -= host.run_rows
-            host.slot_rows -= host.run_rows
-            host.run_rows = 0
-            host.last_ended = True
+        if not host.run_rows:
+            return
+        waiting = self._filling is None
+        if waiting:
+            if self._queued is None:
+                return  # 停下时两个批位都已经交出去了
+            self._reopen()
+        slot = self._slots[self._filling]
+        keep = [True] * slot.count
+        left = host.run_rows
+        for row in range(slot.count - 1, -1, -1):
+            if left == 0:
+                break
+            if slot.host_of(row) == host.slot:
+                keep[row] = False
+                left -= 1
+        slot.remove(keep)
+        self._totals.decisions -= host.run_rows
+        host.slot_rows -= host.run_rows
+        host.run_rows = 0
+        host.last_ended = True
+        if waiting and self._stopping is None:
+            self._resume()
+
+    def _reopen(self) -> None:
+        """满了、还在等学习端的那一批要去掉几行：它不满了，接着填它。"""
+        batch = self._queued
+        self._queued = None
+        self._filling = batch["slot"]
+        self._sealed -= 1
+        del self._seal_windows[batch["batch"]]
+        self._sealed_window.extend(self._window)
+        self._window = self._sealed_window
 
     # ---- 停下 ----
 

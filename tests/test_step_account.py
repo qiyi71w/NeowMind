@@ -7,7 +7,7 @@ import pytest
 from neowmind.advantages import NextDecision, RunEnd
 from neowmind.batch_slots import BatchSlot
 from neowmind.host_protocol import EndReason, Receipt
-from neowmind.step_account import AccountingError, AmbiguousStep, LedgerState, StepAccount, read_ledger, write_ledger
+from neowmind.step_account import AccountingError, AmbiguousStep, LedgerError, LedgerState, StepAccount, read_ledger, write_ledger
 from neowmind.training_seeds import TrainingSeeds, stream_seed, training_ascension, training_seed
 
 SEGMENT = 3
@@ -115,13 +115,16 @@ def test_a_launch_that_died_with_a_step_in_flight_cannot_be_settled():
     assert (steps.completed, steps.outstanding) == (1, 3)
 
 
-def test_a_launch_without_a_ledger_or_before_its_first_metered_run_only_returns_quota():
+def test_a_launch_that_died_before_its_first_metered_run_only_returns_quota():
     steps = account()
     steps.grant(A, 4)
-    steps.grant(B, 4)
-    assert steps.close_launch(A, None) == (0, 4)
-    assert steps.close_launch(B, LedgerState(False, 0, 0, 0, 0, 0, 0, 0, 0)) == (0, 4)
+    assert steps.close_launch(A, LedgerState(False, 0, 0, 0, 0, 0, 0, 0, 0)) == (0, 4)
     assert (steps.completed, steps.outstanding) == (0, 0)
+
+
+def test_a_ledger_that_cannot_be_read_is_an_error(tmp_path):
+    with pytest.raises(LedgerError, match="读不出来"):
+        read_ledger(tmp_path / "gone.ledger")
 
 
 def test_ledger_file_round_trips_through_the_fixed_layout(tmp_path):

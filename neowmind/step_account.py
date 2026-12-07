@@ -45,12 +45,16 @@ class LedgerError(Exception):
 
 
 def read_ledger(path: str | Path) -> LedgerState:
-    data = Path(path).read_bytes()
+    name = Path(path).name
+    try:
+        data = Path(path).read_bytes()
+    except OSError as error:
+        raise LedgerError(f"计步账本 {name} 读不出来：{error.strerror}") from error
     if len(data) != LEDGER_BYTES:
-        raise LedgerError(f"计步账本 {path} 有 {len(data)} 字节，应为 {LEDGER_BYTES} 字节")
+        raise LedgerError(f"计步账本 {name} 有 {len(data)} 字节，应为 {LEDGER_BYTES} 字节")
     magic, version, in_flight, *rest = _LEDGER.unpack(data)
     if magic != LEDGER_MAGIC or version != LEDGER_VERSION:
-        raise LedgerError(f"{path} 不是这个版本的计步账本")
+        raise LedgerError(f"{name} 不是这个版本的计步账本")
     return LedgerState(bool(in_flight), *rest)
 
 
@@ -160,23 +164,21 @@ class StepAccount:
         self.outstanding -= added
         return added
 
-    def close_launch(self, launch_id: int, ledger: LedgerState | None) -> tuple[int, int]:
+    def close_launch(self, launch_id: int, ledger: LedgerState) -> tuple[int, int]:
         """宿主的这次启动已经退出、不会再用额度：凭账本结清，返回（新算进 C 的步数，收回的额度）。
 
-        ledger 给 None 表示这次启动没留下账本（还没写就退出了）。账本里有在途的动作时抛 AmbiguousStep，什么都不动。
+        没用掉的额度要凭账本才收得回：宿主一启动就建账本，读不到账本的启动不能结清。账本里有在途的动作时抛
+        AmbiguousStep，什么都不动。
         """
         launch = self._launches[launch_id]
         if launch.closed:
             return 0, 0
-        added = 0
-        if ledger is not None:
-            if ledger.in_flight:
-                raise AmbiguousStep(f"启动 {launch_id} 退出时局 {ledger.run_id} 的第 {ledger.run_registered} 步登记了在途、没有记下完成")
-            if ledger.launch_id not in (0, launch_id):
-                raise AccountingError(f"启动 {launch_id} 的账本里记的是启动 {ledger.launch_id}")
-            # 启动编号是 0 的账本：这次启动还没开过计步的局，没有可结算的。
-            if ledger.launch_id == launch_id:
-                added = self.settle(ledger.receipt)
+        if ledger.in_flight:
+            raise AmbiguousStep(f"启动 {launch_id} 退出时局 {ledger.run_id} 的第 {ledger.run_registered} 步登记了在途、没有记下完成")
+        if ledger.launch_id not in (0, launch_id):
+            raise AccountingError(f"启动 {launch_id} 的账本里记的是启动 {ledger.launch_id}")
+        # 启动编号是 0 的账本：这次启动还没开过计步的局，没有可结算的。
+        added = self.settle(ledger.receipt) if ledger.launch_id == launch_id else 0
         reclaimed = launch.granted - launch.settled
         self.outstanding -= reclaimed
         launch.granted = launch.settled

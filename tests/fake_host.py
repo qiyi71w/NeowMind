@@ -135,7 +135,7 @@ class Meter:
         while state.granted == state.registered:
             assert wait, "回了动作却没有给额度"
             write_ledger(self.path, state)
-            self.channel.send(RECEIPT, struct.pack("<QQQii16x", state.segment_id, state.launch_id, state.run_id, state.run_completed, 0))
+            self.channel.send(RECEIPT, receipt(state.segment_id, state.launch_id, state.run_id, state.run_completed))
             reply = self.channel.receive()
             if reply is None:
                 sys.exit(7)
@@ -165,6 +165,19 @@ def hello() -> bytes:
     fixed += struct.pack("<2i", len(VOCABULARY), len(CONTENT_TABLE))
     fixed += b"zhs".ljust(8, b"\0") + b"fake".ljust(16, b"\0") + b"0".ljust(16, b"\0") + b"fake-profile".ljust(48, b"\0")
     return fixed.ljust(384, b"\0") + VOCABULARY + CONTENT_TABLE
+
+
+def receipt(segment_id: int, launch: int, run_id: int, completed: int) -> bytes:
+    """完成回执的载荷。"""
+    return struct.pack("<QQQii16x", segment_id, launch, run_id, completed, 0)
+
+
+def outcome(run_id: int, reason: int, steps: int, client_decisions: int, facts: list[tuple[int, int, int]], record: bytes) -> bytes:
+    """结局的载荷。"""
+    head = [reason, 0, 80, steps, client_decisions, 0, client_decisions, client_decisions, 0, 0, 0, 0, 3, 2, 0, 0, 0, 0, 0, 0, 0, 0]
+    payload = struct.pack("<Q22i", run_id, *head) + struct.pack("<i", len(facts))
+    payload += struct.pack("<24i", *[value for fact in facts for value in fact], *[0] * (24 - 3 * len(facts)))
+    return (payload + hashlib.sha256(record).digest()).ljust(256, b"\0")
 
 
 def play(channel: Channel, meter: Meter, start: bytes, decisions: int, autos: int, directories: dict[str, str | None]) -> None:
@@ -205,10 +218,7 @@ def play(channel: Channel, meter: Meter, start: bytes, decisions: int, autos: in
         Path(directories["record"], name + ".record").write_bytes(record)
     if directories["state"]:
         Path(directories["state"], name + ".states").write_bytes(b"fake-room-states\n")
-    head = [reason, 0, 80, steps, min(decisions, steps), 0, decisions, decisions, 0, 0, 0, 0, 3, 2, 0, 0, 0, 0, 0, 0, 0, 0]
-    outcome = struct.pack("<Q22i", run_id, *head) + struct.pack("<i", len(facts))
-    outcome += struct.pack("<24i", *[value for fact in facts for value in fact], *[0] * (24 - 3 * len(facts)))
-    channel.send(OUTCOME, (outcome + hashlib.sha256(record).digest()).ljust(256, b"\0"))
+    channel.send(OUTCOME, outcome(run_id, reason, steps, min(decisions, steps), facts, record))
 
 
 def main(argv: list[str]) -> int:
@@ -222,8 +232,9 @@ def main(argv: list[str]) -> int:
         if key in options:
             os.makedirs(options[key], exist_ok=True)
     channel = Channel(options["--socket"])
-    channel.send(HELLO, hello())
+    # 真宿主一启动就建账本，然后才握手。
     meter = Meter(channel, options["--ledger"], crashes)
+    channel.send(HELLO, hello())
     directories = {"record": options.get("--record-dir"), "state": options.get("--state-dir")}
     while (message := channel.receive()) is not None:
         kind, payload = message

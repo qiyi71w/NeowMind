@@ -1,0 +1,421 @@
+"""采样端一条消息一条消息地走：测试自己当主控、学习端和各台宿主，采样端是进程里的一个线程，网络在 CPU 上。
+
+看的是别处看不到的边界：交给学习端的批里到底是哪些行，两个批位都满时宿主收不收得到东西，哪些情形让训练段收场。
+帧是假宿主（tests/fake_host.py）编的小帧；进程、计步合计和真宿主上的验收在别的测试里。
+"""
+
+import copy
+import shutil
+import socket
+import struct
+import tempfile
+import threading
+import time
+from dataclasses import dataclass
+from multiprocessing.connection import Client, Connection
+from pathlib import Path
+
+import pytest
+import torch
+
+import fake_host
+from neowmind.batch_slots import BatchSlot
+from neowmind.host_protocol import EndReason
+from neowmind.learner import LearnerSettings
+from neowmind.learner_process import weights_message
+from neowmind.network_inputs import build_static_inputs
+from neowmind.policy_network import PolicyNetwork
+from neowmind.sampler import Sampler, SamplerSettings, launch_id, ledger_name
+from neowmind.step_account import LedgerState, write_ledger
+
+WAIT = 20.0  # 等一条该来的消息最多等这么久
+SILENCE = 0.5  # 这么久没有东西来，算采样端没有发
+SHIFT = 1000.0  # 换上的权重把价值头的输出整体抬这么多，好认出一行是哪份权重抽的
+
+
+@dataclass(frozen=True)
+class Row:
+    host: int
+    values: tuple[float, ...]
+    end: EndReason | None
+
+
+class Host:
+    """一台照协议说话的宿主，一步一步由测试推。和真宿主一样，一启动就建计步账本，然后才握手。"""
+
+    def __init__(self, bench: "Bench", slot: int, launch: int = 1) -> None:
+        self.slot = slot
+        self.launch = launch
+        self.ledger = bench.directory / "ledgers" / ledger_name(slot, launch)
+        write_ledger(self.ledger, LedgerState(False, 0, 0, 0, 0, 0, 0, 0, 0))
+        bench.master.send(("launching", slot, launch))
+        self.channel = fake_host.Channel(str(bench.sockets / f"host-{slot:02d}.sock"))
+        self.channel.sock.settimeout(WAIT)
+        self.channel.send(fake_host.HELLO, fake_host.hello())
+        self.run_id = -1
+        self.ascension = 0
+        self.step = 0  # 这一局已经完成的模拟步数
+
+    def started(self) -> int:
+        """等开局消息，返回它带来的额度。"""
+        kind, payload = self.channel.receive()
+        assert kind == fake_host.START_RUN
+        _seed, self.ascension, _character, _limit, self.run_id, grant, _segment, _launch = struct.unpack("<16s3i4xQi4xQQ", payload)
+        self.step = 0
+        return grant
+
+    def ask(self) -> None:
+        """发一帧：这一局走到了第 step 步，等采样端选动作。"""
+        self.channel.send(fake_host.STEP, fake_host.frame(self.step, 0, self.ascension, True, []))
+
+    def answered(self) -> None:
+        """等采样端回动作，然后把这一步算作走完。"""
+        kind, payload = self.channel.receive()
+        _candidate, step, _grant = struct.unpack_from("<3i", payload)
+        assert (kind, step) == (fake_host.ACTION, self.step)
+        self.step += 1
+
+    def decide(self) -> None:
+        self.ask()
+        self.answered()
+
+    def end(self, reason: int = fake_host.DEATH) -> None:
+        """这一局结束了。"""
+        self.channel.send(fake_host.OUTCOME, fake_host.outcome(self.run_id, reason, self.step, self.step, [], b"record"))
+
+    def granted(self) -> int:
+        """等额度消息，返回追加的额度。"""
+        kind, payload = self.channel.receive()
+        assert kind == fake_host.QUOTA
+        return struct.unpack_from("<i", payload)[0]
+
+    def silent(self) -> bool:
+        """采样端这一阵没有给它发任何东西。"""
+        self.channel.sock.settimeout(SILENCE)
+        try:
+            self.channel.sock.recv(1, socket.MSG_PEEK)
+        except TimeoutError:
+            return True
+        finally:
+            self.channel.sock.settimeout(WAIT)
+        return False
+
+    def book(self, completed: int, granted: int) -> None:
+        """它的计步账本：这一局完成了 completed 步，没有在途的动作。"""
+        write_ledger(self.ledger, LedgerState(False, 1, launch_id(self.slot, self.launch), self.run_id, completed, completed, granted, completed, completed))
+
+
+class Bench:
+    def __init__(self, directory: Path, *, hosts: int, batch: int, target: int = 10**6, gather_wait: float = 0.05) -> None:
+        self.directory = directory
+        (directory / "ledgers").mkdir(parents=True)
+        # Unix 域套接字的路径有长度上限：不放在测试的临时目录下。
+        self.sockets = Path(tempfile.mkdtemp(prefix="nm-"))
+        settings = SamplerSettings(
+            stream="bench",
+            segment=1,
+            target_steps=target,
+            hosts=hosts,
+            gather_wait=gather_wait,
+            common_length=10,
+            device="cpu",
+            compiled=False,
+            fp16=False,
+            host_timeout=1.0,
+        )
+        self.sampler = Sampler(settings, LearnerSettings(batch_decisions=batch), directory, self.sockets)
+        self.status: dict | None = None
+        self.error: BaseException | None = None
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+        control = str(self.sockets / "control.sock")
+        self.master = Client(control, family="AF_UNIX")
+        self.master.send(("hello", "master"))
+        self.learner = Client(control, family="AF_UNIX")
+        self.learner.send(("hello", "learner"))
+        self.hosts: list[Host] = []
+        self.slots: list[BatchSlot] = []
+        self.network: PolicyNetwork | None = None
+
+    def _run(self) -> None:
+        try:
+            self.status = self.sampler.run()
+        except BaseException as error:  # 留给 close 报出来
+            self.error = error
+
+    def open(self, count: int) -> list[Host]:
+        """count 台宿主连上来，学习端发初始权重，各台开局。"""
+        self.hosts = [Host(self, slot) for slot in range(count)]
+        kind, start = self.receive(self.learner)
+        assert kind == "init"
+        rows = start["learner_settings"]["batch_decisions"]
+        self.slots = [BatchSlot.attach(name, rows, start["hosts"], start["step_bytes"]) for name in start["slots"]]
+        torch.manual_seed(0)
+        self.network = PolicyNetwork(start["network_size"], build_static_inputs(start["vocabulary"], start["content_table"]))
+        self.learner.send(("weights", {"version": 0}))
+        self.learner.send_bytes(weights_message(self.network))
+        for host in self.hosts:
+            host.started()
+        return self.hosts
+
+    def shifted_network(self) -> PolicyNetwork:
+        """和初始权重只差价值头输出的偏置。"""
+        network = copy.deepcopy(self.network)
+        with torch.no_grad():
+            network.value_out.bias += SHIFT
+        return network
+
+    def receive(self, connection: Connection):
+        assert connection.poll(WAIT), "等不到消息"
+        return connection.recv()
+
+    def verdict(self) -> tuple:
+        """主控收到的下一条消息，请它杀进程的那种不算。"""
+        while (message := self.receive(self.master))[0] == "kill":
+            pass
+        return message
+
+    def handed_over(self) -> dict:
+        """学习端收到了一批。"""
+        kind, batch = self.receive(self.learner)
+        assert kind == "learn"
+        return batch
+
+    def rows(self, batch: dict) -> list[Row]:
+        """这一批的各行，按写入的先后。"""
+        slot = self.slots[batch["slot"]]
+        owners = [slot.host_of(row) for row in range(slot.rows)]
+        segments = dict(zip(sorted(set(owners)), slot.segments(slot.rows)))
+        taken = dict.fromkeys(segments, 0)
+        rows = []
+        for owner in owners:
+            decision = segments[owner].decisions[taken[owner]]
+            taken[owner] += 1
+            rows.append(Row(owner, decision.values, decision.end.reason if decision.end else None))
+        return rows
+
+    def learned(self, batch: dict, network: PolicyNetwork | None = None) -> None:
+        """学习端学完了这一批，发回权重；等采样端收到。"""
+        log = self.directory / "batches.jsonl"
+        before = len(log.read_text().splitlines())
+        report = {"slot": batch["slot"], "batch": batch["batch"], "version": batch["batch"] + 1, "report": {"batch": batch["batch"]}, "seconds": 0.0}
+        self.learner.send(("learned", report))
+        self.learner.send_bytes(weights_message(network or self.network))
+        deadline = time.monotonic() + WAIT
+        while len(log.read_text().splitlines()) == before:
+            assert time.monotonic() < deadline, "采样端没有收下学完的消息"
+            time.sleep(0.01)
+
+    def caught_up(self) -> None:
+        """等采样端把已经到了的消息处理完。"""
+        time.sleep(SILENCE)
+
+    def exited(self, host: Host, returncode: int = -9) -> None:
+        """主控认定这台宿主的进程退出了。"""
+        host.channel.sock.close()
+        self.master.send(("exited", host.slot, host.launch, returncode))
+
+    def stop(self) -> dict:
+        """主控让采样端停下；学习端学完交来的批，各台宿主被请走时照办。返回采样端收场时记的量。"""
+        self.master.send(("stop",))
+        deadline = time.monotonic() + WAIT
+        while time.monotonic() < deadline:
+            if self.learner.poll(0.01):
+                kind, message = self.learner.recv()
+                if kind == "learn":
+                    self.learned(message)
+                elif kind == "stop":
+                    self.learner.send(("stopped", {}))
+            if self.master.poll(0.01):
+                message = self.master.recv()
+                if message[0] == "kill":
+                    self.exited(self.hosts[message[1]])
+                elif message[0] == "finished":
+                    return message[1]
+        raise AssertionError("采样端没有收场")
+
+    def close(self) -> None:
+        # 主控和学习端的连接一断采样端就收场；宿主的连接等它收场之后再关，免得它这时还在给宿主发东西。
+        for connection in (self.master, self.learner):
+            connection.close()
+        self.thread.join(WAIT)
+        for host in self.hosts:
+            host.channel.sock.close()
+        for slot in self.slots:
+            slot.close()
+        shutil.rmtree(self.sockets, ignore_errors=True)
+        assert not self.thread.is_alive(), "采样端没有退出"
+        if self.error is not None:
+            raise self.error
+
+
+@pytest.fixture
+def bench(tmp_path):
+    benches: list[Bench] = []
+
+    def make(**options) -> Bench:
+        benches.append(Bench(tmp_path / f"segment-{len(benches)}", **options))
+        return benches[-1]
+
+    yield make
+    for made in benches:
+        made.close()
+
+
+def test_no_host_is_answered_while_both_batch_slots_are_full(bench):
+    table = bench(hosts=2, batch=2)
+    first, _ = table.open(2)
+    for _ in range(3):
+        first.decide()
+    learning = table.handed_over()
+    first.decide()
+
+    # 这一帧让第二个批位也满了，学习端还在学上一批。
+    first.ask()
+    assert first.silent()
+
+    table.learned(learning)
+    first.answered()
+
+
+def test_no_run_starts_and_no_quota_is_granted_while_both_batch_slots_are_full(bench):
+    # 目标正好是三台宿主开局时各拿的 16 步：之后没有可发的额度，直到有宿主把没用的还回来。
+    table = bench(hosts=3, batch=2, target=48)
+    first, waiting, idle = table.open(3)
+    waiting.step = 16
+    waiting.channel.send(fake_host.RECEIPT, fake_host.receipt(1, launch_id(waiting.slot, 1), waiting.run_id, 16))
+    for _ in range(3):
+        first.decide()
+    learning = table.handed_over()
+    first.decide()
+
+    # 这一局的结局让第二个批位也满了。
+    first.end()
+    assert first.silent()
+    # 一台宿主退出，还回 16 步额度：等额度的那一台这时也不该拿到。
+    table.exited(idle)
+    assert table.verdict() == ("settled", idle.slot, 1)
+    assert waiting.silent()
+
+    table.learned(learning)
+    # first 上一局还剩 12 步额度，开局时补到 16；还回来的其余 12 步给了等额度的那一台。
+    assert first.started() == 4
+    assert waiting.granted() == 12
+
+
+def test_a_crashed_run_leaves_the_full_batch_that_was_still_waiting_for_the_learner(bench):
+    table = bench(hosts=2, batch=2)
+    first, crashing = table.open(2)
+    for _ in range(3):
+        first.decide()
+    learning = table.handed_over()
+    crashing.decide()
+    crashing.decide()
+    # 第二个批位满了：里面一行是 crashing 的，一行是 first 的。学习端还在学上一批，这一批还没交。
+    first.ask()
+    table.caught_up()
+
+    table.exited(crashing)
+    assert table.verdict() == ("settled", crashing.slot, 1)
+    # 少了一行，批位不满了：first 接着走，再填满它。
+    first.answered()
+    first.ask()
+    table.learned(learning)
+
+    assert [row.host for row in table.rows(table.handed_over())] == [first.slot, first.slot]
+
+
+def test_a_run_whose_connection_broke_is_dropped_before_its_batch_is_handed_over(bench):
+    table = bench(hosts=2, batch=2)
+    first, broken = table.open(2)
+    broken.decide()
+    broken.decide()
+    broken.channel.sock.close()
+    assert table.receive(table.master) == ("kill", broken.slot, 1)
+
+    # 主控还没认定那个进程退出，批位就又进了行。
+    for _ in range(3):
+        first.decide()
+
+    assert [row.host for row in table.rows(table.handed_over())] == [first.slot, first.slot]
+
+
+def test_only_the_pending_decision_of_a_host_is_carried_across_a_change_of_weights(bench):
+    table = bench(hosts=2, batch=2, gather_wait=0.3)
+    first, second = table.open(2)
+    first.decide()
+    first.decide()
+    second.decide()
+    first.decide()
+    table.learned(table.handed_over(), table.shifted_network())
+    second.decide()
+
+    # 两台的帧进同一次前向（还是旧权重）。first 的结果填满了批位，采样端在这里换上新权重；second 的结果还没处理。
+    first.ask()
+    second.ask()
+    first.answered()
+    second.answered()
+    table.learned(table.handed_over(), table.shifted_network())
+    second.decide()
+
+    # second 在新的一批里有两行：换权重时待定的那一行是旧权重抽的，之后的那一行要是新权重抽的。
+    rows = table.rows(table.handed_over())
+    assert [row.host for row in rows] == [second.slot, second.slot]
+    assert [row.values[0] > SHIFT / 2 for row in rows] == [False, True]
+
+
+@pytest.mark.parametrize("report_arrives_first", [True, False])
+def test_a_host_that_cannot_fit_a_frame_ends_the_segment(bench, report_arrives_first):
+    table = bench(hosts=2, batch=2)
+    first, _ = table.open(2)
+    first.decide()
+
+    if report_arrives_first:
+        first.channel.send(fake_host.FAULT, struct.pack("<i252s", 1, "基本记录放不下".encode()))
+    else:
+        table.exited(first, returncode=8)
+
+    verdict = table.verdict()
+    assert verdict[0] == "finished" and verdict[1]["result"] == "format_capacity"
+    assert table.receive(table.learner) == ("abort", None)
+
+
+def test_a_batch_that_waited_for_the_learner_is_handed_over_with_the_step_count_of_that_moment(bench):
+    table = bench(hosts=2, batch=2)
+    first, other = table.open(2)
+    for _ in range(3):
+        first.decide()
+    learning = table.handed_over()
+    first.decide()
+    first.ask()
+    table.caught_up()
+    assert learning["simulation_steps"] == 2
+    # 第二批满的时候累计 4 步。它等学习端的时候，另一台宿主退出，账本里有 5 步完成了还没结算。
+    other.book(completed=5, granted=16)
+    table.exited(other)
+    assert table.verdict() == ("settled", other.slot, 1)
+
+    table.learned(learning)
+
+    assert table.handed_over()["simulation_steps"] == 9
+
+
+def test_a_receipt_for_another_launch_is_not_settled(bench):
+    table = bench(hosts=2, batch=2)
+    first, second = table.open(2)
+
+    first.channel.send(fake_host.RECEIPT, fake_host.receipt(1, launch_id(second.slot, 1), second.run_id, 3))
+
+    assert table.stop()["simulation_steps"] == 0
+
+
+def test_a_launch_whose_ledger_is_gone_ends_the_segment(bench):
+    table = bench(hosts=2, batch=2)
+    first, _ = table.open(2)
+    first.decide()
+    first.ledger.unlink()
+
+    table.exited(first)
+
+    verdict = table.verdict()
+    assert verdict[0] == "finished" and verdict[1]["result"] == "error" and "账本" in verdict[1]["detail"]

@@ -42,6 +42,8 @@ FAULT_BYTES = 256
 HELLO_FIXED_BYTES = 384
 QUOTA_BYTES = 16
 RECEIPT_BYTES = 48
+FAULT_FRAME_CAPACITY = 1  # 故障消息里的原因：格式容量不足
+EXIT_FRAME_CAPACITY = 8  # 宿主因格式容量不足结束时的退出码
 
 # 全局字段的下标（只列客户端自己要用的；完整的表见设计文档）。
 GLOBAL_STEP = 0
