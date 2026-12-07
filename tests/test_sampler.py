@@ -437,13 +437,16 @@ def test_a_launch_whose_ledger_is_gone_ends_the_segment(bench):
     assert verdict[0] == "finished" and verdict[1]["result"] == "error" and "账本" in verdict[1]["detail"]
 
 
-def test_a_host_killed_with_a_step_in_flight_leaves_its_crash_and_confirmed_steps_in_the_record(bench):
+@pytest.mark.parametrize("after_stop", [False, True])
+def test_a_host_killed_with_a_step_in_flight_leaves_its_crash_and_confirmed_steps_in_the_record(bench, after_stop):
     table = bench(hosts=2, batch=2)
     first, _ = table.open(2)
     first.decide()
     first.decide()
     # 采样端从帧里只结算到第 1 步。账本里记下完成的有 3 步，第 4 步登记了在途。
     write_ledger(first.ledger, LedgerState(True, 1, launch_id(first.slot, 1), first.run_id, 3, 4, 17, 4, 3))
+    if after_stop:
+        table.master.send(("stop",))
 
     table.exited(first)
 

@@ -478,7 +478,7 @@ uv run python -m neowmind.train --host <宿主的可执行文件> --out <目录>
 | `batches_learned`、`network_decisions`、`discarded_decisions` | 学完的批数；写进批位的网络决策数，宿主退出时从批位里去掉的不算；停下时丢掉的网络决策数（没攒满的那一批和各台宿主待定的那一行） |
 | `seconds`、`steps_per_second` | 从开打到收场的时间，和这段时间里的训练速率 |
 | `runs_finished`、`runs_by_end`、`step_limit_runs` | 打完的训练局数，按结束原因分，其中触顶的 |
-| `host_crashes`、`runs_discarded_by_crash` | 宿主崩溃的次数（握过手的启动在停下之前退出，让训练段以 `ambiguous_step` 收场的那一次算在内），因此丢弃的训练局数 |
+| `host_crashes`、`runs_discarded_by_crash` | 宿主崩溃的次数（握过手的启动在停下之前退出；让训练段以 `ambiguous_step` 收场的那一次，停下之前还是停下期间都算），因此丢弃的训练局数 |
 | `combat_changes_without_facts` | 学习端会当成同一场战斗、其实换了一场的次数，见"优势和价值头的学习目标"里战斗内那条链 |
 | `low_ascension_step_share` | 进阶 0 的局占的模拟步比例 |
 | `forwards`、`requests_per_forward`、`fallback_forwards` | 采样端的前向次数、每次前向带的请求数、走保底档的前向次数 |

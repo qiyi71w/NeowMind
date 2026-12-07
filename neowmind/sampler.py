@@ -733,8 +733,7 @@ class Sampler:
                 # 作废的训练段也记下这一次崩溃，和账本里确认完成的步。
                 if host.run is not None:
                     self._count_steps(host, error.settled)
-                if self._stopping is None:
-                    self._totals.host_crashes += 1
+                self._totals.host_crashes += 1
                 self._abort(RESULT_AMBIGUOUS, str(error))
             except (LedgerError, AccountingError) as error:
                 self._abort(RESULT_ERROR, str(error))
