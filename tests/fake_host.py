@@ -1,0 +1,236 @@
+"""假宿主：照宿主协议（格式版本 6）说话的夹具，不加载游戏。命令行和真宿主的 serve 相同，训练程序的主控可以直接起它。
+
+它只对协议和计步这一层算证据：帧是编造的小帧，一局的走向按环境变量 NEOWMIND_FAKE_HOST 里的 JSON 定：
+
+- decisions：一局有几个网络决策（默认 6）。
+- autos：每个网络决策之后宿主自己走几步（默认 1）。
+- crashes：一组 {"slot", "launch", "step", "phase"}。那个位置的那一次启动，在它启动以来的第 step 个模拟步上自己退出：
+  phase 是 "in_flight" 时在登记了在途、还没记下完成的时候退出；是 "completed" 时在记下完成之后、发下一条消息之前退出。
+
+额度、在途标志和完成步序照真宿主的规矩记进计步账本。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import socket
+import struct
+import sys
+from dataclasses import replace
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from neowmind.step_account import LedgerState, write_ledger  # noqa: E402
+
+MAGIC = 0x484D574E
+VERSION = 6
+HELLO, START_RUN, STEP, ACTION, OUTCOME, FAULT, QUOTA, RECEIPT = range(1, 9)
+ENTITY_LIMIT = 8
+CANDIDATE_LIMIT = 4
+DEATH, STEP_LIMIT = 2, 3
+PLAYER, ENEMY, HAND_CARD, OPTION = 1, 2, 5, 9
+
+# 编造的词表和内容表，不含游戏内容。第 i 行的编号是 i + 2。
+VOCABULARY_NAMES = [
+    "model:CHARACTER.IRONCLAD",
+    "model:CARD.ALPHA",
+    "model:CARD.BETA",
+    "model:MONSTER.FOE",
+    "enum:CardType.Attack",
+    "event_option:SOME_EVENT.LEAVE",
+]
+HERO, ALPHA, BETA, FOE, ATTACK_TYPE, LEAVE = range(2, 8)
+
+
+def _card(cost: int, damage: int) -> dict:
+    level = {"cost": cost, "costs_x": False, "star_cost": -1, "star_costs_x": False, "keywords": [], "vars": [{"name": "Damage", "type": "DamageVar", "value": damage}]}
+    return {"kind": "card", "type": ATTACK_TYPE, "pool": 0, "max_upgrade_level": 0, "gains_block": cost == 1, "tags": [], "levels": [level], "commands": ["Cmd.Hit"], "hooks": ["OnPlay"], "names": []}
+
+
+CONTENT_ROWS = {ALPHA: _card(2, 6), BETA: _card(1, 9), FOE: {"kind": "monster", "min_initial_hp": 40, "max_initial_hp": 44}}
+VOCABULARY = "".join(f"{name}\n" for name in VOCABULARY_NAMES).encode()
+CONTENT_TABLE = "".join(json.dumps(CONTENT_ROWS.get(index + 2, {})) + "\n" for index in range(len(VOCABULARY_NAMES))).encode()
+
+
+def frame(step: int, autos_before: int, ascension: int, in_combat: bool, facts: list[tuple[int, int, int]]) -> bytes:
+    """一帧：玩家、一个敌人或两个选项，两个候选动作。"""
+    header = [0] * 40
+    entities: list[list[int]] = [[PLAYER, HERO, 0, -1, 0, 60, 80] + [0] * 13]
+    candidates: list[list[int]]
+    if in_combat:
+        entities.append([ENEMY, FOE, 0, -1, 0, 30, 44] + [0] * 13)
+        entities.append([HAND_CARD, ALPHA, 1, -1, 0, 2] + [0] * 14)
+        candidates = [[2, -1, -1, 0, 0, 0, 0, 0], [1, 2, 1, 6, 0, 0, 0, 0]]
+    else:
+        entities.append([OPTION, LEAVE, 0, -1, 0] + [0] * 15)
+        entities.append([OPTION, LEAVE, 0, -1, 0] + [0] * 15)
+        candidates = [[7, 1, -1, 0, 0, 0, 0, 0], [7, 2, -1, 0, 0, 0, 0, 0]]
+    header[0], header[1], header[2], header[7] = step, 1 if in_combat else 2, ascension, int(in_combat)
+    header[21] = header[23] = len(entities)
+    header[22] = header[24] = len(candidates)
+    header[25], header[26] = autos_before, len(facts)
+    ints = header + [value for fact in facts for value in fact] + [0] * (3 * (8 - len(facts)))
+    for index in range(ENTITY_LIMIT):
+        ints += entities[index] if index < len(entities) else [0] * 20
+    for index in range(CANDIDATE_LIMIT):
+        ints += candidates[index] if index < len(candidates) else [0] * 8
+    return struct.pack(f"<{len(ints)}i", *ints)
+
+
+class Channel:
+    def __init__(self, path: str) -> None:
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.connect(path)
+        self.sent = 0
+        self.received = 0
+
+    def send(self, kind: int, payload: bytes) -> None:
+        self.sock.sendall(struct.pack("<IHHII", MAGIC, VERSION, kind, len(payload), self.sent) + payload)
+        self.sent += 1
+
+    def receive(self) -> tuple[int, bytes] | None:
+        header = self._read(16)
+        if header is None:
+            return None
+        magic, version, kind, length, sequence = struct.unpack("<IHHII", header)
+        assert (magic, version, sequence) == (MAGIC, VERSION, self.received), "消息头不对"
+        self.received += 1
+        payload = self._read(length)
+        assert payload is not None, "消息读到一半连接断了"
+        return kind, payload
+
+    def _read(self, length: int) -> bytes | None:
+        data = b""
+        while len(data) < length:
+            chunk = self.sock.recv(length - len(data))
+            if not chunk:
+                return None
+            data += chunk
+        return data
+
+
+class Meter:
+    """宿主一侧的额度和完成记录，规矩和真宿主的一样。"""
+
+    def __init__(self, channel: Channel, path: str, crashes: list[dict]) -> None:
+        self.channel = channel
+        self.path = path
+        self.state = LedgerState(False, 0, 0, 0, 0, 0, 0, 0, 0)
+        self.crash_at = {crash["step"]: crash["phase"] for crash in crashes}
+        write_ledger(path, self.state)
+
+    def begin_run(self, segment_id: int, launch: int, run_id: int, grant: int) -> None:
+        self.state = replace(self.state, segment_id=segment_id, launch_id=launch, run_id=run_id, run_completed=0, run_registered=0, granted=self.state.granted + grant)
+        write_ledger(self.path, self.state)
+
+    def grant(self, count: int) -> None:
+        self.state = replace(self.state, granted=self.state.granted + count)
+
+    def register(self, wait: bool) -> None:
+        state = self.state
+        while state.granted == state.registered:
+            assert wait, "回了动作却没有给额度"
+            write_ledger(self.path, state)
+            self.channel.send(RECEIPT, struct.pack("<QQQii16x", state.segment_id, state.launch_id, state.run_id, state.run_completed, 0))
+            reply = self.channel.receive()
+            if reply is None:
+                sys.exit(7)
+            kind, payload = reply
+            assert kind == QUOTA, "等额度时收到了别的消息"
+            self.grant(struct.unpack_from("<i", payload)[0])
+            state = self.state
+        self.state = replace(state, in_flight=True, registered=state.registered + 1, run_registered=state.run_registered + 1)
+        write_ledger(self.path, self.state)
+        if self.crash_at.get(self.state.registered) == "in_flight":
+            os._exit(9)
+
+    def complete(self) -> None:
+        state = self.state
+        if not state.in_flight:
+            return
+        self.state = replace(state, in_flight=False, completed=state.completed + 1, run_completed=state.run_completed + 1)
+        write_ledger(self.path, self.state)
+        if self.crash_at.get(self.state.completed) == "completed":
+            os._exit(9)
+
+
+def hello() -> bytes:
+    fixed = struct.pack("<8i", ENTITY_LIMIT, CANDIDATE_LIMIT, 40, 20, 8, 8, len(VOCABULARY_NAMES) + 2, 4)
+    fixed += struct.pack("<4i", 2, 6, 7, 8) + struct.pack("<4i", 4, 1, 1, 0)
+    fixed += hashlib.sha256(VOCABULARY).digest() + hashlib.sha256(CONTENT_TABLE).digest() + bytes(96)
+    fixed += struct.pack("<2i", len(VOCABULARY), len(CONTENT_TABLE))
+    fixed += b"zhs".ljust(8, b"\0") + b"fake".ljust(16, b"\0") + b"0".ljust(16, b"\0") + b"fake-profile".ljust(48, b"\0")
+    return fixed.ljust(384, b"\0") + VOCABULARY + CONTENT_TABLE
+
+
+def play(channel: Channel, meter: Meter, start: bytes, decisions: int, autos: int, directories: dict[str, str | None]) -> None:
+    seed, ascension, _character, step_limit, run_id, grant, segment_id, launch = struct.unpack("<16s3i4xQi4xQQ", start)
+    meter.begin_run(segment_id, launch, run_id, grant)
+    steps = 0
+    autos_before = 0
+    facts: list[tuple[int, int, int]] = [(1, 0, 1)]
+    reason = DEATH
+    for decision in range(decisions):
+        meter.complete()
+        if steps >= step_limit:
+            reason = STEP_LIMIT
+            break
+        channel.send(STEP, frame(steps, autos_before, ascension, decision % 3 != 2, facts))
+        reply = channel.receive()
+        if reply is None:
+            sys.exit(7)
+        kind, payload = reply
+        candidate, step, more = struct.unpack_from("<3i", payload)
+        assert kind == ACTION and step == steps and 0 <= candidate < 2, "动作不合协议"
+        meter.grant(more)
+        meter.register(wait=False)
+        steps += 1
+        facts = [(1, 0, decision + 2)] if decision % 2 else []
+        autos_before = 0
+        for _ in range(autos):
+            meter.complete()
+            if steps >= step_limit:
+                break
+            meter.register(wait=True)
+            steps += 1
+            autos_before += 1
+    meter.complete()
+    name = f"run-{run_id:016x}"
+    record = f"fake-record seed {seed.rstrip(b'\0').decode()} ascension {ascension} steps {steps}\n".encode()
+    if directories["record"]:
+        Path(directories["record"], name + ".record").write_bytes(record)
+    if directories["state"]:
+        Path(directories["state"], name + ".states").write_bytes(b"fake-room-states\n")
+    head = [reason, 0, 80, steps, min(decisions, steps), 0, decisions, decisions, 0, 0, 0, 0, 3, 2, 0, 0, 0, 0, 0, 0, 0, 0]
+    outcome = struct.pack("<Q22i", run_id, *head) + struct.pack("<i", len(facts))
+    outcome += struct.pack("<24i", *[value for fact in facts for value in fact], *[0] * (24 - 3 * len(facts)))
+    channel.send(OUTCOME, (outcome + hashlib.sha256(record).digest()).ljust(256, b"\0"))
+
+
+def main(argv: list[str]) -> int:
+    assert argv[0] == "serve", "假宿主只有 serve"
+    options = dict(zip(argv[1::2], argv[2::2]))
+    config = json.loads(os.environ.get("NEOWMIND_FAKE_HOST", "{}"))
+    slot = int(re.search(r"host-(\d+)\.sock$", options["--socket"]).group(1))
+    launch = int(re.search(r"launch-(\d+)\.ledger$", options["--ledger"]).group(1))
+    crashes = [crash for crash in config.get("crashes", []) if (crash["slot"], crash["launch"]) == (slot, launch)]
+    for key in ("--record-dir", "--state-dir"):
+        if key in options:
+            os.makedirs(options[key], exist_ok=True)
+    channel = Channel(options["--socket"])
+    channel.send(HELLO, hello())
+    meter = Meter(channel, options["--ledger"], crashes)
+    directories = {"record": options.get("--record-dir"), "state": options.get("--state-dir")}
+    while (message := channel.receive()) is not None:
+        kind, payload = message
+        assert kind == START_RUN, "两局之间只接受开局"
+        play(channel, meter, payload, config.get("decisions", 6), config.get("autos", 1), directories)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

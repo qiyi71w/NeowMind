@@ -1,7 +1,7 @@
 """宿主协议的客户端一侧：在 Unix 域套接字上监听，等宿主连上来，收握手、发开局、逐帧收观测并回动作。
 
 各消息和字段的定义在宿主一侧的 host/NeowMind.Protocol/Wire.cs 和 docs/host-design.md；
-这里的常量与格式版本 5 对应，握手时会与宿主报的数逐项核对。
+这里的常量与格式版本 6 对应，握手时会与宿主报的数逐项核对。
 """
 
 from __future__ import annotations
@@ -15,7 +15,7 @@ from enum import IntEnum
 from pathlib import Path
 
 MAGIC = 0x484D574E
-FORMAT_VERSION = 5
+FORMAT_VERSION = 6
 
 GLOBAL_FIELD_COUNT = 40
 ENTITY_FIELD_COUNT = 20
@@ -32,11 +32,16 @@ UNKNOWN_ID = 1
 FIRST_VOCABULARY_ID = 2
 
 SEED_BYTES = 16
+# 游戏生成种子用的字符表和长度：开局消息里的种子要是这种规范写法（大写，不含 O 和 I）。
+SEED_ALPHABET = "0123456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+SEED_LENGTH = 12
 START_RUN_BYTES = 64
 ACTION_BYTES = 16
 OUTCOME_BYTES = 256
 FAULT_BYTES = 256
 HELLO_FIXED_BYTES = 384
+QUOTA_BYTES = 16
+RECEIPT_BYTES = 48
 
 # 全局字段的下标（只列客户端自己要用的；完整的表见设计文档）。
 GLOBAL_STEP = 0
@@ -48,9 +53,12 @@ GLOBAL_FACT_COUNT = 26
 
 _HEADER = struct.Struct("<IHHII")
 _HELLO_INTS = struct.Struct("<16i")
-_START_RUN = struct.Struct(f"<{SEED_BYTES}s3i4xQ{START_RUN_BYTES - SEED_BYTES - 24}x")
-_ACTION = struct.Struct(f"<2i{ACTION_BYTES - 8}x")
+_START_RUN = struct.Struct(f"<{SEED_BYTES}s3i4xQi4xQQ")
+_ACTION = struct.Struct(f"<3i{ACTION_BYTES - 12}x")
+_QUOTA = struct.Struct(f"<i{QUOTA_BYTES - 4}x")
+_RECEIPT = struct.Struct(f"<QQQii{RECEIPT_BYTES - 32}x")
 _OUTCOME_HEAD = struct.Struct("<Q22i")
+_FRAME_HEAD = struct.Struct(f"<{GLOBAL_FIELD_COUNT + FACT_SLOT_COUNT * FACT_FIELD_COUNT}i")
 
 
 class MessageType(IntEnum):
@@ -60,6 +68,8 @@ class MessageType(IntEnum):
     ACTION = 4
     OUTCOME = 5
     FAULT = 6
+    QUOTA = 7
+    RECEIPT = 8
 
 
 class EndReason(IntEnum):
@@ -158,6 +168,17 @@ class Outcome:
     record_sha256: bytes
 
 
+@dataclass(frozen=True)
+class Receipt:
+    """完成回执：这台宿主在这一局里已经完成了多少个模拟步。按训练段、宿主这一次启动和局三样识别。"""
+
+    segment_id: int
+    launch_id: int
+    run_id: int
+    completed_steps: int
+    quota_left: int = 0
+
+
 class HostConnection:
     """一条到宿主的连接。每个宿主一条；收的时候阻塞在读上。"""
 
@@ -170,28 +191,52 @@ class HostConnection:
     def close(self) -> None:
         self._sock.close()
 
-    def start_run(self, seed: str, ascension: int, character: int, step_limit: int, run_id: int) -> None:
-        """开一局。character 是角色的词表编号。"""
+    def fileno(self) -> int:
+        return self._sock.fileno()
+
+    def settimeout(self, seconds: float | None) -> None:
+        """收一条消息最多等多久；到时抛 TimeoutError。"""
+        self._sock.settimeout(seconds)
+
+    def start_run(
+        self,
+        seed: str,
+        ascension: int,
+        character: int,
+        step_limit: int,
+        run_id: int,
+        *,
+        grant: int = 0,
+        segment_id: int = 0,
+        launch_id: int = 0,
+    ) -> None:
+        """开一局。character 是角色的词表编号。segment_id 不是 0 的局计步：每个模拟步都要有额度，grant 是随开局给的。"""
         encoded = seed.encode("utf-8")
         if len(encoded) > SEED_BYTES:
             raise ValueError(f"种子 {seed!r} 超过 {SEED_BYTES} 字节")
-        self._send(MessageType.START_RUN, _START_RUN.pack(encoded, ascension, character, step_limit, run_id))
+        self._send(MessageType.START_RUN, _START_RUN.pack(encoded, ascension, character, step_limit, run_id, grant, segment_id, launch_id))
 
-    def receive(self) -> Step | Outcome:
-        """等宿主的下一条消息：一帧，或者这一局的结局。"""
-        kind, payload = self._receive()
+    def receive(self) -> Step | Outcome | Receipt:
+        """等宿主的下一条消息：一帧、这一局的结局，或者（计步的局里宿主等额度时）一份完成回执。"""
+        kind, payload = self.receive_raw()
         if kind == MessageType.STEP:
             return self._parse_step(payload)
         if kind == MessageType.OUTCOME:
-            return _parse_outcome(payload)
+            return parse_outcome(payload)
+        if kind == MessageType.RECEIPT:
+            return parse_receipt(payload)
         raise ProtocolError(f"一局当中收到了 {kind!r}")
 
-    def act(self, step: int, candidate: int) -> None:
-        """回答一帧：选帧里的第几个候选动作。"""
-        self._send(MessageType.ACTION, _ACTION.pack(candidate, step))
+    def act(self, step: int, candidate: int, grant: int = 0) -> None:
+        """回答一帧：选帧里的第几个候选动作。grant 是随这个回答追加的额度。"""
+        self._send(MessageType.ACTION, _ACTION.pack(candidate, step, grant))
+
+    def grant_quota(self, count: int) -> None:
+        """给一台发了完成回执、等着额度的宿主追加额度。"""
+        self._send(MessageType.QUOTA, _QUOTA.pack(count))
 
     def _read_hello(self) -> Hello:
-        kind, payload = self._receive()
+        kind, payload = self.receive_raw()
         if kind != MessageType.HELLO:
             raise ProtocolError(f"连接上的第一条消息是 {kind!r}，应为握手")
         ints = _HELLO_INTS.unpack_from(payload, 0)
@@ -266,7 +311,8 @@ class HostConnection:
         self._sock.sendall(_HEADER.pack(MAGIC, FORMAT_VERSION, kind, len(payload), self._sent) + payload)
         self._sent += 1
 
-    def _receive(self) -> tuple[MessageType, bytes]:
+    def receive_raw(self) -> tuple[MessageType, bytes]:
+        """下一条消息的种类和载荷，不拆。故障消息在这里抛成 HostFault。"""
         magic, version, kind, length, sequence = _HEADER.unpack(self._read_exactly(_HEADER.size))
         if magic != MAGIC:
             raise ProtocolError(f"消息头的魔数是 {magic:#010x}，应为 {MAGIC:#010x}")
@@ -293,7 +339,21 @@ class HostConnection:
         return bytes(buffer)
 
 
-def _parse_outcome(payload: bytes) -> Outcome:
+def frame_header(payload: bytes) -> tuple[tuple[int, ...], tuple[tuple[int, int, int], ...]]:
+    """一帧的全局字段和公开奖励事实，不拆实体记录和候选动作。"""
+    head = _FRAME_HEAD.unpack_from(payload, 0)
+    base = GLOBAL_FIELD_COUNT
+    facts = tuple(head[base + FACT_FIELD_COUNT * i : base + FACT_FIELD_COUNT * (i + 1)] for i in range(head[GLOBAL_FACT_COUNT]))
+    return head[:GLOBAL_FIELD_COUNT], facts
+
+
+def parse_receipt(payload: bytes) -> Receipt:
+    if len(payload) != RECEIPT_BYTES:
+        raise ProtocolError(f"完成回执有 {len(payload)} 字节，应为 {RECEIPT_BYTES} 字节")
+    return Receipt(*_RECEIPT.unpack(payload))
+
+
+def parse_outcome(payload: bytes) -> Outcome:
     if len(payload) != OUTCOME_BYTES:
         raise ProtocolError(f"结局有 {len(payload)} 字节，应为 {OUTCOME_BYTES} 字节")
     head = _OUTCOME_HEAD.unpack_from(payload, 0)
@@ -336,6 +396,9 @@ class HostListener:
         self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self._sock.bind(str(self.path))
         self._sock.listen(1)
+
+    def fileno(self) -> int:
+        return self._sock.fileno()
 
     def accept(self, timeout: float | None = None) -> HostConnection:
         self._sock.settimeout(timeout)

@@ -354,7 +354,55 @@ public class HostProcessTests
         Assert.Contains("截断前", fault.Message, StringComparison.Ordinal);
         Assert.Equal(8, session.WaitForExit());
     }
+
+    [Fact]
+    public void 计步的局里每一步用掉一步额度_额度用完时停在自走之前发完成回执_账本记下的与结局一致()
+    {
+        using TemporaryDirectory work = new();
+        string ledger = Path.Combine(work.Path, "launch.ledger");
+        using HostSession session = HostSession.Start(work.Path, ["--ledger", ledger]);
+        List<Receipt> receipts = [];
+
+        // 固定版本副本上的一局：第 4、8、12 步和第 17 到 19 步是宿主自己走的，其余各步选帧里的这一个候选动作。
+        int[] choices = [2, 3, 4, 3, -1, 4, 3, 3, -1, 4, 4, 3, -1, 3, 2, 0, 1];
+        // 每个回答只带它自己那一步的额度：宿主每次要自己走一步，手上都没有额度。
+        Outcome outcome = session.Play(
+            "G6SCH0XBVH4F", 10, Ironclad, stepLimit: 20, runId: 9, frame => choices[frame.Globals[GlobalField.Step]], new Metering(SegmentId: 3, LaunchId: 5, receipts));
+        session.Close();
+
+        Assert.Equal((EndReason.StepLimit, 20, 14), (outcome.EndReason, outcome.Steps, outcome.ClientDecisions));
+        Assert.All(receipts, static receipt => Assert.Equal((3UL, 5UL, 9UL, 0), (receipt.SegmentId, receipt.LaunchId, receipt.RunId, receipt.QuotaLeft)));
+        // 每份回执报的是到那一刻这一局完成了几步：正好是宿主要自己走的那一步的步序。
+        Assert.Equal([4, 8, 12, 17, 18, 19], receipts.Select(static receipt => receipt.CompletedSteps));
+        Assert.Equal(
+            new StepLedgerState(InFlight: false, SegmentId: 3, LaunchId: 5, RunId: 9, outcome.Steps, outcome.Steps, outcome.Steps, outcome.Steps, outcome.Steps),
+            StepLedger.Read(ledger));
+    }
+
+    [Fact]
+    public void 计步的局没有账本_回答没带够额度_不计步的局却带了额度_都按协议错误处理()
+    {
+        (bool Ledger, Metering Metering)[] cases =
+        [
+            (false, new Metering(SegmentId: 3, LaunchId: 5, [])),
+            (true, new Metering(SegmentId: 3, LaunchId: 5, [], GrantPerAction: 0)),
+            (true, new Metering(SegmentId: 0, LaunchId: 0, [])),
+        ];
+        foreach ((bool ledger, Metering metering) in cases)
+        {
+            using TemporaryDirectory work = new();
+            using HostSession session = HostSession.Start(work.Path, ledger ? ["--ledger", Path.Combine(work.Path, "launch.ledger")] : []);
+
+            Fault fault = Assert.Throws<HostFaultException>(() => session.Play("YJEEMT76YSMP", 0, Ironclad, stepLimit: 60, runId: 1, static _ => 0, metering)).Fault;
+
+            Assert.Equal(FaultCode.Protocol, fault.Code);
+            Assert.Equal(7, session.WaitForExit());
+        }
+    }
 }
+
+/// <summary>怎么打计步的一局：训练段编号、启动编号，每个回答带几步额度；宿主发来的完成回执收在这里，每份回一步额度。</summary>
+internal sealed record Metering(ulong SegmentId, ulong LaunchId, List<Receipt> Receipts, int GrantPerAction = 1);
 
 /// <summary>宿主停下并发来了原因。</summary>
 internal sealed class HostFaultException(Fault fault) : Exception(fault.Message)
@@ -485,17 +533,19 @@ internal sealed class HostSession : IDisposable
         return payload;
     }
 
-    public Outcome Play(string seed, int ascension, string character, int stepLimit, ulong runId, Func<ReceivedFrame, int> choose)
+    public Outcome Play(string seed, int ascension, string character, int stepLimit, ulong runId, Func<ReceivedFrame, int> choose, Metering? metering = null)
     {
-        return HostRun.Within(RunLimit, _process, () => PlayUnguarded(seed, ascension, character, stepLimit, runId, choose), "打完一局");
+        return HostRun.Within(RunLimit, _process, () => PlayUnguarded(seed, ascension, character, stepLimit, runId, choose, metering), "打完一局");
     }
 
-    private Outcome PlayUnguarded(string seed, int ascension, string character, int stepLimit, ulong runId, Func<ReceivedFrame, int> choose)
+    private Outcome PlayUnguarded(string seed, int ascension, string character, int stepLimit, ulong runId, Func<ReceivedFrame, int> choose, Metering? metering)
     {
         byte[] start = new byte[Wire.StartRunBytes];
-        new StartRun(seed, ascension, Array.IndexOf(Names, character), stepLimit, runId).Write(start);
+        new StartRun(seed, ascension, Array.IndexOf(Names, character), stepLimit, runId, Grant: 0, metering?.SegmentId ?? 0, metering?.LaunchId ?? 0).Write(start);
         _channel.Send(MessageType.StartRun, start);
         byte[] action = new byte[Wire.ActionBytes];
+        byte[] quota = new byte[Wire.QuotaBytes];
+        new QuotaGrant(1).Write(quota);
         int stepBytes = Wire.StepBytes(Hello.EntityLimit, Hello.CandidateLimit);
         while (true)
         {
@@ -507,8 +557,13 @@ internal sealed class HostSession : IDisposable
                 case MessageType.Step:
                     Assert.Equal(stepBytes, bytes);
                     ReceivedFrame frame = new(payload, Hello.EntityLimit);
-                    new ActionReply(choose(frame), frame.Globals[GlobalField.Step]).Write(action);
+                    new ActionReply(choose(frame), frame.Globals[GlobalField.Step], metering?.GrantPerAction ?? 0).Write(action);
                     _channel.Send(MessageType.Action, action);
+                    break;
+                case MessageType.Receipt when metering != null:
+                    Assert.Equal(Wire.ReceiptBytes, bytes);
+                    metering.Receipts.Add(Receipt.Read(payload));
+                    _channel.Send(MessageType.Quota, quota);
                     break;
                 case MessageType.Outcome:
                     Assert.Equal(Wire.OutcomeBytes, bytes);

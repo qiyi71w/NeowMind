@@ -101,10 +101,12 @@ internal static class Commands
             case "check-scenario":
             {
                 // 核对用：布置好局面，经和 serve 同一个会话打，打印看得到的事实。布置的办法只在这个子命令里。
+                // 给了 --socket 就像 serve 那样连上客户端，每一帧发给它、照它回的动作走。
                 string scenario = arguments.Required("--scenario");
                 string? traceDir = arguments.Optional("--trace-dir");
+                string? socketPath = arguments.Optional("--socket");
                 arguments.RequireAllUsed();
-                return ScenarioChecks.Run(gameDir, scenario, traceDir);
+                return ScenarioChecks.Run(gameDir, scenario, traceDir, socketPath);
             }
             case "check-permutation":
             {
@@ -148,9 +150,22 @@ internal static class Commands
         string? stateDir = arguments.Optional("--state-dir");
         string? traceDir = arguments.Optional("--trace-dir");
         string? language = arguments.Optional("--language");
+        string? ledgerPath = arguments.Optional("--ledger");
         int entityLimit = arguments.OptionalInt("--entity-limit", Wire.DefaultEntityLimit);
         int candidateLimit = arguments.OptionalInt("--candidate-limit", Wire.DefaultCandidateLimit);
         arguments.RequireAllUsed();
+
+        // 计步账本一次启动一个文件：已经在的文件不接着写。
+        StepLedger? ledger;
+        try
+        {
+            ledger = ledgerPath == null ? null : new StepLedger(ledgerPath);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            throw new HostFailure(ExitCode.Usage, $"建不了计步账本 {ledgerPath}：{exception.Message}");
+        }
+        using StepLedger? ledgerScope = ledger;
 
         GameRuntime runtime = GameRuntime.Start(gameDir, language);
         Vocabulary vocabulary = Vocabulary.Build(runtime.Pack);
@@ -169,7 +184,8 @@ internal static class Commands
         try
         {
             SendHello(channel, runtime, vocabulary, content, entityLimit, candidateLimit);
-            ChannelDecisionSource source = new(channel);
+            StepMeter meter = new(channel, ledger);
+            ChannelDecisionSource source = new(channel, meter);
             byte[] startPayload = new byte[Wire.StartRunBytes];
             byte[] outcomePayload = new byte[Wire.OutcomeBytes];
             while (channel.ReceiveHeader() is { } next)
@@ -186,13 +202,22 @@ internal static class Commands
                 {
                     throw new HostFailure(ExitCode.Protocol, $"单局步数上限要是正数，收到的是 {start.StepLimit}。");
                 }
+                meter.BeginRun(start);
 
                 RunHeader header = Header(vocabulary, entityLimit, candidateLimit, start.Seed, start.Ascension, character, start.StepLimit);
                 string name = string.Create(CultureInfo.InvariantCulture, $"run-{start.RunId:x16}");
                 using StreamWriter? trace = traceDir == null ? null : OpenTrace(Path.Combine(traceDir, name + ".trace"));
                 session.Trace = trace;
                 RoomStates? states = stateDir == null ? null : new RoomStates(expected: null);
-                RunResult result = session.Play(header, character, start.RunId, source, expectedRecord: null, lockstep: lockstepDir != null, roomStates: states);
+                RunResult result = session.Play(
+                    header,
+                    character,
+                    start.RunId,
+                    source,
+                    expectedRecord: null,
+                    lockstep: lockstepDir != null,
+                    roomStates: states,
+                    meter: meter.Metered ? meter : null);
                 if (recordDir != null)
                 {
                     WriteRunFile(Path.Combine(recordDir, name + ".record"), result.Record);
@@ -414,7 +439,7 @@ internal static class Commands
         return 0;
     }
 
-    private static Channel Connect(string socketPath)
+    internal static Channel Connect(string socketPath)
     {
         try
         {
@@ -426,7 +451,7 @@ internal static class Commands
         }
     }
 
-    private static void SendHello(Channel channel, GameRuntime runtime, Vocabulary vocabulary, ContentTable content, int entityLimit, int candidateLimit)
+    internal static void SendHello(Channel channel, GameRuntime runtime, Vocabulary vocabulary, ContentTable content, int entityLimit, int candidateLimit)
     {
         Hello hello = new()
         {
@@ -480,7 +505,7 @@ internal static class Commands
         }
     }
 
-    private static void SendFault(Channel channel, HostFailure failure)
+    internal static void SendFault(Channel channel, HostFailure failure)
     {
         FaultCode code = failure.Code switch
         {

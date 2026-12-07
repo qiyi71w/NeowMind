@@ -15,6 +15,7 @@ from neowmind.advantages import (
     NextDecision,
     RunEnd,
     Segment,
+    combat_restarted,
     compute_targets,
     decision_frames,
     remaining,
@@ -167,6 +168,23 @@ def test_back_to_back_combats_break_the_in_combat_chain_between_them():
     assert targets.value_targets[0, 7].item() == pytest.approx(55 / 80)
     assert targets.value_targets[2, 7].item() == pytest.approx(following[7])
     assert targets.value_targets[1, 7].item() == pytest.approx(v[2][7] + LAMBDA * (following[7] - v[2][7]))
+
+
+def test_a_lower_turn_or_fewer_cards_played_between_two_combat_frames_means_a_new_combat():
+    def globals_of(in_combat: int, turn: int, cards_played_this_combat: int) -> list[int]:
+        values = [0] * 40
+        values[7], values[8], values[12] = in_combat, turn, cards_played_this_combat
+        return values
+
+    assert combat_restarted(globals_of(1, 3, 5), globals_of(1, 1, 0))
+    assert combat_restarted(globals_of(1, 1, 2), globals_of(1, 1, 0))
+    # 同一场战斗里：打出的牌先开了选牌（牌数还没加）、接着出牌、过了一个回合。
+    assert not combat_restarted(globals_of(1, 1, 2), globals_of(1, 1, 2))
+    assert not combat_restarted(globals_of(1, 1, 2), globals_of(1, 1, 3))
+    assert not combat_restarted(globals_of(1, 1, 2), globals_of(1, 2, 2))
+    # 有一帧不在战斗中：本来就不当成同一场。
+    assert not combat_restarted(globals_of(1, 3, 5), globals_of(0, 0, 0))
+    assert not combat_restarted(globals_of(0, 0, 0), globals_of(1, 1, 0))
 
 
 def test_hp_ratio_target_follows_the_in_combat_chain_and_only_combat_rows_learn_it():

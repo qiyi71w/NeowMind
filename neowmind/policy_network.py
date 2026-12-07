@@ -15,6 +15,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from neowmind.host_protocol import CANDIDATE_FIELD_COUNT, ENTITY_FIELD_COUNT, GLOBAL_FIELD_COUNT
 from neowmind.network_inputs import (
     CANDIDATE_NUMBERS,
     CATEGORY_SLOTS,
@@ -308,6 +309,20 @@ class SamplingForward(nn.Module):
         """换一份权重，并重算静态表示的表。"""
         self.network.load_state_dict(state_dict)
         self.table.copy_(self._compute_table())
+
+    @torch.no_grad()
+    def warm_up(self, rows: int) -> None:
+        """拿一批全零的帧把各档长度各走一遍。编译路径上每个形状第一次走要编译一张图，放在开打之前做掉。"""
+        device = self.table.device
+        batch = RawBatch(
+            torch.zeros(rows, GLOBAL_FIELD_COUNT, dtype=torch.int32, device=device),
+            torch.zeros(rows, self.entity_limit, ENTITY_FIELD_COUNT, dtype=torch.int32, device=device),
+            torch.zeros(rows, self.candidate_limit, CANDIDATE_FIELD_COUNT, dtype=torch.int32, device=device),
+        )
+        offsets = torch.zeros(rows, self.network.width, device=device)
+        self._counts(batch)
+        for length in {self.common_length, self.fallback_length} - {None}:
+            self._run(batch, offsets, length)
 
     def _attention_counts(self, batch: RawBatch) -> torch.Tensor:
         return self.network.encoder.plan(batch).attention_count

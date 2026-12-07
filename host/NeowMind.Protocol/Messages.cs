@@ -131,7 +131,10 @@ public sealed record Hello
 /// <param name="Character">角色的词表编号。</param>
 /// <param name="StepLimit">单局步数上限，由宿主执行。</param>
 /// <param name="RunId">客户端给这一局起的编号，结局里原样带回，对局记录的文件名也用它。</param>
-public readonly record struct StartRun(string Seed, int Ascension, int Character, int StepLimit, ulong RunId)
+/// <param name="Grant">格式版本 6 追加：随开局发给这台宿主的计步额度。只在计步的局里有意义。</param>
+/// <param name="SegmentId">格式版本 6 追加：训练段编号。0 表示这一局不计步（评测、对拍和核对用的局），其余各追加字段都要是 0。</param>
+/// <param name="LaunchId">格式版本 6 追加：客户端给宿主这一次启动起的编号，完成回执里原样带回。</param>
+public readonly record struct StartRun(string Seed, int Ascension, int Character, int StepLimit, ulong RunId, int Grant = 0, ulong SegmentId = 0, ulong LaunchId = 0)
 {
     public void Write(Span<byte> destination)
     {
@@ -142,7 +145,11 @@ public readonly record struct StartRun(string Seed, int Ascension, int Character
         Fields.WriteInt(destination, ref offset, Character);
         Fields.WriteInt(destination, ref offset, StepLimit);
         offset += sizeof(int);
-        BinaryPrimitives.WriteUInt64LittleEndian(destination[offset..], RunId);
+        Fields.WriteULong(destination, ref offset, RunId);
+        Fields.WriteInt(destination, ref offset, Grant);
+        offset += sizeof(int);
+        Fields.WriteULong(destination, ref offset, SegmentId);
+        Fields.WriteULong(destination, ref offset, LaunchId);
     }
 
     public static StartRun Read(ReadOnlySpan<byte> source)
@@ -153,14 +160,18 @@ public readonly record struct StartRun(string Seed, int Ascension, int Character
         int character = Fields.ReadInt(source, ref offset);
         int stepLimit = Fields.ReadInt(source, ref offset);
         offset += sizeof(int);
-        return new StartRun(seed, ascension, character, stepLimit, BinaryPrimitives.ReadUInt64LittleEndian(source[offset..]));
+        ulong runId = Fields.ReadULong(source, ref offset);
+        int grant = Fields.ReadInt(source, ref offset);
+        offset += sizeof(int);
+        return new StartRun(seed, ascension, character, stepLimit, runId, grant, Fields.ReadULong(source, ref offset), Fields.ReadULong(source, ref offset));
     }
 }
 
 /// <summary>客户端的回答。</summary>
 /// <param name="Candidate">选帧里的第几个候选动作。</param>
 /// <param name="Step">所回答的那一帧的步序，用来发现两侧走岔。</param>
-public readonly record struct ActionReply(int Candidate, int Step)
+/// <param name="Grant">格式版本 6 追加：随这个回答追加给这台宿主的计步额度。</param>
+public readonly record struct ActionReply(int Candidate, int Step, int Grant = 0)
 {
     public void Write(Span<byte> destination)
     {
@@ -168,12 +179,65 @@ public readonly record struct ActionReply(int Candidate, int Step)
         int offset = 0;
         Fields.WriteInt(destination, ref offset, Candidate);
         Fields.WriteInt(destination, ref offset, Step);
+        Fields.WriteInt(destination, ref offset, Grant);
     }
 
     public static ActionReply Read(ReadOnlySpan<byte> source)
     {
         int offset = 0;
-        return new ActionReply(Fields.ReadInt(source, ref offset), Fields.ReadInt(source, ref offset));
+        return new ActionReply(Fields.ReadInt(source, ref offset), Fields.ReadInt(source, ref offset), Fields.ReadInt(source, ref offset));
+    }
+}
+
+/// <summary>格式版本 6 追加。给一台等着额度的宿主追加计步额度。</summary>
+/// <param name="Grant">追加多少步，要是正数。</param>
+public readonly record struct QuotaGrant(int Grant)
+{
+    public void Write(Span<byte> destination)
+    {
+        destination[..Wire.QuotaBytes].Clear();
+        int offset = 0;
+        Fields.WriteInt(destination, ref offset, Grant);
+    }
+
+    public static QuotaGrant Read(ReadOnlySpan<byte> source)
+    {
+        int offset = 0;
+        return new QuotaGrant(Fields.ReadInt(source, ref offset));
+    }
+}
+
+/// <summary>
+/// 格式版本 6 追加。完成回执：这台宿主在这一局里已经完成了多少个模拟步。按训练段、宿主这一次启动和局三样识别，
+/// 同一份回执送到几次，客户端都只算一次。
+/// </summary>
+/// <param name="SegmentId">训练段编号。</param>
+/// <param name="LaunchId">宿主这一次启动的编号。</param>
+/// <param name="RunId">局的编号。</param>
+/// <param name="CompletedSteps">这一局已经完成的模拟步数。一局之内只增不减。</param>
+/// <param name="QuotaLeft">这台宿主手上还没用的额度。</param>
+public readonly record struct Receipt(ulong SegmentId, ulong LaunchId, ulong RunId, int CompletedSteps, int QuotaLeft)
+{
+    public void Write(Span<byte> destination)
+    {
+        destination[..Wire.ReceiptBytes].Clear();
+        int offset = 0;
+        Fields.WriteULong(destination, ref offset, SegmentId);
+        Fields.WriteULong(destination, ref offset, LaunchId);
+        Fields.WriteULong(destination, ref offset, RunId);
+        Fields.WriteInt(destination, ref offset, CompletedSteps);
+        Fields.WriteInt(destination, ref offset, QuotaLeft);
+    }
+
+    public static Receipt Read(ReadOnlySpan<byte> source)
+    {
+        int offset = 0;
+        return new Receipt(
+            Fields.ReadULong(source, ref offset),
+            Fields.ReadULong(source, ref offset),
+            Fields.ReadULong(source, ref offset),
+            Fields.ReadInt(source, ref offset),
+            Fields.ReadInt(source, ref offset));
     }
 }
 
@@ -326,6 +390,19 @@ internal static class Fields
     {
         BinaryPrimitives.WriteInt32LittleEndian(destination[offset..], value);
         offset += sizeof(int);
+    }
+
+    public static void WriteULong(Span<byte> destination, ref int offset, ulong value)
+    {
+        BinaryPrimitives.WriteUInt64LittleEndian(destination[offset..], value);
+        offset += sizeof(ulong);
+    }
+
+    public static ulong ReadULong(ReadOnlySpan<byte> source, ref int offset)
+    {
+        ulong value = BinaryPrimitives.ReadUInt64LittleEndian(source[offset..]);
+        offset += sizeof(ulong);
+        return value;
     }
 
     public static int ReadInt(ReadOnlySpan<byte> source, ref int offset)

@@ -1,0 +1,122 @@
+"""学习端进程：等采样端交来满的批位，学一批，把新的原始权重发回去。
+
+它连到采样端的控制套接字，先收一条开工消息（网络档位、词表、内容表、帧的上限、学习端的定数、两个批位的名字），建好网络
+和学习端的状态，把初始权重发回去；之后每收到一个批位就学一批。停下时写下权重文件再退出；中止时什么都不写。
+进程结构写在 docs/training-design.md 的"训练程序的进程"一节。
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import io
+import sys
+import time
+from dataclasses import asdict
+from multiprocessing.connection import Client, Connection
+from pathlib import Path
+
+import torch
+
+from neowmind.batch_slots import BatchSlot
+from neowmind.learner import Learner, LearnerSettings
+from neowmind.network_inputs import build_static_inputs
+from neowmind.policy_network import PolicyNetwork, save_weights
+from neowmind.training_seeds import LEARNER_SHUFFLE_STRING, NETWORK_INIT_STRING, stream_seed
+
+RAW_WEIGHTS_FILE = "weights.pt"
+AVERAGED_WEIGHTS_FILE = "averaged_weights.pt"
+
+
+def weights_message(network: PolicyNetwork) -> bytes:
+    """原始权重，发给采样端的那种写法：参数名到 CPU 上张量的字典，用 torch.save 写成字节。"""
+    buffer = io.BytesIO()
+    torch.save({name: tensor.detach().cpu() for name, tensor in network.state_dict().items()}, buffer)
+    return buffer.getvalue()
+
+
+def read_weights_message(data: bytes) -> dict[str, torch.Tensor]:
+    return torch.load(io.BytesIO(data), map_location="cpu", weights_only=True)
+
+
+def serve(connection: Connection) -> None:
+    """学习端的主循环。connection 是到采样端的控制连接。"""
+    kind, start = connection.recv()
+    if kind == "abort":
+        # 还没开打就停了。
+        return
+    if kind != "init":
+        raise RuntimeError(f"学习端等的是开工消息，收到的是 {kind!r}")
+    device = torch.device(start["device"])
+    static = build_static_inputs(start["vocabulary"], start["content_table"])
+    # 网络初始化只由流名定：先在 CPU 上按固定的随机数建好，再搬到显卡。
+    torch.manual_seed(stream_seed(NETWORK_INIT_STRING, start["stream"]))
+    network = PolicyNetwork(start["network_size"], static).to(device)
+    settings = LearnerSettings(**start["learner_settings"])
+    learner = Learner(
+        network,
+        entity_limit=start["entity_limit"],
+        candidate_limit=start["candidate_limit"],
+        shuffle_seed=stream_seed(LEARNER_SHUFFLE_STRING, start["stream"]),
+        settings=settings,
+        fp16=start["fp16"],
+    )
+    slots = [BatchSlot.attach(name, settings.batch_decisions, start["hosts"], start["step_bytes"]) for name in start["slots"]]
+    delay = start["learner_delay"]
+    connection.send(("weights", {"version": 0}))
+    connection.send_bytes(weights_message(network))
+    try:
+        while True:
+            kind, message = connection.recv()
+            if kind == "learn":
+                started = time.monotonic()
+                segments = slots[message["slot"]].segments(settings.batch_decisions)
+                report = learner.learn(segments, message["simulation_steps"])
+                # 片段里的帧指着共享内存；交回批位之前放掉。
+                del segments
+                if delay:
+                    time.sleep(delay)
+                connection.send(
+                    (
+                        "learned",
+                        {
+                            "slot": message["slot"],
+                            "batch": message["batch"],
+                            "version": learner.batches,
+                            "report": asdict(report),
+                            "seconds": time.monotonic() - started,
+                        },
+                    )
+                )
+                connection.send_bytes(weights_message(network))
+            elif kind == "stop":
+                # 正常停下：这一刻的原始权重和滑动平均权重各写一份权重文件。
+                directory = Path(message["directory"])
+                save_weights(network, directory / RAW_WEIGHTS_FILE)
+                averaged = copy.deepcopy(network)
+                averaged.load_state_dict(learner.averaged_state())
+                save_weights(averaged, directory / AVERAGED_WEIGHTS_FILE)
+                connection.send(("stopped", {"batches": learner.batches}))
+                return
+            elif kind == "abort":
+                return
+            else:
+                raise RuntimeError(f"学习端不认得消息 {kind!r}")
+    finally:
+        for slot in slots:
+            slot.close()
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="学习端进程，由主控起")
+    parser.add_argument("--control", required=True, help="采样端的控制套接字")
+    arguments = parser.parse_args(argv)
+    torch.set_num_threads(1)
+    with Client(arguments.control, family="AF_UNIX") as connection:
+        connection.send(("hello", "learner"))
+        serve(connection)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

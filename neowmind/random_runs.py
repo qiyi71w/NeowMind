@@ -14,11 +14,7 @@ import tempfile
 from collections.abc import Iterable, Iterator
 from pathlib import Path
 
-from neowmind.host_protocol import GLOBAL_CANDIDATE_COUNT, HostConnection, HostListener, Outcome, Step
-
-# 游戏生成种子用的字符表和长度。
-SEED_ALPHABET = "0123456789ABCDEFGHJKLMNPQRSTUVWXYZ"
-SEED_LENGTH = 12
+from neowmind.host_protocol import GLOBAL_CANDIDATE_COUNT, SEED_ALPHABET, SEED_LENGTH, HostConnection, HostListener, Outcome, Step
 
 
 def generate_seeds(count: int, batch_seed: int) -> list[str]:
@@ -92,35 +88,37 @@ def run_batch(
                     process.wait()
 
 
+def summary_fields(seed: str, ascension: int, run_id: int, outcome: Outcome) -> dict[str, object]:
+    """每局摘要里宿主给的字段，加上种子和进阶（评测要的五个量是结局里的通关、进第二幕、进第三幕、打到最终 Boss、到达层数）。"""
+    return {
+        "run_id": run_id,
+        "seed": seed,
+        "ascension": ascension,
+        "end_reason": outcome.end_reason.name.lower(),
+        "hp": outcome.hp,
+        "max_hp": outcome.max_hp,
+        "steps": outcome.steps,
+        "client_decisions": outcome.client_decisions,
+        "act_index": outcome.act_index,
+        "total_floor": outcome.total_floor,
+        "act_floor": outcome.act_floor,
+        "entered_second_act": outcome.entered_second_act,
+        "entered_third_act": outcome.entered_third_act,
+        "reached_final_boss": outcome.reached_final_boss,
+        "elites_fought": list(outcome.elites_fought),
+        "elites_won": list(outcome.elites_won),
+        "overflow_frames": outcome.overflow_frames,
+        "max_entities_before_truncation": outcome.max_entities_before_truncation,
+        "max_candidates_before_truncation": outcome.max_candidates_before_truncation,
+        "crystal_sphere_encounters": outcome.crystal_sphere_encounters,
+        "crystal_sphere_curses": outcome.crystal_sphere_curses,
+        "record_sha256": outcome.record_sha256.hex(),
+    }
+
+
 def summary_line(seed: str, ascension: int, run_id: int, outcome: Outcome) -> str:
-    """每局摘要的一行 JSON：宿主给的字段全列上（评测要的五个量是结局里的通关、进第二幕、进第三幕、打到最终 Boss、到达层数）。"""
-    return json.dumps(
-        {
-            "run_id": run_id,
-            "seed": seed,
-            "ascension": ascension,
-            "end_reason": outcome.end_reason.name.lower(),
-            "hp": outcome.hp,
-            "max_hp": outcome.max_hp,
-            "steps": outcome.steps,
-            "client_decisions": outcome.client_decisions,
-            "act_index": outcome.act_index,
-            "total_floor": outcome.total_floor,
-            "act_floor": outcome.act_floor,
-            "entered_second_act": outcome.entered_second_act,
-            "entered_third_act": outcome.entered_third_act,
-            "reached_final_boss": outcome.reached_final_boss,
-            "elites_fought": list(outcome.elites_fought),
-            "elites_won": list(outcome.elites_won),
-            "overflow_frames": outcome.overflow_frames,
-            "max_entities_before_truncation": outcome.max_entities_before_truncation,
-            "max_candidates_before_truncation": outcome.max_candidates_before_truncation,
-            "crystal_sphere_encounters": outcome.crystal_sphere_encounters,
-            "crystal_sphere_curses": outcome.crystal_sphere_curses,
-            "record_sha256": outcome.record_sha256.hex(),
-        },
-        sort_keys=True,
-    )
+    """每局摘要的一行 JSON。"""
+    return json.dumps(summary_fields(seed, ascension, run_id, outcome), sort_keys=True)
 
 
 def main(argv: list[str] | None = None) -> int:

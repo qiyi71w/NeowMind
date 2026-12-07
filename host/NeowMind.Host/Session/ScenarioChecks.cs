@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json.Nodes;
 using MegaCrit.Sts2.Core.CardSelection;
@@ -26,9 +27,11 @@ using NeowMind.Protocol;
 namespace NeowMind.Host.Session;
 
 /// <summary>
-/// 核对用（<c>neowmind-host check-scenario --scenario 名字 [--trace-dir 目录]</c>）：开局、布置局面，
+/// 核对用（<c>neowmind-host check-scenario --scenario 名字 [--trace-dir 目录] [--socket 路径]</c>）：开局、布置局面，
 /// 经和 <c>serve</c> 同一个 <see cref="RunSession" /> 打，动作按写好的偏好选、其余用固定随机数随机选；
 /// 打印走到之后看得到的事实（一行 JSON），由测试判断。随机打第一幕走不到的房间、场合和选项，以及动作表示的验收（选牌按实例绑定、整包选、容量截断），靠这里补到。
+/// 给了 <c>--socket</c> 就像 <c>serve</c> 那样连上客户端、握手，不照对局记录重走的每一局都把帧发给客户端、照它回的动作走，
+/// 一局打完发结局，本该被拒绝的那一局发故障消息：动作表示的验收由此接到训练程序的网络输入上。
 /// 布置的办法（改生命和金币、取得遗物和药水、经游戏自己的调试入口进房间、直接改牌组和牌堆、直接调选牌命令）只在这个子命令里，
 /// <c>serve</c>、<c>replay</c>、<c>lockstep</c> 走不到。
 /// </summary>
@@ -62,7 +65,7 @@ internal static class ScenarioChecks
         ["trace-end-fails"] = TraceEndFails,
     };
 
-    public static int Run(string gameDir, string name, string? traceDir)
+    public static int Run(string gameDir, string name, string? traceDir, string? socketPath)
     {
         if (!Scenarios.TryGetValue(name, out Func<Scenario, JsonObject>? check))
         {
@@ -75,7 +78,12 @@ internal static class ScenarioChecks
         {
             Directory.CreateDirectory(traceDir);
         }
-        Console.WriteLine(check(new Scenario(runtime, vocabulary, name, traceDir)).ToJsonString());
+        using Channel? client = socketPath == null ? null : Commands.Connect(socketPath);
+        if (client != null)
+        {
+            Commands.SendHello(client, runtime, vocabulary, ContentTable.Build(vocabulary), Wire.DefaultEntityLimit, Wire.DefaultCandidateLimit);
+        }
+        Console.WriteLine(check(new Scenario(runtime, vocabulary, name, traceDir, client)).ToJsonString());
         return 0;
     }
 
@@ -874,7 +882,7 @@ internal static class ScenarioChecks
     // ---------- 一局 ----------
 
     /// <summary>一次布置好的打法：开局、布置、经 <see cref="RunSession" /> 打到结局或停下。</summary>
-    private sealed class Scenario(GameRuntime runtime, Vocabulary vocabulary, string name, string? traceDir)
+    private sealed class Scenario(GameRuntime runtime, Vocabulary vocabulary, string name, string? traceDir, Channel? client)
     {
         public Vocabulary Vocabulary => vocabulary;
 
@@ -898,7 +906,9 @@ internal static class ScenarioChecks
             string seed = Seed)
         {
             RecordedRun? recorded = replayOf == null ? null : RecordedRun.Parse(replayOf);
-            ScriptedSource source = new(wanted, avoid, recorded == null ? null : new RecordDecisionSource(recorded));
+            // 照对局记录重走的局不问客户端。
+            Channel? asked = recorded == null ? client : null;
+            ScriptedSource source = new(wanted, avoid, recorded == null ? null : new RecordDecisionSource(recorded), asked == null ? null : new ChannelDecisionSource(asked));
             SubRun sub = new(source);
             RunSession session = new(runtime, vocabulary, Wire.DefaultEntityLimit, Wire.DefaultCandidateLimit);
             CharacterModel character = ModelDb.Character<Ironclad>();
@@ -921,10 +931,20 @@ internal static class ScenarioChecks
                 });
                 sub.Outcome = result.Outcome;
                 sub.Record = result.Record;
+                if (asked != null)
+                {
+                    byte[] payload = new byte[Wire.OutcomeBytes];
+                    (result.Outcome with { RecordSha256 = SHA256.HashData(result.Record) }).Write(payload);
+                    asked.Send(MessageType.Outcome, payload);
+                }
             }
             catch (HostFailure failure) when (expectFailure)
             {
                 sub.Failure = failure;
+                if (asked != null)
+                {
+                    Commands.SendFault(asked, failure);
+                }
             }
             finally
             {
@@ -955,9 +975,9 @@ internal static class ScenarioChecks
     /// <summary>
     /// 动作按写好的偏好依次选：轮到的那一条在帧里有符合的候选动作就选它，否则在帧里的候选动作里用固定随机数随机选一个
     /// （给了要避开的就先在其余的里选）。宿主自己走的步要是正好符合轮到的那一条，也算选过了。
-    /// 给了对局记录就照记录选。
+    /// 给了对局记录就照记录选；给了客户端就把帧发给它、照它回的选，写好的偏好不用。
     /// </summary>
-    private sealed class ScriptedSource(Func<Binding, bool>[] wanted, Func<Binding, bool>? avoid, RecordDecisionSource? replay) : IDecisionSource
+    private sealed class ScriptedSource(Func<Binding, bool>[] wanted, Func<Binding, bool>? avoid, RecordDecisionSource? replay, ChannelDecisionSource? client) : IDecisionSource
     {
         private readonly Random _random = new(0);
         private int _next;
@@ -966,7 +986,7 @@ internal static class ScenarioChecks
 
         public int Choose(int step, ReadOnlySpan<byte> frame, IReadOnlyList<int> keptCandidates, DecisionPoint point)
         {
-            int chosen = replay?.Choose(step, frame, keptCandidates, point) ?? Script(keptCandidates, point);
+            int chosen = replay?.Choose(step, frame, keptCandidates, point) ?? client?.Choose(step, frame, keptCandidates, point) ?? Script(keptCandidates, point);
             Frames.Add(new SeenFrame(step, point.Occasion, frame.ToArray(), [.. keptCandidates], [.. point.Candidates], [.. point.Bindings], chosen, Auto: false));
             return chosen;
         }

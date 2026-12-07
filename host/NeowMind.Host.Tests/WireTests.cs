@@ -24,6 +24,75 @@ public class WireTests
     }
 
     [Fact]
+    public void 计步用的字段追加在开局和动作消息原有字段之后_不带时是零()
+    {
+        byte[] start = new byte[Wire.StartRunBytes];
+        StartRun metered = new("YJEEMT76YSMP", 10, 345, 5000, 7, Grant: 16, SegmentId: 3, LaunchId: 0x0000000500000002);
+        metered.Write(start);
+
+        Assert.Equal(16, BinaryPrimitives.ReadInt32LittleEndian(start.AsSpan(40)));
+        Assert.Equal(3UL, BinaryPrimitives.ReadUInt64LittleEndian(start.AsSpan(48)));
+        Assert.Equal(0x0000000500000002UL, BinaryPrimitives.ReadUInt64LittleEndian(start.AsSpan(56)));
+        Assert.Equal(metered, StartRun.Read(start));
+
+        // 不计步的局：原有字段的摆法不变，追加的位置全是零。
+        new StartRun("YJEEMT76YSMP", 10, 345, 5000, 7).Write(start);
+        Assert.All(start[40..], static value => Assert.Equal(0, value));
+
+        byte[] action = new byte[Wire.ActionBytes];
+        new ActionReply(Candidate: 3, Step: 41, Grant: 5).Write(action);
+        Assert.Equal(3, BinaryPrimitives.ReadInt32LittleEndian(action));
+        Assert.Equal(41, BinaryPrimitives.ReadInt32LittleEndian(action.AsSpan(4)));
+        Assert.Equal(5, BinaryPrimitives.ReadInt32LittleEndian(action.AsSpan(8)));
+        Assert.Equal(new ActionReply(3, 41, 5), ActionReply.Read(action));
+    }
+
+    [Fact]
+    public void 额度和完成回执按固定的偏移摆放各字段()
+    {
+        byte[] quota = new byte[Wire.QuotaBytes];
+        new QuotaGrant(9).Write(quota);
+        Assert.Equal(9, BinaryPrimitives.ReadInt32LittleEndian(quota));
+        Assert.Equal(new QuotaGrant(9), QuotaGrant.Read(quota));
+
+        byte[] payload = new byte[Wire.ReceiptBytes];
+        Receipt receipt = new(SegmentId: 3, LaunchId: 0x0000000500000002, RunId: 77, CompletedSteps: 41, QuotaLeft: 2);
+        receipt.Write(payload);
+        Assert.Equal(3UL, BinaryPrimitives.ReadUInt64LittleEndian(payload));
+        Assert.Equal(0x0000000500000002UL, BinaryPrimitives.ReadUInt64LittleEndian(payload.AsSpan(8)));
+        Assert.Equal(77UL, BinaryPrimitives.ReadUInt64LittleEndian(payload.AsSpan(16)));
+        Assert.Equal(41, BinaryPrimitives.ReadInt32LittleEndian(payload.AsSpan(24)));
+        Assert.Equal(2, BinaryPrimitives.ReadInt32LittleEndian(payload.AsSpan(28)));
+        Assert.Equal(receipt, Receipt.Read(payload));
+    }
+
+    [Fact]
+    public void 计步账本是一条定长记录_每次整条重写_不接着已有的文件写()
+    {
+        using TemporaryDirectory directory = new();
+        string path = Path.Combine(directory.Path, "launch.ledger");
+        StepLedgerState state = new(InFlight: true, SegmentId: 3, LaunchId: 0x0000000500000002, RunId: 77, RunCompleted: 40, RunRegistered: 41, Granted: 1016, Registered: 1001, Completed: 1000);
+        using (StepLedger ledger = new(path))
+        {
+            Assert.Equal(default, StepLedger.Read(path));
+            ledger.Write(state with { InFlight = false, RunRegistered = 40, Registered = 1000 });
+            ledger.Write(state);
+        }
+
+        byte[] bytes = File.ReadAllBytes(path);
+        Assert.Equal(StepLedger.Bytes, bytes.Length);
+        Assert.Equal("NWML"u8.ToArray(), bytes[..4]);
+        Assert.Equal(1, BinaryPrimitives.ReadUInt16LittleEndian(bytes.AsSpan(6)));
+        Assert.Equal(40, BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(32)));
+        Assert.Equal(41, BinaryPrimitives.ReadInt32LittleEndian(bytes.AsSpan(36)));
+        Assert.Equal(1016L, BinaryPrimitives.ReadInt64LittleEndian(bytes.AsSpan(40)));
+        Assert.Equal(1001L, BinaryPrimitives.ReadInt64LittleEndian(bytes.AsSpan(48)));
+        Assert.Equal(1000L, BinaryPrimitives.ReadInt64LittleEndian(bytes.AsSpan(56)));
+        Assert.Equal(state, StepLedger.Read(path));
+        Assert.Throws<IOException>(() => new StepLedger(path));
+    }
+
+    [Fact]
     public void 结局消息读回来与写进去的相同()
     {
         Outcome outcome = new()
