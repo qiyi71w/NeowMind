@@ -80,6 +80,14 @@ def wanted(path: Path, in_flight: bool, after_steps: int) -> LedgerState | None:
     return book if book.segment_id and book.in_flight == in_flight and book.completed >= after_steps else None
 
 
+def wait_for_a_checkpoint(process: subprocess.Popen, out: Path, *, within: float = 300.0) -> None:
+    deadline = time.monotonic() + within
+    while not list_checkpoints(out / "checkpoints"):
+        assert process.poll() is None, "训练程序先退出了"
+        assert time.monotonic() < deadline, f"{within:.0f} 秒里没有写出检查点"
+        time.sleep(0.05)
+
+
 def kill_a_host(process: subprocess.Popen, *, in_flight: bool, after_steps: int = 200) -> tuple[Path, LedgerState]:
     """杀掉一台停在要的那种状态上的宿主，返回它的账本。只在账本看着对的时候才去停进程：一直停停走走的宿主起不来。"""
     deadline = time.monotonic() + 300
@@ -246,9 +254,7 @@ def test_a_real_host_killed_between_checkpoints_keeps_its_steps_and_training_goe
     intervals = ("--checkpoint-interval-seconds", "0.5", "--milestone-interval-seconds", "0.001")
     process = subprocess.Popen(command(out, 16_000, "--no-compile", *intervals), cwd=REPO_ROOT)
     try:
-        while not list_checkpoints(out / "checkpoints"):
-            assert process.poll() is None, "训练程序先退出了"
-            time.sleep(0.05)
+        wait_for_a_checkpoint(process, out)
         path, book = kill_a_host(process, in_flight=False)
     finally:
         code = finish(process)
@@ -284,9 +290,7 @@ def test_a_real_step_left_in_flight_sends_training_back_to_the_last_checkpoint(t
     out = tmp_path / "out"
     process = subprocess.Popen(command(out, 10**9, "--no-compile", "--checkpoint-interval-seconds", "0.5"), cwd=REPO_ROOT)
     try:
-        while not list_checkpoints(out / "checkpoints"):
-            assert process.poll() is None, "训练程序先退出了"
-            time.sleep(0.05)
+        wait_for_a_checkpoint(process, out)
         kill_a_host(process, in_flight=True)
     finally:
         code = finish(process)

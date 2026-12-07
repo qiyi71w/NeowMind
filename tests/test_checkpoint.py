@@ -2,10 +2,12 @@
 也一样。整套进程怎么停下、怎么接着训在 test_train.py，采样端什么时候让学习端写在 test_sampler.py。
 """
 
+import zipfile
+
 import pytest
 import torch
 
-from neowmind.checkpoint import KIND_RESUME, checkpoint_name, read_checkpoint
+from neowmind.checkpoint import KIND_RESUME, CheckpointError, checkpoint_name, clear_partial, read_checkpoint
 from neowmind.learner_process import save_checkpoint
 from test_learner import learner_for, make_segments
 
@@ -64,3 +66,28 @@ def test_the_state_of_the_action_generator_comes_back_from_a_checkpoint_as_it_wa
 
     assert saved["device"] == device
     assert all(torch.equal(torch.multinomial(probabilities, 1, generator=restored), draw) for draw in expected)
+
+
+def test_a_checkpoint_whose_tensor_data_was_damaged_on_disk_is_not_read(tmp_path):
+    path = tmp_path / save_checkpoint(learner_for(), request(tmp_path, torch.Generator()))
+    with zipfile.ZipFile(path) as archive:
+        member = max(archive.infolist(), key=lambda info: info.file_size)
+    # 改掉最大的那块张量数据中间的一个字节，文件的结构和长度都不变。
+    data = bytearray(path.read_bytes())
+    data[member.header_offset + member.file_size // 2 + 4096] ^= 0xFF
+    path.write_bytes(data)
+
+    with pytest.raises(CheckpointError):
+        read_checkpoint(path)
+
+
+def test_clearing_half_written_checkpoints_leaves_other_files_alone(tmp_path):
+    half_written = tmp_path / (checkpoint_name(2, KIND_RESUME) + ".tmp")
+    half_written.write_bytes(b"half")
+    other = tmp_path / "archive-copy.tmp"
+    other.write_bytes(b"someone else's")
+
+    clear_partial(tmp_path)
+
+    assert not half_written.exists()
+    assert other.read_bytes() == b"someone else's"

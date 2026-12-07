@@ -116,8 +116,10 @@ def fixing_list(settings: SamplerSettings) -> dict:
 
 
 def method_settings(settings: SamplerSettings, learner_settings: LearnerSettings) -> dict:
-    """取法各数：学习端的全部定数，加角色和前向的两个开关。"""
-    return {**asdict(learner_settings), "character": settings.character, "fp16": settings.fp16, "compiled": settings.compiled}
+    """取法各数：学习端的全部定数，加角色和前向的两个开关。值都写成 JSON 里的样子（元组成了列表）：主控、采样端各算
+    一份，检查点里再存一份，三处要比得上。"""
+    values = {**asdict(learner_settings), "character": settings.character, "fp16": settings.fp16, "compiled": settings.compiled}
+    return json.loads(json.dumps(values))
 
 
 @dataclass(frozen=True)
@@ -946,9 +948,7 @@ class Sampler:
 
     def _hosts_settled(self, deadline: float) -> bool:
         """在途的动作都结清了：每台连着的宿主都停在等回答的地方，退出了的都凭账本结清了。过了 deadline 还没停稳的
-        宿主当作断了。没有发出去还没结算的额度时，没有宿主还能执行动作。"""
-        if not self.account.outstanding:
-            return True
+        宿主当作断了。手上没有额度的宿主也要等：它可能正在装第一帧，装不下时报的格式容量不足要在写检查点之前收到。"""
         busy = [host for host in self._hosts if host.connection is not None and not host.quiet]
         if busy and time.monotonic() < deadline:
             return False
@@ -962,7 +962,7 @@ class Sampler:
                 self._begin_stop(RESULT_TARGET)
             else:
                 return
-        # 走到目标时额度已经全部结算，没有宿主还能执行动作。
+        # 每台宿主都停稳了才往下走：这之后没有宿主还能执行动作，也没有哪台还有话没说。
         if not self._hosts_settled(self._stop_deadline):
             return
         if self._forward is None:

@@ -652,3 +652,19 @@ def test_a_frame_limit_that_differs_from_the_checkpoint_stops_formal_training_an
         assert table.receive(table.learner)[0] == "init"
         record = table.stop()
         assert record["settings_changed"] == {"fixing_list.entity_limit": [192, fake_host.ENTITY_LIMIT]}
+
+
+def test_a_host_that_has_not_answered_yet_is_waited_for_before_the_stop_checkpoint(bench):
+    # 目标 1 步：first 拿到唯一的一步额度，late 开了局、手上没有额度，第一帧还没发来。
+    table = bench(hosts=2, batch=2, target=1)
+    first, late = table.open(2)
+    first.decide()
+    first.ask()
+
+    # 累计模拟步到了目标，额度全部结清；late 还没停稳，这时不能让学习端写检查点。
+    assert not table.learner.poll(SILENCE)
+    late.channel.send(fake_host.FAULT, struct.pack("<i252s", 1, "基本记录放不下".encode()))
+
+    verdict = table.verdict()
+    assert verdict[0] == "finished" and verdict[1]["result"] == "format_capacity"
+    assert table.receive(table.learner) == ("abort", None)

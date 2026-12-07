@@ -403,6 +403,9 @@ def test_a_trial_forked_from_a_checkpoint_gets_a_new_stream_and_its_own_director
     assert path.name == "checkpoint-000001-resume.pt" and forked["state"]["stream"] == "fork-stream"
     assert forked["identity"]["provenance"]["forked_from"] == origin and forked["identity"]["structure"]["method"] == "control"
     assert {path.name: path.read_bytes() for _, _, path in checkpoints(stopped)} == before
+    # 分出的运行不能在下一段变成正式训练：正式训练的每一遍都从零起。
+    done = run(fake_host, out, 4_000, "--formal", stream="fork-stream")
+    assert done.returncode == 1 and "分出" in done.stderr and not (out / "segment-0002").exists()
 
 
 @pytest.mark.parametrize(
@@ -447,3 +450,49 @@ def test_a_trial_goes_on_with_changed_settings_and_records_what_changed(stopped,
     result = record(stopped, 2)
     assert (result["simulation_steps"], result["formal"]) == (2_500, False)
     assert result["settings_changed"] == {"fixing_list.hosts": [HOSTS, 3]}
+
+
+def test_formal_training_goes_on_when_nothing_in_the_configuration_changed(tmp_path, fake_host):
+    out = tmp_path / "out"
+    assert run(fake_host, out, 1_500, "--formal").returncode == 0
+
+    done = run(fake_host, out, 2_500, "--formal")
+
+    assert done.returncode == 0, done.stderr
+    result = record(out, 2)
+    assert (result["formal"], result["simulation_steps"], result["settings_changed"]) == (True, 2_500, {})
+
+
+def test_a_fork_interrupted_before_its_first_checkpoint_starts_again_from_the_source(stopped, tmp_path, fake_host):
+    source, saved = latest(stopped)
+    out = tmp_path / "fork"
+    fork = ("--fork-from", str(source))
+    slow = ("--checkpoint-interval-seconds", "0.01", "--checkpoint-write-pause-seconds", "600")
+    process = subprocess.Popen(command(fake_host, out, 10**9, *fork, *slow, stream="fork-stream"), cwd=REPO_ROOT, env=environment())
+    try:
+        deadline = time.monotonic() + 300
+        while not (out / "checkpoints").is_dir() or not any(path.stat().st_size for path in (out / "checkpoints").glob("*.tmp")):
+            assert process.poll() is None and time.monotonic() < deadline, "没等到写了一半的检查点"
+            time.sleep(0.05)
+    finally:
+        process.kill()
+        process.wait()
+    assert not checkpoints(out)
+
+    # 这时不带 --fork-from 会从零起：拒绝，让人带上原来的来源。
+    plain = run(fake_host, out, 3_000, stream="fork-stream")
+    assert plain.returncode == 1 and "--fork-from" in plain.stderr and not (out / "segment-0002").exists()
+
+    done = run(fake_host, out, 3_000, *fork, stream="fork-stream")
+
+    assert done.returncode == 0, done.stderr
+    result = record(out, 2)
+    assert result["started_from"]["fork"] and result["started_from"]["checkpoint"] == source.name
+    assert (result["simulation_steps"], result["segment_steps"]) == (3_000, 1_500)
+    assert result["settings"]["sampler"]["start_training_seconds"] == saved["state"]["training_seconds"]
+    assert min(summary["seed_index"] for summary in lines(out / "segment-0002" / "summaries.jsonl")) == 0
+    (entry,) = lines(out / "interruptions.jsonl")
+    assert (entry["segment"], entry["result"], entry["resumed_from"]) == (1, None, source.name)
+    # 有了自己的检查点之后，接着训不再带 --fork-from。
+    again = run(fake_host, out, 4_000, *fork, stream="fork-stream")
+    assert again.returncode == 1 and "--fork-from" in again.stderr and not (out / "segment-0003").exists()

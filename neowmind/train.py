@@ -202,17 +202,24 @@ def plan_start(out: Path, settings: SamplerSettings, learner_settings: LearnerSe
     if fork:
         if settings.formal:
             raise CheckpointRefused("正式训练的每一遍都从零起，不从检查点分出")
-        if segments or list_checkpoints(checkpoints):
-            raise CheckpointRefused("分出的运行要写进自己的目录：输出目录里已经有训练段或检查点")
+        if list_checkpoints(checkpoints):
+            raise CheckpointRefused("输出目录里已经有这条运行自己的检查点：接着训不带 --fork-from；另分一次要换一个输出目录")
+        if segments and not _started_as_fork(out, segments[0]):
+            raise CheckpointRefused("分出的运行要写进自己的目录：输出目录里已经有别的训练段")
+        # 已经有训练段、还没有检查点：上一次分出来之后没写下第一份检查点就中断了，重新从来源分出。
         source = fork_from
     else:
         source = latest_checkpoint(checkpoints)
+        if source is None and segments and _started_as_fork(out, segments[0]):
+            raise CheckpointRefused("这条运行是从检查点分出来的，还没有写下自己的检查点：带上原来的 --fork-from 重新启动")
     saved = None if source is None else read_checkpoint(source)
     interruption = _interruption(out, segments[-1], saved, source) if segments else None
     if saved is None:
         return _Start(segment, interruption=interruption)
     check_start(saved, stream=settings.stream, method=settings.method, network_size=settings.network_size, device=settings.device, fork=fork)
     state, provenance = saved["state"], saved["identity"]["provenance"]
+    if settings.formal and provenance["forked_from"] is not None:
+        raise CheckpointRefused("正式训练的每一遍都从零起：这条运行是从检查点分出来的")
     if state["simulation_steps"] >= settings.target_steps:
         raise CheckpointRefused(f"检查点的累计模拟步已经是 {state['simulation_steps']}，不小于目标 {settings.target_steps}")
     current = {"fixing_list": fixing_list(settings), "method_settings": method_settings(settings, learner_settings)}
@@ -243,12 +250,21 @@ def plan_start(out: Path, settings: SamplerSettings, learner_settings: LearnerSe
     )
 
 
+def _started_as_fork(out: Path, segment: int) -> bool:
+    """这个训练段是不是从别的运行的检查点分出来的。"""
+    try:
+        record = json.loads((out / f"segment-{segment:04d}" / "segment.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return bool((record.get("started_from") or {}).get("fork"))
+
+
 def _interruption(out: Path, segment: int, saved: dict | None, source: Path | None) -> dict | None:
     """上一个训练段不是正常停下的：给出要记进意外中断记录的那一笔；正常停下的返回 None。
 
     丢掉的时长是墙钟时间：从要接着训的那份检查点写下的时刻（它比那个训练段开始得早、或者没有检查点时，从那个训练段
-    开始的时刻）到那个训练段的文件最后一次改动。丢掉的模拟步只算确认完成了的：那个训练段收场时记的累计模拟步，没有
-    收场的记录时按各台宿主的计步账本合计。
+    开始的时刻）到那个训练段的记录、每批的统计、每局摘要、计步账本和日志里最后一次改动。丢掉的模拟步只算确认完成了
+    的：那个训练段收场时记的累计模拟步，没有收场的记录时按各台宿主的计步账本合计。
     """
     directory = out / f"segment-{segment:04d}"
     try:
@@ -590,7 +606,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--stream", required=True, help="这一遍的流名：训练种子、网络初始化和各处随机数的起点都由它定")
     parser.add_argument("--target-steps", type=int, required=True, help="累计模拟步走到这里停下")
     parser.add_argument("--formal", action="store_true", help="正式训练；不给是试跑")
-    parser.add_argument("--fork-from", help="只给试跑：从另一条运行的这份检查点分出这一次运行，要用新的流名和空的输出目录")
+    parser.add_argument(
+        "--fork-from", help="只给试跑：从另一条运行的这份检查点分出这一次运行，要用新的流名和还没有训练段、检查点的输出目录"
+    )
     parser.add_argument("--hosts", type=int, default=defaults.hosts)
     parser.add_argument("--gather-wait-us", type=float, default=defaults.gather_wait * 1e6, help="攒批等待，微秒")
     parser.add_argument("--network", default=defaults.network_size, help="网络档位")

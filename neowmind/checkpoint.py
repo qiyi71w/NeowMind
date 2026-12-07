@@ -10,6 +10,7 @@ import io
 import os
 import re
 import time
+import zipfile
 from pathlib import Path
 
 import torch
@@ -62,8 +63,16 @@ def write_checkpoint(directory: Path, name: str, payload: dict, *, pause: float 
 
 
 def read_checkpoint(path: Path) -> dict:
+    """读一份检查点。读不出来、或者里面哪一块数据和文件自带的校验码对不上（盘上的内容坏了），都抛 CheckpointError。"""
     try:
+        # torch.load 不核对校验码：张量数据坏了它照样读出来。
+        with zipfile.ZipFile(path) as archive:
+            damaged = archive.testzip()
+        if damaged is not None:
+            raise CheckpointError(f"检查点 {path.name} 里的 {damaged} 和它的校验码对不上")
         saved = torch.load(path, map_location="cpu", weights_only=True)
+    except CheckpointError:
+        raise
     except Exception as error:  # torch 对坏文件抛的异常种类不固定
         raise CheckpointError(f"检查点 {path.name} 读不出来：{error}") from error
     if not isinstance(saved, dict) or saved.get("format") != CHECKPOINT_FORMAT:
@@ -88,10 +97,10 @@ def latest_checkpoint(directory: Path) -> Path | None:
 
 
 def clear_partial(directory: Path) -> None:
-    """去掉上一次写到一半留下的临时文件。"""
+    """去掉上一次写到一半留下的临时文件。只认检查点名字加临时后缀的，目录里别的文件不动。"""
     if directory.is_dir():
         for path in directory.iterdir():
-            if path.name.endswith(_PARTIAL_SUFFIX):
+            if path.name.endswith(_PARTIAL_SUFFIX) and _NAME.fullmatch(path.name.removesuffix(_PARTIAL_SUFFIX)):
                 path.unlink()
 
 
