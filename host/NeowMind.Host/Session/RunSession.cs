@@ -84,6 +84,8 @@ internal sealed class RunSession : IPlayerAtScreens
     private RunState _run = null!;
     private Player _me = null!;
     private IDecisionSource _source = null!;
+    // 计步的局里给：每个模拟步执行之前登记、完成之后记下（见 StepMeter）。不计步的局是 null。
+    private StepMeter? _meter;
     private RunRecord _record = null!;
     private StringBuilder? _lockstep;
     private Outcome? _outcome;
@@ -160,6 +162,7 @@ internal sealed class RunSession : IPlayerAtScreens
     /// <param name="lockstep">要不要记每一步的整状态摘要。</param>
     /// <param name="roomStates">给了就往里面写每个房间结束时的状态摘要（重走时它带着原来那份，逐行核对）。</param>
     /// <param name="arrange">只给核对用（<see cref="ScenarioChecks" />、<see cref="PermutationCheck" />）：开局之后、第一个决策点之前布置局面。serve、replay、lockstep 不给。</param>
+    /// <param name="meter">计步的局里给：这一局每个模拟步的额度和完成记录。</param>
     public RunResult Play(
         RunHeader header,
         CharacterModel character,
@@ -168,9 +171,11 @@ internal sealed class RunSession : IPlayerAtScreens
         string[]? expectedRecord,
         bool lockstep,
         RoomStates? roomStates = null,
-        Action<RunSession>? arrange = null)
+        Action<RunSession>? arrange = null,
+        StepMeter? meter = null)
     {
         _source = source;
+        _meter = meter;
         _record = new RunRecord(header, expectedRecord);
         _lockstep = lockstep ? new StringBuilder() : null;
         _roomStates = roomStates;
@@ -267,6 +272,8 @@ internal sealed class RunSession : IPlayerAtScreens
         while (true)
         {
             Settle();
+            // 游戏回到了等玩家操作的状态，或者这一局已经停下：上一个动作要么完成了，要么（停下时）早已记过。
+            _meter?.Complete();
             if (_outcome != null)
             {
                 return;
@@ -586,6 +593,8 @@ internal sealed class RunSession : IPlayerAtScreens
         {
             return point.Bindings.Count > 0 ? point.Bindings[0] : default;
         }
+        // 游戏来要下一个决策：上一个动作已经完成。
+        _meter?.Complete();
         if (_steps >= _stepLimit)
         {
             End(EndReason.StepLimit);
@@ -626,12 +635,15 @@ internal sealed class RunSession : IPlayerAtScreens
             int chosen = 0;
             if (auto)
             {
+                // 额度用完时停在这里，动作之前。
+                _meter?.Register(waitForQuota: true);
                 _source.Auto(step, _frame, point);
                 _autoStepsSinceLastFrame++;
             }
             else
             {
                 chosen = _source.Choose(step, _frame, _assembler.KeptCandidates, point);
+                _meter?.Register(waitForQuota: false);
                 _autoStepsSinceLastFrame = 0;
                 _facts.Clear();
                 _clientDecisions++;
@@ -1059,6 +1071,7 @@ internal sealed class RunSession : IPlayerAtScreens
         {
             return false;
         }
+        _meter?.Complete();
         if (_steps >= _stepLimit)
         {
             End(EndReason.StepLimit);
@@ -1066,6 +1079,7 @@ internal sealed class RunSession : IPlayerAtScreens
         }
         try
         {
+            _meter?.Register(waitForQuota: true);
             int step = _steps;
             move = _source.CrystalSphere(step, game);
             int height = game.cells.GetLength(1);

@@ -3,8 +3,8 @@ using NeowMind.Protocol;
 
 namespace NeowMind.Host.Session;
 
-/// <summary>动作来自连接另一头的客户端：发一帧，阻塞在读上等回答。</summary>
-internal sealed class ChannelDecisionSource(Channel channel) : IDecisionSource
+/// <summary>动作来自连接另一头的客户端：发一帧，阻塞在读上等回答。计步的局里，回答带来的额度记到计步上。</summary>
+internal sealed class ChannelDecisionSource(Channel channel, StepMeter? meter = null) : IDecisionSource
 {
     private readonly byte[] _reply = new byte[Wire.ActionBytes];
 
@@ -27,6 +27,14 @@ internal sealed class ChannelDecisionSource(Channel channel) : IDecisionSource
         if ((uint)reply.Candidate >= (uint)keptCandidates.Count)
         {
             throw new HostFailure(ExitCode.Protocol, $"第 {step} 步客户端选了第 {reply.Candidate} 个候选动作，帧里只有 {keptCandidates.Count} 个。");
+        }
+        if (meter is { Metered: true })
+        {
+            meter.Grant(reply.Grant);
+        }
+        else if (reply.Grant != 0)
+        {
+            throw new HostFailure(ExitCode.Protocol, $"第 {step} 步的回答带了 {reply.Grant} 步额度，这一局不计步。");
         }
         return keptCandidates[reply.Candidate];
     }

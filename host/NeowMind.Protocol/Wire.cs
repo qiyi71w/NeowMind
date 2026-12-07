@@ -10,7 +10,7 @@ public static class Wire
     public const uint Magic = 0x484D574E;
 
     /// <summary>格式版本。填进空位也加 1：同一局面的帧内容变了，旧的对局记录要用对应版本的宿主重走。</summary>
-    public const ushort FormatVersion = 5;
+    public const ushort FormatVersion = 6;
 
     /// <summary>消息头的字节数：魔数、格式版本、消息种类、载荷字节数、序号。</summary>
     public const int HeaderBytes = 16;
@@ -45,6 +45,8 @@ public static class Wire
     public const int OutcomeBytes = 256;
     public const int FaultBytes = 256;
     public const int HelloFixedBytes = 384;
+    public const int QuotaBytes = 16;
+    public const int ReceiptBytes = 48;
 
     /// <summary>一帧的载荷字节数，由握手里给的两个上限决定。</summary>
     public static int StepBytes(int entityLimit, int candidateLimit)
@@ -73,6 +75,12 @@ public enum MessageType : ushort
 
     /// <summary>宿主到客户端：宿主停下的原因，之后宿主退出。</summary>
     Fault = 6,
+
+    /// <summary>格式版本 6 追加。客户端到宿主：给一台等着额度的宿主追加计步额度。</summary>
+    Quota = 7,
+
+    /// <summary>格式版本 6 追加。宿主到客户端：完成回执。额度用完、停在动作之前时发，之后宿主等一条额度消息。</summary>
+    Receipt = 8,
 }
 
 /// <summary>决策场合。</summary>

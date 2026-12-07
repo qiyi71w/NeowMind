@@ -38,6 +38,10 @@ _EVENTS = 4
 FACT_FLOOR = 1
 FACT_BOSS = 2
 
+# 全局字段里看得出一场战斗走到哪了的两个量：回合数和本场已打出的牌数。同一场战斗里它们只增不减。
+_GLOBAL_TURN = 8
+_GLOBAL_CARDS_PLAYED_THIS_COMBAT = 12
+
 
 @dataclass(frozen=True)
 class RunEnd:
@@ -118,6 +122,19 @@ def step_rewards(claimed: int, facts: Sequence[tuple[int, int, int]], end: RunEn
         components[FLOOR_OUTPUTS + VICTORY_EVENT] = 1.0
         claimed |= 1 << VICTORY_EVENT
     return StepRewards(tuple(components), claimed, floors, bool(facts))
+
+
+def combat_restarted(globals_: Sequence[int], next_globals: Sequence[int]) -> bool:
+    """前后两个网络决策都在战斗中，下一帧的回合数却变小了，或者回合数没变而本场已打出的牌数变小了：换了一场战斗。
+
+    compute_targets 认"还在这场战斗里"靠的是中间没有公开奖励事实，不看这两个量；采样端拿这里数那条假设不成立的次数
+    （中间没有事实、却换了一场），记在训练段的记录里。
+    """
+    if not (globals_[GLOBAL_IN_COMBAT] and next_globals[GLOBAL_IN_COMBAT]):
+        return False
+    turn, next_turn = globals_[_GLOBAL_TURN], next_globals[_GLOBAL_TURN]
+    cards, next_cards = globals_[_GLOBAL_CARDS_PLAYED_THIS_COMBAT], next_globals[_GLOBAL_CARDS_PLAYED_THIS_COMBAT]
+    return next_turn < turn or (next_turn == turn and next_cards < cards)
 
 
 def _act(index: int) -> int:
