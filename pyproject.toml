@@ -4,7 +4,9 @@ name = "neowmind"
 version = "0.0.0"
 description = "训练程序和评测程序"
 requires-python = ">=3.14,<3.15"
-dependencies = []
+dependencies = [
+    "torch==2.15.0",
+]
 
 [dependency-groups]
 dev = ["pytest>=9"]

@@ -6,6 +6,8 @@ NeowMind 为《Slay the Spire 2》自研强化学习智能体：一个不带界�
 
 项目还在起步阶段。仓库里现在有项目用语（`GLOSSARY.md`）、设计决定（`docs/adr/`）、公开边界的检查工具，以及无界面宿主：客户端经协议驱动宿主打完整局（三幕到通关，或中途死亡、到了步数上限），留下的对局记录可以在新进程里逐字节重走，观测通过置换检查。宿主的设计见 [`docs/host-design.md`](docs/host-design.md)。实机对拍用的记录 mod 也在仓库里：它装进实机、只读不写，记下一局的过程和各时点的规则状态，见 [`docs/recorder.md`](docs/recorder.md)。宿主照这些记录重走同一局，与实机逐点比规则状态；一条命令重比存下的全部记录，留下绑定源码和程序集的通过记录和覆盖报告，见 `docs/host-design.md` 的"实机对拍"一节。
 
+训练程序一侧现在有网络的前向：从宿主发来的帧算出每个候选动作的分数和价值头的 8 个输出，采样端可以走编译过的前向。输入怎么变换、网络长什么样，见 [`docs/training-design.md`](docs/training-design.md)。
+
 ## 与 Mega Crit 的关系
 
 本项目与 Mega Crit 没有关联，也没有得到 Mega Crit 的认可或背书。《Slay the Spire 2》是 Mega Crit 的作品。
