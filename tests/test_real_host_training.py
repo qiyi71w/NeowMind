@@ -37,6 +37,8 @@ def command(out: Path, target: int, *extra: str) -> list[str]:
         sys.executable, "-m", "neowmind.train",
         "--host", str(HOST_BINARY), "--out", str(out), "--stream", "real-host-test", "--target-steps", str(target),
         "--hosts", str(HOSTS), "--batch-decisions", str(BATCH),
+        # 目标写得很远、靠停下命令收场的测试也走得到评测点：每组局数要评得起（不超过宿主数，整除 500）。
+        "--group-size", "4",
         # 测试写的东西不多，放在多半不大的临时目录里：不要留存余量。
         "--min-free-gb", "0",
         *extra,

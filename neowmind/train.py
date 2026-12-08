@@ -1,17 +1,21 @@
-"""主控：一条命令起采样端、学习端和一组无界面宿主，训练一个训练段，累计模拟步走到目标或者收到停下的命令时停下。
+"""主控：一条命令起采样端、学习端和一组无界面宿主训练，到评测点时停下训练、起评测模式评那一份评测检查点，评完接着训，
+累计模拟步走到目标或者收到停下的命令时停下。
 
     uv run python -m neowmind.train --host <neowmind-host> --out <目录> --stream <流名> --target-steps <目标>
 
-输出目录里已经有检查点时，从最新的一份接着训；没有时从零起。--fork-from 从另一条运行的检查点分出这一次运行。
+输出目录里已经有检查点时，先把欠着的评测补完，再从最新的一份接着训；没有时从零起。--fork-from 从另一条运行的检查点
+分出这一次运行。
 
-主控只管进程：定这个训练段从哪里起，起、停、认定宿主退出、在采样端结清之后重启那一台。计步、批位和权重都不经过它。
-进程结构、停下的顺序和检查点写在 docs/training-design.md 的"训练程序的进程""停下""检查点"几节。
+主控只管进程：定这个训练段从哪里起，起、停、认定宿主退出、在采样端或评测端结清之后重启那一台。计步、批位和权重都
+不经过它。进程结构、停下的顺序、检查点和评测模式写在 docs/training-design.md 的"训练程序的进程""停下""检查点"
+"评测模式"几节，评测的规矩写在 docs/evaluation-protocol.md。
 """
 
 from __future__ import annotations
 
 import argparse
 import ctypes
+import fcntl
 import importlib.metadata
 import json
 import os
@@ -40,6 +44,27 @@ from neowmind.checkpoint import (
     read_checkpoint,
     settings_changes,
 )
+from neowmind.evaluation import (
+    DEFAULT_GROUP_SIZE,
+    EVALUATION_INTERVAL,
+    RECORDS,
+    RUN_FINAL,
+    RUN_FIXING,
+    RUN_KINDS,
+    RUN_TRIAL,
+    STATES,
+    EvaluationRefused,
+    checkpoint_run_kind,
+    final_stage_block,
+    group_size_problem,
+    is_formal,
+    next_stop,
+    owed_evaluations,
+    results_directory,
+    run_end,
+)
+from neowmind.evaluator import RESULT_COMPLETED, EvaluationSettings
+from neowmind.evaluation_pools import PoolError
 from neowmind.files import sync_directory, write_json
 from neowmind.learner import LearnerSettings
 from neowmind.retention import (
@@ -51,6 +76,7 @@ from neowmind.retention import (
     archive_run,
     check_stream_name,
     ended_normally,
+    index_checkpoints,
     keep_host_build,
     read_interruptions,
     read_record,
@@ -59,6 +85,7 @@ from neowmind.retention import (
     segment_numbers,
     working_free_bytes,
     write_run_description,
+    write_state,
 )
 from neowmind.sampler import (
     RESULT_AMBIGUOUS,
@@ -73,10 +100,12 @@ from neowmind.sampler import (
 from neowmind.step_account import LedgerError, read_ledger
 
 REPOSITORY = Path(__file__).resolve().parents[1]
-# 退出码：正常停下（走到目标或收到停下的命令）是 0；留下没法认定的在途动作是 3，这个训练段不产生新的训练状态。
+# 退出码：正常停下（走到目标或收到停下的命令）是 0；留下没法认定的在途动作是 3，这个训练段不产生新的训练状态；最终那一遍
+# 有一段的放行评测没过（或者没评完、评不出来）是 4，不跑下一段。
 EXIT_OK = 0
 EXIT_ERROR = 1
 EXIT_AMBIGUOUS = 3
+EXIT_RELEASE = 4
 # 采样端和学习端各占一个专用的物理核（它的全部逻辑核），宿主和主控用其余的。物理核不到这么多时不绑。
 MINIMUM_PHYSICAL_CORES_FOR_PINNING = 4
 TELEMETRY_INTERVAL = 10.0
@@ -253,6 +282,8 @@ def plan_start(out: Path, settings: SamplerSettings, learner_settings: LearnerSe
     state, provenance = saved["state"], saved["identity"]["provenance"]
     if settings.formal and provenance["forked_from"] is not None:
         raise CheckpointRefused("正式训练的每一遍都从零起：这条运行是从检查点分出来的")
+    if not fork:
+        check_run_kind(checkpoint_run_kind(saved["identity"]), settings.run_kind)
     if state["simulation_steps"] >= settings.target_steps:
         raise CheckpointRefused(f"检查点的累计模拟步已经是 {state['simulation_steps']}，不小于目标 {settings.target_steps}")
     current = {"fixing_list": fixing_list(settings), "method_settings": method_settings(settings, learner_settings)}
@@ -344,123 +375,146 @@ def _segment_start_steps(out: Path, segment: int, record: dict, saved: dict | No
     return saved["state"]["simulation_steps"] if forked else 0
 
 
-class Master:
-    def __init__(self, arguments: argparse.Namespace) -> None:
-        """定下这个训练段从哪里起，建它的目录。检查点和当前的配置对不上时抛 CheckpointRefused，这时什么都还没建；
-        之前的训练段归档不成、或者训练目录所在的盘不够留存余量时抛 RetentionError，这时只补记了意外中断。"""
+class StopSignals:
+    """主控收到 SIGINT 或 SIGTERM：记下来，叫醒正在等的那一轮。一条命令只装一次，训练段和评测之间来的也算。"""
+
+    def __enter__(self) -> StopSignals:
+        self.requested = False
+        self.wake, self._wake_write = socket.socketpair()
+        self._wake_write.setblocking(False)
+        self._previous_wakeup = signal.set_wakeup_fd(self._wake_write.fileno())
+        self._previous = {number: signal.signal(number, self._on_signal) for number in (signal.SIGINT, signal.SIGTERM)}
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        for number, handler in self._previous.items():
+            signal.signal(number, handler)
+        signal.set_wakeup_fd(self._previous_wakeup)
+        self.wake.close()
+        self._wake_write.close()
+
+    def _on_signal(self, number: int, frame: object) -> None:
+        self.requested = True
+
+
+class DirectoryInUse(Exception):
+    """输出目录正被另一条训练或评测命令用着。"""
+
+
+class RunDirectoryLock:
+    """一遍训练的输出目录同时只给一条训练或评测命令用：锁住目录本身（目录要已经在），命令退出时自然放开。另一条命令
+    锁着时进入就抛 DirectoryInUse。"""
+
+    def __init__(self, out: Path) -> None:
+        self.out = out
+        self.descriptor: int | None = None
+
+    def __enter__(self) -> RunDirectoryLock:
+        descriptor = os.open(self.out, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(descriptor)
+            raise DirectoryInUse(f"输出目录 {self.out} 正在用：另一条训练或评测命令还开着") from None
+        self.descriptor = descriptor
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        os.close(self.descriptor)
+
+
+def check_run_kind(written: str, requested: str) -> None:
+    """接着一份检查点训或评：探索阶段的一遍和最终那一遍只接自己的检查点，试跑的检查点也接不成正式训练。"""
+    if written != requested and (is_formal(written) or is_formal(requested)):
+        raise CheckpointRefused(f"检查点是运行类型 {written!r} 写的，这次是 {requested!r}：正式训练的一遍从零起，只接自己的检查点")
+
+
+class _Processes:
+    """一轮运行的进程：一个协调进程（训练时是采样端，评测时是评测端），训练时另有学习端，和一组无界面宿主。主控起它们、
+    看着它们，认定宿主退出，等协调进程结清之后重启那一台，直到协调进程报收场；然后收掉全部进程，写下这一轮的记录。"""
+
+    coordinator = "sampler"
+    uses_learner = True
+
+    def __init__(self, arguments: argparse.Namespace, signals: StopSignals) -> None:
         self.arguments = arguments
-        self.out = out = Path(arguments.out)
+        self.signals = signals
+        self.out = Path(arguments.out)
         # 对拍记录的目录训练程序不读：它的备份只由留存的命令做（neowmind.retention archive 或 lockstep）。
         self.storage = replace(Storage.from_environment(), lockstep=None)
-        check_stream_name(arguments.stream)
-        settings = SamplerSettings(
-            stream=arguments.stream,
-            segment=1,
-            target_steps=arguments.target_steps,
-            formal=arguments.formal,
-            hosts=arguments.hosts,
-            gather_wait=arguments.gather_wait_us / 1e6,
-            quota_chunk=arguments.quota_chunk,
-            step_limit=arguments.step_limit,
-            network_size=arguments.network,
-            common_length=arguments.common_length,
-            device=arguments.device,
-            compiled=not arguments.no_compile,
-            fp16=not arguments.no_fp16,
-            learner_delay=arguments.learner_delay_seconds,
-            checkpoint_interval=arguments.checkpoint_interval_seconds,
-            milestone_interval=arguments.milestone_interval_seconds,
-            checkpoint_write_pause=arguments.checkpoint_write_pause_seconds,
-        )
-        self.learner_settings = LearnerSettings(batch_decisions=arguments.batch_decisions)
-        fork_from = None if arguments.fork_from is None else Path(arguments.fork_from)
-        self.start = start = plan_start(out, settings, self.learner_settings, fork_from)
-        self.sampler_settings = replace(
-            settings,
-            segment=start.segment,
-            start_steps=start.simulation_steps,
-            start_seed_count=start.training_seed_count,
-            start_training_seconds=start.training_seconds,
-        )
-        # 意外中断记在检查点之外：存在检查点里，回退时会跟着一起退回去。先记下再建新的训练段，中间被杀时下次启动照样补记，
-        # 已经记过的训练段不重记。
-        append_interruptions(out, list(start.interruptions))
-        if self.storage.archive is not None and start.segment > 1:
-            # 之前的训练段没归档完的（被杀的、上次归档没做成的）先归档，腾出训练目录。
-            try:
-                archive_run(out, self.storage)
-            except OSError as error:
-                raise RetentionError(f"之前的训练段归档不成：{error}") from error
         self.reserve = arguments.min_free_gb * 2**30
-        free = working_free_bytes(out, self.storage)
-        if free < self.reserve:
-            raise RetentionError(f"训练目录所在的盘只剩 {free / 2**30:.1f} GiB，不到留存余量 {arguments.min_free_gb:g} GiB：先归档或者腾出地方")
-        gpu = settings.device != "cpu"
-        self.environment = read_environment(gpu)
-        out.mkdir(parents=True, exist_ok=True)
-        host_build = keep_host_build(out, Path(arguments.host))
-        self.checkpoints = out / CHECKPOINTS_DIRECTORY
-        self.checkpoints.mkdir(exist_ok=True)
-        clear_partial(self.checkpoints)
-        self.directory = segment_directory(out, start.segment)
-        # 训练段一开始就留下它从哪里起；收场时补全。没有收场的训练段，记录里的 result 一直是空的。
-        self.opening = {
-            "result": None,
-            "detail": None,
-            "stream": settings.stream,
-            "segment": start.segment,
-            "started_at": time.time(),
-            "started_from": start.started_from,
-            "formal": settings.formal,
-            "commit": self.environment["commit"],
-            "commit_dirty": self.environment["commit_dirty"],
-            "software": {key: self.environment[key] for key in ("torch", "triton", "gpu_driver")},
-            "hardware": read_hardware(gpu),
-            "host_build": host_build,
-            "settings": {"sampler": asdict(self.sampler_settings), "learner": asdict(self.learner_settings)},
-        }
-        self._create_segment()
-        write_run_description(out, read_state(out))
-        self.sockets = Path(tempfile.mkdtemp(prefix="neowmind-"))
-        cores = physical_cores(os.sched_getaffinity(0))
+        self.gpu = arguments.device != "cpu"
+        # 主控起宿主之前把自己绑到宿主那几个核上（宿主随它），这一轮收场时放回：一条命令里下一轮还从全部可用的核分。
+        self.available_cores = os.sched_getaffinity(0)
+        cores = physical_cores(self.available_cores)
         pin = len(cores) >= MINIMUM_PHYSICAL_CORES_FOR_PINNING
-        self.sampler_cores = cores[0] if pin else None
+        self.coordinator_cores = cores[0] if pin else None
         self.learner_cores = cores[1] if pin else None
         self.host_cores = set().union(*cores[2:]) if pin else None
         self.hosts = [_HostProcess(slot) for slot in range(arguments.hosts)]
         self.selector = selectors.DefaultSelector()
+        self.sockets: Path | None = None
         self.control: Connection | None = None
-        self.sampler: subprocess.Popen | None = None
-        self.learner: subprocess.Popen | None = None
+        self.processes: dict[str, subprocess.Popen] = {}
+        self.pidfds: list[int] = []
         self.telemetry = _Telemetry()
-        self.stop_requested = False
+        self.space_stop = False
         self.stop_sent = False
         self.stop_reason: str | None = None
         self.status: dict | None = None
         self.failure: str | None = None
 
-    def _create_segment(self) -> None:
-        """训练段的目录连同开头的记录一起出现：先在临时名字下建好、写下记录，再改成正式的名字。建到一半被杀只留下临时
-        目录，下次启动时删掉；正式名字下的训练段都有记录。"""
-        for stale in self.out.glob("segment-*.partial"):
-            shutil.rmtree(stale)
-        partial = self.out / f"{self.directory.name}.partial"
-        partial.mkdir()
-        for name in ("ledgers", "records", "states", "logs"):
-            (partial / name).mkdir()
-        write_json(partial / SEGMENT_RECORD, self.opening)
-        os.replace(partial, self.directory)
-        sync_directory(self.out)
+    # ---- 子类给的：协调进程的设置、宿主的命令行、日志放在哪、这一轮的记录 ----
 
-    def _write_json(self, record: dict) -> None:
-        write_json(self.directory / SEGMENT_RECORD, record)
+    def _config(self) -> dict:
+        raise NotImplementedError
+
+    def _host_command(self, host: _HostProcess) -> list[str]:
+        raise NotImplementedError
+
+    def _log_path(self, name: str) -> Path:
+        raise NotImplementedError
+
+    def _write_record(self) -> int:
+        raise NotImplementedError
+
+    # ----
+
+    @property
+    def stop_requested(self) -> bool:
+        return self.signals.requested or self.space_stop
+
+    def _check_reserve(self) -> None:
+        free = working_free_bytes(self.out, self.storage)
+        if free < self.reserve:
+            raise RetentionError(f"训练目录所在的盘只剩 {free / 2**30:.1f} GiB，不到留存余量 {self.arguments.min_free_gb:g} GiB：先归档或者腾出地方")
+
+    def _host_limits(self) -> list[str]:
+        """帧的两个上限：命令行上给了就交给宿主，没给用宿主自己的默认值。"""
+        limits = []
+        for option, value in (("--entity-limit", self.arguments.entity_limit), ("--candidate-limit", self.arguments.candidate_limit)):
+            if value is not None:
+                limits += [option, str(value)]
+        return limits
+
+    def _process_record(self) -> dict:
+        return {
+            "stop_reason": self.stop_reason,
+            "hosts": len(self.hosts),
+            "host_launches": sum(host.launch for host in self.hosts),
+            "host_exit_codes": {str(host.slot): host.exit_codes for host in self.hosts if host.exit_codes},
+            "machine": self.telemetry.summary() if self.telemetry.samples else None,
+        }
+
+    def _final_status(self) -> dict:
+        status = self.status or {"result": RESULT_ERROR, "detail": None}
+        if self.failure is not None:
+            status = {**status, "result": RESULT_ERROR, "detail": self.failure}
+        return status
 
     def run(self) -> int:
-        wake_read, wake_write = socket.socketpair()
-        wake_write.setblocking(False)
-        previous_wakeup = signal.set_wakeup_fd(wake_write.fileno())
-        previous = {number: signal.signal(number, self._on_signal) for number in (signal.SIGINT, signal.SIGTERM)}
-        self.selector.register(wake_read, selectors.EVENT_READ, ("wake", wake_read))
+        self.sockets = Path(tempfile.mkdtemp(prefix="neowmind-"))
+        self.selector.register(self.signals.wake, selectors.EVENT_READ, ("wake", self.signals.wake))
         try:
             self._start()
             self._supervise()
@@ -468,18 +522,15 @@ class Master:
             self.failure = f"{type(error).__name__}: {error}"
         finally:
             self._shut_down()
-            for number, handler in previous.items():
-                signal.signal(number, handler)
-            signal.set_wakeup_fd(previous_wakeup)
-            wake_read.close()
-            wake_write.close()
+            self.selector.close()
             shutil.rmtree(self.sockets, ignore_errors=True)
+            os.sched_setaffinity(0, self.available_cores)
         code = self._write_record()
         self._retain()
         return code
 
     def _retain(self) -> None:
-        """训练段收了场：重写曲线数字和各遍的说明，设了另一块盘就归档。归档没做成不改这个训练段的结果；下次启动时
+        """这一轮收了场：重写曲线数字和各遍的说明，设了另一块盘就归档。归档没做成不改这一轮的结果；下次启动时
         先补做，补不成就不启动。"""
         try:
             report = archive_run(self.out, self.storage)
@@ -489,52 +540,36 @@ class Master:
         if report["archived"]:
             print(f"已归档；备份：{report['backup']}；清掉 {len(report['pruned'])} 项", file=sys.stderr)
 
-    def _on_signal(self, number: int, frame: object) -> None:
-        self.stop_requested = True
-
     # ---- 起进程 ----
 
     def _start(self) -> None:
         if self.host_cores is not None:
             os.sched_setaffinity(0, self.host_cores)
-        # 给采样端的设置放在临时目录里：里面有本机路径，不进训练段的记录。
-        start = self.start
+        # 给协调进程的设置放在临时目录里：里面有本机路径，不进记录。
         config = self.sockets / "config.json"
-        config.write_text(
-            json.dumps(
-                {
-                    "directory": str(self.directory),
-                    "socket_directory": str(self.sockets),
-                    "sampler": asdict(self.sampler_settings),
-                    "learner": asdict(self.learner_settings),
-                    "checkpoints": {
-                        "directory": str(self.checkpoints),
-                        "start": None if start.checkpoint is None else str(start.checkpoint.resolve()),
-                        "fork": start.fork,
-                        "environment": self.environment,
-                    },
-                }
-            ),
-            encoding="utf-8",
-        )
+        config.write_text(json.dumps({**self._config(), "socket_directory": str(self.sockets)}), encoding="utf-8")
         control = self.sockets / "control.sock"
-        self.sampler = self._python("sampler", ["--config", str(config)], self.sampler_cores)
+        coordinator = self._python(self.coordinator, ["--config", str(config)], self.coordinator_cores)
+        self.processes[self.coordinator] = coordinator
         deadline = time.monotonic() + 120
         while not control.exists():
-            if self.sampler.poll() is not None or time.monotonic() > deadline:
-                raise RuntimeError("采样端没有起来，见 logs/sampler.log")
+            if coordinator.poll() is not None or time.monotonic() > deadline:
+                raise RuntimeError(f"{self.coordinator} 进程没有起来，见日志 {self._log_path(self.coordinator).name}")
             time.sleep(0.05)
-        self.learner = self._python("learner_process", ["--control", str(control)], self.learner_cores)
+        if self.uses_learner:
+            self.processes["learner"] = self._python("learner_process", ["--control", str(control)], self.learner_cores)
         self.control = Client(str(control), family="AF_UNIX")
         self.control.send(("hello", "master"))
         self.selector.register(self.control, selectors.EVENT_READ, ("control", None))
-        for name, process in (("sampler", self.sampler), ("learner", self.learner)):
-            self.selector.register(os.pidfd_open(process.pid), selectors.EVENT_READ, (name, process))
+        for name, process in self.processes.items():
+            pidfd = os.pidfd_open(process.pid)
+            self.pidfds.append(pidfd)
+            self.selector.register(pidfd, selectors.EVENT_READ, (name, process))
         for host in self.hosts:
             self._launch(host)
 
     def _python(self, module: str, arguments: list[str], cores: set[int] | None) -> subprocess.Popen:
-        log = open(self.directory / "logs" / f"{module.removesuffix('_process')}.log", "ab")
+        log = open(self._log_path(module.removesuffix("_process")), "ab")
         try:
             return subprocess.Popen(
                 [sys.executable, "-m", f"neowmind.{module}", *arguments],
@@ -547,28 +582,17 @@ class Master:
             log.close()
 
     def _launch(self, host: _HostProcess) -> None:
-        """起这个位置的下一次启动。先告诉采样端是第几次，它才认得连上来的是谁。"""
+        """起这个位置的下一次启动。先告诉协调进程是第几次，它才认得连上来的是谁。"""
         now = time.monotonic()
         host.starts = [started for started in host.starts if now - started < RESTART_WINDOW] + [now]
         if len(host.starts) > RESTART_LIMIT:
             raise RuntimeError(f"位置 {host.slot} 的宿主在 {RESTART_WINDOW:.0f} 秒里起了 {len(host.starts)} 次都没站住")
         host.launch += 1
         self.control.send(("launching", host.slot, host.launch))
-        log = open(self.directory / "logs" / f"host-{host.slot:02d}-{host.launch:04d}.log", "ab")
+        log = open(self._log_path(f"host-{host.slot:02d}-{host.launch:04d}"), "ab")
         try:
             host.process = subprocess.Popen(
-                [
-                    self.arguments.host,
-                    "serve",
-                    "--socket",
-                    str(self.sockets / f"host-{host.slot:02d}.sock"),
-                    "--ledger",
-                    str(self.directory / "ledgers" / ledger_name(host.slot, host.launch)),
-                    "--record-dir",
-                    str(self.directory / "records"),
-                    "--state-dir",
-                    str(self.directory / "states"),
-                ],
+                self._host_command(host),
                 stdout=log,
                 stderr=subprocess.STDOUT,
                 preexec_fn=lambda: _enter_child(self.host_cores),
@@ -585,7 +609,7 @@ class Master:
         while self.status is None:
             now = time.monotonic()
             if now >= next_reading:
-                self.telemetry.add(read_machine_state(self.sampler_settings.device != "cpu"))
+                self.telemetry.add(read_machine_state(self.gpu))
                 self._check_space()
                 next_reading = now + TELEMETRY_INTERVAL
             if self.stop_requested and not self.stop_sent:
@@ -600,10 +624,10 @@ class Master:
                 elif kind == "host":
                     self._on_host_exit(subject)
                 else:
-                    # 采样端或学习端退出了。收场的消息可能和它同时到：先把控制连接上的读完。
+                    # 协调进程或学习端退出了。收场的消息可能和它同时到：先把控制连接上的读完。
                     self._drain_control()
                     if self.status is None:
-                        raise RuntimeError(f"{kind} 进程以 {subject.wait()} 退出，训练段没有收场，见 logs/")
+                        raise RuntimeError(f"{kind} 进程以 {subject.wait()} 退出，没有收场，见日志")
 
     def _drain_control(self) -> None:
         try:
@@ -628,10 +652,10 @@ class Master:
         elif kind == "finished":
             self.status = message[1]
         else:
-            raise RuntimeError(f"采样端发来不认得的消息 {kind!r}")
+            raise RuntimeError(f"{self.coordinator} 发来不认得的消息 {kind!r}")
 
     def _on_host_exit(self, host: _HostProcess) -> None:
-        """一台宿主的进程退出了：收掉它，告诉采样端。重启要等采样端回"已结清"。"""
+        """一台宿主的进程退出了：收掉它，告诉协调进程。重启要等协调进程回"已结清"。"""
         returncode = host.process.wait()
         self.selector.unregister(host.pidfd)
         os.close(host.pidfd)
@@ -641,7 +665,7 @@ class Master:
         try:
             self.control.send(("exited", host.slot, host.launch, returncode))
         except OSError:
-            # 采样端已经收场、关了连接：它最后那条消息还在连接里。
+            # 协调进程已经收场、关了连接：它最后那条消息还在连接里。
             self._drain_control()
             if self.status is None:
                 raise
@@ -649,7 +673,7 @@ class Master:
     # ---- 收场 ----
 
     def _shut_down(self) -> None:
-        """全部进程退出。宿主直接结束：它们这时都停在等采样端的地方，或者这个训练段已经中止。"""
+        """全部进程退出。宿主直接结束：它们这时都停在等协调进程的地方，或者这一轮已经中止。"""
         for host in self.hosts:
             if host.process is not None:
                 host.process.kill()
@@ -657,15 +681,15 @@ class Master:
                 os.close(host.pidfd)
                 host.process = None
         deadline = time.monotonic() + SHUTDOWN_WAIT
-        for process in (self.sampler, self.learner):
-            if process is None:
-                continue
+        for process in self.processes.values():
             try:
                 # 正常收场时它们自己退出；没收场就不等了。
                 process.wait(max(0.0, deadline - time.monotonic()) if self.status is not None else 0)
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait()
+        for pidfd in self.pidfds:
+            os.close(pidfd)
         if self.control is not None:
             self.control.close()
 
@@ -676,52 +700,317 @@ class Master:
         free = working_free_bytes(self.out, self.storage)
         if free < self.reserve:
             self.stop_reason = f"训练目录所在的盘只剩 {free / 2**30:.1f} GiB，到了留存余量 {self.reserve / 2**30:g} GiB"
-            self.stop_requested = True
+            self.space_stop = True
+
+
+class TrainingSegment(_Processes):
+    """一个训练段：采样端、学习端和一组宿主，走到这个训练段的目标（下一个评测点和命令给的目标里近的那个）或者收到停下的
+    命令时停下。"""
+
+    def __init__(self, arguments: argparse.Namespace, signals: StopSignals, fork_from: Path | None) -> None:
+        """定下这个训练段从哪里起、走到哪里，建它的目录。检查点和当前的配置对不上时抛 CheckpointRefused，这时什么都还没建；
+        之前的训练段归档不成、或者训练目录所在的盘不够留存余量时抛 RetentionError，这时只补记了意外中断。"""
+        super().__init__(arguments, signals)
+        out = self.out
+        check_stream_name(arguments.stream)
+        settings = SamplerSettings(
+            stream=arguments.stream,
+            segment=1,
+            target_steps=arguments.target_steps,
+            run_kind=arguments.run_kind,
+            hosts=arguments.hosts,
+            gather_wait=arguments.gather_wait_us / 1e6,
+            quota_chunk=arguments.quota_chunk,
+            step_limit=arguments.step_limit,
+            network_size=arguments.network,
+            common_length=arguments.common_length,
+            device=arguments.device,
+            compiled=not arguments.no_compile,
+            fp16=not arguments.no_fp16,
+            learner_delay=arguments.learner_delay_seconds,
+            checkpoint_interval=arguments.checkpoint_interval_seconds,
+            milestone_interval=arguments.milestone_interval_seconds,
+            checkpoint_write_pause=arguments.checkpoint_write_pause_seconds,
+            group_size=arguments.group_size,
+        )
+        self.learner_settings = LearnerSettings(batch_decisions=arguments.batch_decisions)
+        self.start = start = plan_start(out, settings, self.learner_settings, fork_from)
+        # 以最近的评测点或命令给的目标为这个训练段的目标：到评测点时停下，留评测检查点。
+        stop, evaluation_point = next_stop(settings.run_kind, start.simulation_steps, arguments.target_steps, arguments.evaluation_interval_steps)
+        self.sampler_settings = replace(
+            settings,
+            segment=start.segment,
+            target_steps=stop,
+            evaluation_point=evaluation_point,
+            start_steps=start.simulation_steps,
+            start_seed_count=start.training_seed_count,
+            start_training_seconds=start.training_seconds,
+        )
+        # 意外中断记在检查点之外：存在检查点里，回退时会跟着一起退回去。先记下再建新的训练段，中间被杀时下次启动照样补记，
+        # 已经记过的训练段不重记。
+        append_interruptions(out, list(start.interruptions))
+        if self.storage.archive is not None and start.segment > 1:
+            # 之前的训练段没归档完的（被杀的、上次归档没做成的）先归档，腾出训练目录。
+            try:
+                archive_run(out, self.storage)
+            except OSError as error:
+                raise RetentionError(f"之前的训练段归档不成：{error}") from error
+        self._check_reserve()
+        self.environment = read_environment(self.gpu)
+        out.mkdir(parents=True, exist_ok=True)
+        host_build = keep_host_build(out, Path(arguments.host))
+        self.checkpoints = out / CHECKPOINTS_DIRECTORY
+        self.checkpoints.mkdir(exist_ok=True)
+        clear_partial(self.checkpoints)
+        self.directory = segment_directory(out, start.segment)
+        # 训练段一开始就留下它从哪里起；收场时补全。没有收场的训练段，记录里的 result 一直是空的。
+        self.opening = {
+            "result": None,
+            "detail": None,
+            "stream": settings.stream,
+            "segment": start.segment,
+            "started_at": time.time(),
+            "started_from": start.started_from,
+            "formal": settings.formal,
+            "run_kind": settings.run_kind,
+            "commit": self.environment["commit"],
+            "commit_dirty": self.environment["commit_dirty"],
+            "software": {key: self.environment[key] for key in ("torch", "triton", "gpu_driver")},
+            "hardware": read_hardware(self.gpu),
+            "host_build": host_build,
+            "settings": {"sampler": asdict(self.sampler_settings), "learner": asdict(self.learner_settings)},
+        }
+        self._create_segment()
+        write_run_description(out, read_state(out))
+
+    def _create_segment(self) -> None:
+        """训练段的目录连同开头的记录一起出现：先在临时名字下建好、写下记录，再改成正式的名字。建到一半被杀只留下临时
+        目录，下次启动时删掉；正式名字下的训练段都有记录。"""
+        for stale in self.out.glob("segment-*.partial"):
+            shutil.rmtree(stale)
+        partial = self.out / f"{self.directory.name}.partial"
+        partial.mkdir()
+        for name in ("ledgers", "records", "states", "logs"):
+            (partial / name).mkdir()
+        write_json(partial / SEGMENT_RECORD, self.opening)
+        os.replace(partial, self.directory)
+        sync_directory(self.out)
+
+    def _config(self) -> dict:
+        start = self.start
+        return {
+            "directory": str(self.directory),
+            "sampler": asdict(self.sampler_settings),
+            "learner": asdict(self.learner_settings),
+            "checkpoints": {
+                "directory": str(self.checkpoints),
+                "start": None if start.checkpoint is None else str(start.checkpoint.resolve()),
+                "fork": start.fork,
+                "environment": self.environment,
+            },
+        }
+
+    def _host_command(self, host: _HostProcess) -> list[str]:
+        return [
+            self.arguments.host,
+            "serve",
+            "--socket",
+            str(self.sockets / f"host-{host.slot:02d}.sock"),
+            "--ledger",
+            str(self.directory / "ledgers" / ledger_name(host.slot, host.launch)),
+            "--record-dir",
+            str(self.directory / "records"),
+            "--state-dir",
+            str(self.directory / "states"),
+            *self._host_limits(),
+        ]
+
+    def _log_path(self, name: str) -> Path:
+        return self.directory / "logs" / f"{name}.log"
 
     def _write_record(self) -> int:
         """写下这个训练段的记录，返回退出码。"""
-        status = self.status or {"result": RESULT_ERROR, "detail": None}
-        if self.failure is not None:
-            status = {**status, "result": RESULT_ERROR, "detail": self.failure}
-        record = {
-            **self.opening,
-            **status,
-            "ended_at": time.time(),
-            "stop_reason": self.stop_reason,
-            "hosts": len(self.hosts),
-            "host_launches": sum(host.launch for host in self.hosts),
-            "host_exit_codes": {str(host.slot): host.exit_codes for host in self.hosts if host.exit_codes},
-            "machine": self.telemetry.summary() if self.telemetry.samples else None,
-        }
-        self._write_json(record)
+        status = self._final_status()
+        record = {**self.opening, **status, "ended_at": time.time(), **self._process_record()}
+        write_json(self.directory / SEGMENT_RECORD, record)
         print(json.dumps({key: record.get(key) for key in ("result", "detail", "simulation_steps", "batches_learned", "steps_per_second")}, ensure_ascii=False))
         if status["result"] in (RESULT_TARGET, RESULT_STOPPED):
             return EXIT_OK
         return EXIT_AMBIGUOUS if status["result"] == RESULT_AMBIGUOUS else EXIT_ERROR
 
 
+class EvaluationSession(_Processes):
+    """评测模式的一次启动：评测端和一组宿主，没有学习端。把一份评测检查点上欠着的组评完，或者收到停下的命令时停下
+    （已评完的组留着）。结果写在 <输出目录>/evaluations/<检查点的文件名去掉 .pt>/ 下。"""
+
+    coordinator = "evaluator"
+    uses_learner = False
+
+    def __init__(self, arguments: argparse.Namespace, signals: StopSignals, checkpoint: Path) -> None:
+        """训练目录所在的盘不够留存余量时抛 RetentionError；这时什么都还没写。"""
+        super().__init__(arguments, signals)
+        self._check_reserve()
+        self.checkpoint = checkpoint
+        self.results = results_directory(self.out, checkpoint.name)
+        (self.results / "logs").mkdir(parents=True, exist_ok=True)
+        self.session = len(list(self.results.glob("session-*.json"))) + 1
+        self.record_path = self.results / f"session-{self.session:04d}.json"
+        self.settings = EvaluationSettings(
+            hosts=arguments.hosts,
+            group_size=arguments.group_size,
+            step_limit=arguments.step_limit,
+            device=arguments.device,
+            fp16=not arguments.no_fp16,
+        )
+        environment = read_environment(self.gpu)
+        # 评测走的模拟步和用的时间记在这里和各组的结果里，不算训练量，也不进累计训练时间。
+        self.opening = {
+            "result": None,
+            "detail": None,
+            "checkpoint": checkpoint.name,
+            "session": self.session,
+            "started_at": time.time(),
+            "commit": environment["commit"],
+            "commit_dirty": environment["commit_dirty"],
+            "software": {key: environment[key] for key in ("torch", "triton", "gpu_driver")},
+            "hardware": read_hardware(self.gpu),
+            "settings": asdict(self.settings),
+        }
+        write_json(self.record_path, self.opening)
+
+    def _config(self) -> dict:
+        return {
+            "checkpoint": str(self.checkpoint.resolve()),
+            "results": str(self.results),
+            "settings": asdict(self.settings),
+            "session": self.session,
+        }
+
+    def _host_command(self, host: _HostProcess) -> list[str]:
+        # 评测局不计步：没有计步账本，开局消息里的训练段编号是 0。
+        return [
+            self.arguments.host,
+            "serve",
+            "--socket",
+            str(self.sockets / f"host-{host.slot:02d}.sock"),
+            "--record-dir",
+            str(self.results / RECORDS),
+            "--state-dir",
+            str(self.results / STATES),
+            *self._host_limits(),
+        ]
+
+    def _log_path(self, name: str) -> Path:
+        return self.results / "logs" / f"session-{self.session:04d}-{name}.log"
+
+    def _write_record(self) -> int:
+        status = self._final_status()
+        record = {**self.opening, **status, "ended_at": time.time(), **self._process_record()}
+        write_json(self.record_path, record)
+        print(json.dumps({key: record.get(key) for key in ("result", "detail", "checkpoint", "groups_done", "groups_left")}, ensure_ascii=False))
+        return EXIT_OK if status["result"] in (RESULT_COMPLETED, RESULT_STOPPED) else EXIT_ERROR
+
+
+def checkpoint_index(out: Path) -> dict:
+    """这一遍的检查点索引（见 retention.index_checkpoints）：新的检查点各读一次记进去，读过的不再读。"""
+    state = read_state(out)
+    before = len(state["checkpoints"])
+    index_checkpoints(out, state)
+    if len(state["checkpoints"]) != before:
+        write_state(out, state)
+    return state["checkpoints"]
+
+
+def run_command(arguments: argparse.Namespace) -> int:
+    """一条训练命令：先把欠着的评测补完，再起训练段；训练段停在评测点上就评那一份评测检查点，评完接着训，直到走到目标、
+    收到停下的命令、出错，或者最终那一遍有一段的放行评测没过。"""
+    out = Path(arguments.out)
+    fork_from = None if arguments.fork_from is None else Path(arguments.fork_from)
+    # 输出目录先建好再锁上，从一开始就不让另一条命令进来。建了就不删：被拒绝的命令留下一个空目录，锁住的目录不会被
+    # 别的命令删掉换成另一个。
+    out.mkdir(parents=True, exist_ok=True)
+    with StopSignals() as signals, RunDirectoryLock(out):
+        return _run_rounds(arguments, signals, out, fork_from)
+
+
+def _run_rounds(arguments: argparse.Namespace, signals: StopSignals, out: Path, fork_from: Path | None) -> int:
+    """锁着输出目录，一轮一轮地补评测、起训练段。"""
+    worked = False
+    while not signals.requested:
+        index = checkpoint_index(out)
+        owed = owed_evaluations(out, index, arguments.group_size)
+        if owed:
+            # 欠着的评测也只给这一遍自己的运行类型补：换了运行类型的命令在开评之前就拒绝。
+            check_run_kind(owed[0]["run_kind"], arguments.run_kind)
+            session = EvaluationSession(arguments, signals, out / CHECKPOINTS_DIRECTORY / owed[0]["name"])
+            code = session.run()
+            worked = True
+            if code != EXIT_OK or session.status is None or session.status["result"] != RESULT_COMPLETED:
+                return code
+            continue
+        latest = latest_checkpoint(out / CHECKPOINTS_DIRECTORY)
+        steps = 0 if latest is None else index[latest.name]["simulation_steps"]
+        if worked and steps >= arguments.target_steps:
+            return EXIT_OK
+        if arguments.run_kind == RUN_FINAL:
+            # 放行评测没评完或者没过就不跑下一段。
+            block = final_stage_block(out, index, steps, arguments.group_size)
+            if block is not None:
+                print(f"最终那一遍不跑下一段：{block}", file=sys.stderr)
+                return EXIT_RELEASE
+        segment = TrainingSegment(arguments, signals, fork_from)
+        # 分出的运行写下自己的检查点之后，接着训不再带 --fork-from。
+        fork_from = None
+        worked = True
+        code = segment.run()
+        if code != EXIT_OK or segment.status is None or segment.status["result"] != RESULT_TARGET:
+            return code
+    return EXIT_OK
+
+
+def add_process_arguments(parser: argparse.ArgumentParser, defaults: SamplerSettings) -> None:
+    """训练和评测共用的几项：宿主、宿主数、单局步数上限、帧的上限、每组局数、设备、fp16、留存余量。"""
+    parser.add_argument("--host", required=True, help="宿主的可执行文件")
+    parser.add_argument("--hosts", type=int, default=defaults.hosts)
+    parser.add_argument("--step-limit", type=int, default=defaults.step_limit, help="单局步数上限，训练局和评测局都用它")
+    parser.add_argument("--entity-limit", type=int, help="帧的实体记录条数上限，交给宿主；不给用宿主的默认值")
+    parser.add_argument("--candidate-limit", type=int, help="帧的候选动作个数上限，交给宿主；不给用宿主的默认值")
+    parser.add_argument("--group-size", type=int, default=DEFAULT_GROUP_SIZE, help="评测的每组局数 G")
+    parser.add_argument("--device", default=defaults.device)
+    parser.add_argument("--no-fp16", action="store_true")
+    parser.add_argument(
+        "--min-free-gb",
+        type=float,
+        default=DEFAULT_MIN_FREE_GB,
+        help="训练目录所在的盘（和 NEOWMIND_WORKING_DISKS 列的几处）至少留多少 GiB：启动时不到就拒绝，运行当中到了就停下",
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     defaults = SamplerSettings(stream="", segment=1, target_steps=0)
     parser = argparse.ArgumentParser(
-        description="起主控、采样端、学习端和一组无界面宿主，用对照组做法训练一个训练段；输出目录里有检查点时从最新的一份接着训"
+        description="起主控、采样端、学习端和一组无界面宿主，用对照组做法训练；到评测点时停下训练、评完接着训。"
+        "输出目录里有检查点时先补完欠着的评测，再从最新的一份接着训"
     )
-    parser.add_argument("--host", required=True, help="宿主的可执行文件")
+    add_process_arguments(parser, defaults)
     parser.add_argument("--out", required=True, help="这一遍的输出目录；训练段写在它下面的 segment-<序号> 里，检查点写在 checkpoints 里")
     parser.add_argument("--stream", required=True, help="这一遍的流名：训练种子、网络初始化和各处随机数的起点都由它定")
     parser.add_argument("--target-steps", type=int, required=True, help="累计模拟步走到这里停下")
-    parser.add_argument("--formal", action="store_true", help="正式训练；不给是试跑")
+    parser.add_argument(
+        "--run-kind",
+        choices=RUN_KINDS,
+        default=RUN_TRIAL,
+        help="运行类型：trial 试跑；fixing 定数试跑（到评测点只留评测检查点，不自动评）；exploration 探索阶段的一遍；"
+        "final 最终那一遍。后两种是正式训练",
+    )
     parser.add_argument(
         "--fork-from", help="只给试跑：从另一条运行的这份检查点分出这一次运行，要用新的流名和还没有训练段、检查点的输出目录"
     )
-    parser.add_argument("--hosts", type=int, default=defaults.hosts)
     parser.add_argument("--gather-wait-us", type=float, default=defaults.gather_wait * 1e6, help="攒批等待，微秒")
     parser.add_argument("--network", default=defaults.network_size, help="网络档位")
-    parser.add_argument("--step-limit", type=int, default=defaults.step_limit, help="单局步数上限")
     parser.add_argument("--common-length", type=int, default=defaults.common_length, help="采样端前向的常用档")
     parser.add_argument("--quota-chunk", type=int, default=defaults.quota_chunk, help="每次回宿主时把它手上的额度补到多少步")
-    parser.add_argument("--device", default=defaults.device)
     parser.add_argument("--no-compile", action="store_true", help="采样端的前向不编译")
-    parser.add_argument("--no-fp16", action="store_true")
     parser.add_argument("--batch-decisions", type=int, default=LearnerSettings().batch_decisions, help="只给验收和测试：一批的网络决策数")
     parser.add_argument("--learner-delay-seconds", type=float, default=0.0, help="只给验收和测试：学习端每学完一批多睡这么久")
     parser.add_argument(
@@ -732,22 +1021,31 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--checkpoint-write-pause-seconds", type=float, default=0.0, help="只给验收和测试：检查点写到一半时停这么久")
     parser.add_argument(
-        "--min-free-gb",
-        type=float,
-        default=DEFAULT_MIN_FREE_GB,
-        help="训练目录所在的盘（和 NEOWMIND_WORKING_DISKS 列的几处）至少留多少 GiB：启动时不到就拒绝，训练当中到了就停下",
+        "--evaluation-interval-steps",
+        type=int,
+        default=EVALUATION_INTERVAL,
+        help="只给验收和测试的试跑：累计模拟步每到它的倍数是一个评测点；正式训练不能改",
     )
     arguments = parser.parse_args(argv)
-    if arguments.target_steps < 1 or arguments.hosts < 1:
-        parser.error("--target-steps 和 --hosts 都要是正数")
+    if arguments.target_steps < 1 or arguments.hosts < 1 or arguments.group_size < 1 or arguments.evaluation_interval_steps < 1:
+        parser.error("--target-steps、--hosts、--group-size 和 --evaluation-interval-steps 都要是正数")
     if arguments.checkpoint_interval_seconds <= 0 or arguments.milestone_interval_seconds <= 0:
         parser.error("写检查点的两个间隔都要是正数")
+    if is_formal(arguments.run_kind) and arguments.evaluation_interval_steps != EVALUATION_INTERVAL:
+        parser.error("正式训练的评测点不能改")
+    end = run_end(arguments.run_kind)
+    if end is not None and arguments.target_steps > end:
+        parser.error(f"{arguments.run_kind} 这种运行最多走到 {end} 模拟步")
+    # 走得到评测点、到点要评的运行：宿主数和每组局数要在开训之前就评得起，不等训到评测点才发现。
+    if arguments.run_kind != RUN_FIXING and arguments.target_steps >= arguments.evaluation_interval_steps:
+        problem = group_size_problem(arguments.run_kind, arguments.hosts, arguments.group_size)
+        if problem is not None:
+            parser.error(f"这遍训练到评测点时评不了：{problem}")
     try:
-        master = Master(arguments)
-    except (CheckpointRefused, CheckpointError, RetentionError) as error:
+        return run_command(arguments)
+    except (CheckpointRefused, CheckpointError, RetentionError, EvaluationRefused, PoolError, DirectoryInUse) as error:
         print(f"拒绝启动：{error}", file=sys.stderr)
         return EXIT_ERROR
-    return master.run()
 
 
 if __name__ == "__main__":

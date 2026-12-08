@@ -24,6 +24,7 @@ import torch
 from neowmind.advantages import NextDecision, RunEnd, combat_restarted, step_rewards
 from neowmind.batch_slots import BatchSlot
 from neowmind.checkpoint import (
+    KIND_EVALUATION,
     KIND_MILESTONE,
     KIND_RESUME,
     CheckpointRefused,
@@ -32,6 +33,8 @@ from neowmind.checkpoint import (
     read_checkpoint,
     settings_changes,
 )
+from neowmind.evaluation import DEFAULT_GROUP_SIZE, RUN_TRIAL, is_formal
+from neowmind.evaluation_pools import load_pools
 from neowmind.host_protocol import (
     EXIT_FRAME_CAPACITY,
     FAULT_FRAME_CAPACITY,
@@ -79,16 +82,17 @@ def ledger_name(slot: int, launch: int) -> str:
 
 @dataclass(frozen=True)
 class SamplerSettings:
-    """采样端的设置。宿主数、攒批等待、单局步数上限、网络档位和常用档属于定数清单，定数试跑之前用这里的临时值。"""
+    """采样端的设置。宿主数、攒批等待、单局步数上限、网络档位、常用档和每组局数属于定数清单，定数试跑之前用这里的临时值。"""
 
     stream: str  # 这一遍的流名
     segment: int  # 训练段序号，从 1 起
     target_steps: int  # 最近的目标：累计模拟步走到这里停下
+    evaluation_point: bool = False  # 目标是评测点：走到时写的是评测检查点
     start_steps: int = 0  # 这个训练段开始时已有的累计模拟步
     start_seed_count: int = 0  # 训练种子的计数从这里起
     start_training_seconds: float = 0.0  # 这个训练段开始时已有的累计训练时间
     method: str = METHOD_CONTROL  # 组别
-    formal: bool = False  # 正式训练；否则是试跑
+    run_kind: str = RUN_TRIAL  # 运行类型，见 neowmind/evaluation.py
     hosts: int = 32
     gather_wait: float = 200e-6  # 攒批等待：第一帧到了之后最多再等这么久就前向
     quota_chunk: int = 16  # 每次回宿主时把它手上的额度补到这么多步
@@ -104,6 +108,12 @@ class SamplerSettings:
     checkpoint_interval: float = 600.0  # 隔这么久写一份续训检查点
     milestone_interval: float = 3600.0  # 累计训练时间每过这么久留一份里程碑检查点
     checkpoint_write_pause: float = 0.0  # 只给验收和测试：检查点写到一半时停这么久
+    group_size: int = DEFAULT_GROUP_SIZE  # 评测的每组局数：采样端不用，跟着定数清单进检查点
+
+    @property
+    def formal(self) -> bool:
+        """正式训练：探索阶段的一遍和最终那一遍。"""
+        return is_formal(self.run_kind)
 
 
 def fixing_list(settings: SamplerSettings) -> dict:
@@ -113,6 +123,7 @@ def fixing_list(settings: SamplerSettings) -> dict:
         "gather_wait": settings.gather_wait,
         "step_limit": settings.step_limit,
         "common_length": settings.common_length,
+        "group_size": settings.group_size,
     }
 
 
@@ -235,7 +246,9 @@ class Sampler:
         self.learner_settings = learner_settings
         self.directory = directory
         self.account = StepAccount(settings.segment, settings.target_steps, settings.start_steps)
-        self.seeds = TrainingSeeds(settings.stream, settings.start_seed_count)
+        # 派生出的训练种子撞上任何一个评测种子就跳过。种子文件先拿定稿的哈希核对，对不上就起不来。
+        evaluation_seeds = frozenset(seed for pool in load_pools().values() for seed in pool)
+        self.seeds = TrainingSeeds(settings.stream, settings.start_seed_count, evaluation_seeds)
         self.checkpoints = checkpoints
         # 从检查点起时，这里只留采样端要的：按概率挑动作用的随机数状态，和拿来核对的身份项。
         self._start_generator: dict | None = None
@@ -576,7 +589,7 @@ class Sampler:
                 "vocabulary_sha256": self._static.vocabulary_sha256.hex(),
                 "content_columns_sha256": self._static.columns_sha256.hex(),
             },
-            "structure": {"network_size": settings.network_size, "method": settings.method},
+            "structure": {"network_size": settings.network_size, "method": settings.method, "run_kind": settings.run_kind},
             "written": {
                 "commit": commit,
                 "environment": environment,
@@ -601,7 +614,10 @@ class Sampler:
             self._abort(RESULT_REFUSED, f"正式训练里定数清单各数和取法各数要和检查点里记下的一样：{changed}")
 
     def _start_run(self, host: _Host) -> None:
+        skipped = len(self.seeds.skipped)
         index, seed, ascension = self.seeds.take()
+        for skip in self.seeds.skipped[skipped:]:
+            print(f"训练种子计数 {skip} 派生出的种子是评测种子，跳过", flush=True)
         grant = self._top_up(host)
         self.account.start_run(host.launch_id, index)
         host.run = _Run(index, seed, ascension)
@@ -993,11 +1009,36 @@ class Sampler:
         if self._learning is not None or self._queued is not None or self._learner_stopping:
             return
         # 学习端把交给它的满批都学完了：让它写下检查点和权重文件。没攒满的那一批和各台宿主待定的那一行丢掉。
+        kind = None
+        if self._stopping == RESULT_TARGET and self.settings.evaluation_point:
+            # 评测点：累计模拟步恰到目标、各台宿主的账本也对得上，才写评测检查点；对不上就什么都不写，也不起评测。
+            mismatch = self._booking_mismatch()
+            if mismatch is not None:
+                self._abort(RESULT_ERROR, f"计步对不上账，不写评测检查点：{mismatch}")
+            kind = KIND_EVALUATION
         self._discarded_decisions = (self._slots[self._filling].count if self._filling is not None else 0) + sum(
             host.pending is not None for host in self._hosts
         )
         self._learner_stopping = True
-        self._learner.send(("stop", {"directory": str(self.directory), "checkpoint": self._checkpoint_request()}))
+        self._learner.send(("stop", {"directory": str(self.directory), "checkpoint": self._checkpoint_request(kind)}))
+
+    def _booking_mismatch(self) -> str | None:
+        """评测点上对账：累计模拟步恰好是目标、没有发出去还没结算的额度，而且这个训练段起点的累计模拟步加各台宿主账本里
+        完成的步正好是累计模拟步。对得上返回 None。"""
+        account = self.account
+        if account.completed != account.target or account.outstanding:
+            return f"累计模拟步 {account.completed}、目标 {account.target}、没结算的额度 {account.outstanding}"
+        booked = 0
+        for path in sorted((self.directory / "ledgers").glob("*.ledger")):
+            if not path.stat().st_size:
+                continue  # 宿主刚建好、还没写进内容的账本：没落过账
+            try:
+                booked += read_ledger(path).completed
+            except LedgerError as error:
+                return str(error)
+        if self.settings.start_steps + booked != account.completed:
+            return f"起点 {self.settings.start_steps} 加各台账本里完成的 {booked} 步不等于累计模拟步 {account.completed}"
+        return None
 
     def _training_seconds(self, now: float) -> float:
         """累计训练时间：这个训练段开始时已有的，加这个训练段从开打到现在的。停着的时间不在里面。"""
@@ -1016,16 +1057,17 @@ class Sampler:
         self._checkpoint_requested = True
         self._learner.send(("checkpoint", self._checkpoint_request()))
 
-    def _checkpoint_request(self) -> dict:
+    def _checkpoint_request(self, kind: str | None = None) -> dict:
         """让学习端写一份检查点：采样端这一刻的累计模拟步、累计训练时间、流名、训练种子的计数、按概率挑动作用的
-        随机数状态，和身份项。累计训练时间过了下一个里程碑的点，这一份就是里程碑检查点，否则是续训检查点。"""
+        随机数状态，和身份项。kind 不给时：累计训练时间过了下一个里程碑的点，这一份就是里程碑检查点，否则是续训检查点。"""
         now = time.monotonic()
         seconds = self._training_seconds(now)
         interval = self.settings.milestone_interval
-        kind = KIND_RESUME
-        if seconds >= self._next_milestone:
-            kind = KIND_MILESTONE
-            self._next_milestone = (seconds // interval + 1) * interval
+        if kind is None:
+            kind = KIND_RESUME
+            if seconds >= self._next_milestone:
+                kind = KIND_MILESTONE
+                self._next_milestone = (seconds // interval + 1) * interval
         self._last_checkpoint = now
         self._sequence += 1
         provenance = {
@@ -1086,6 +1128,9 @@ class Sampler:
             "segment_steps": steps,
             "outstanding_quota": self.account.outstanding,
             "training_seed_count": self.seeds.count,
+            "skipped_training_seeds": len(self.seeds.skipped),
+            "skipped_training_seed_indexes": self.seeds.skipped,
+            "evaluation_point": self.settings.evaluation_point,
             "batches_learned": self._learned,
             "network_decisions": totals.decisions,
             "discarded_decisions": self._discarded_decisions,
