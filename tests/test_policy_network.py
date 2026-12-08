@@ -718,6 +718,24 @@ def test_weights_file_round_trip_and_refuses_other_tables(tmp_path):
         load_weights(path, other_columns)
 
 
+# 只算主干各层的参数个数：ADR 0004 写参照项目的 6 层、宽 256 约 480 万，同样宽的 4 层按比例约 320 万。
+@pytest.mark.parametrize("size, backbone", [("256x4", 3.2e6), ("256x6", 4.8e6)])
+def test_the_256_wide_sizes_run_forward_and_round_trip_their_weights(tmp_path, size, backbone):
+    net = network(size)
+    assert sum(parameter.numel() for parameter in net.blocks.parameters()) == pytest.approx(backbone, rel=0.02)
+    assert [block.heads for block in net.blocks] == [4] * int(size[-1])
+    frame, _ = combat_frame()
+    batch = batch_of(frame)
+    scores, values = learner_forward(net, batch, fp16=False)[:2]
+    assert int(torch.isfinite(scores).sum()) == 3 and torch.isfinite(values).all()
+
+    path = tmp_path / "weights.pt"
+    save_weights(net, path)
+    loaded = load_weights(path, STATIC).eval()
+    assert loaded.size == size
+    assert torch.equal(scores, learner_forward(loaded, batch, fp16=False)[0])
+
+
 # ---------------------------------------------------------------------------
 # 显卡
 # ---------------------------------------------------------------------------

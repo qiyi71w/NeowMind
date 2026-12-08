@@ -34,8 +34,8 @@ from neowmind.network_inputs import (
     fallback_length,
 )
 
-# 主干只做这两档：宽度 × 层数。取哪一档由定数试跑定。
-SIZES = {"128x4": (128, 4), "192x4": (192, 4)}
+# 主干的四档（ADR 0004）：宽度 × 层数。取哪一档按 Colab G4 上整局的训练速率由定数试跑定（ADR 0019）。
+SIZES = {"128x4": (128, 4), "192x4": (192, 4), "256x4": (256, 4), "256x6": (256, 6)}
 HEAD_WIDTH = 64
 # 价值头的 8 个输出，含义见 docs/training-design.md "价值头"。
 VALUE_OUTPUTS = 8
