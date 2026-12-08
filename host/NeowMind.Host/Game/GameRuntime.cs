@@ -64,6 +64,7 @@ internal sealed class GameRuntime
         ScreenStandIns.Install();
         ShownCardRewardAlternatives.Install();
         NullUiCalls.Install();
+        CanceledActionPop.Install();
 
         // 存档走宿主自己的内存存储；路径按"加载了 mod"的布局，与固定档案在实机一侧的文件布局相同。
         UserDataPathProvider.IsRunningModded = true;

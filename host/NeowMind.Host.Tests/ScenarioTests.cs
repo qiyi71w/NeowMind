@@ -121,6 +121,30 @@ public class ScenarioTests
     }
 
     [Fact]
+    public void 游戏取消一个动作时投递的延迟调用由有返回值的委托建成_宿主在下一次抽队列时执行它_进程不退出()
+    {
+        JsonObject facts = Check("cancel-game-action");
+
+        Assert.False(Bool(facts["canceled_before_settle"]));
+        Assert.True(Bool(facts["canceled_after_settle"]));
+        Assert.Equal("step_limit", facts["end_reason"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public void 回合结束时自动打出的牌选完就分出胜负_刚完成的钩子动作已被战斗结束移出队列_这一局照常到战斗奖励()
+    {
+        JsonObject facts = Check("autoplay-choice-ends-combat");
+
+        string[] chosen = Strings(facts["chosen"]);
+        Assert.Equal(3, chosen.Length);
+        Assert.StartsWith("Combat end_turn", chosen[0]);
+        Assert.StartsWith("CardSelection pick ", chosen[1]);
+        Assert.StartsWith("Rewards ", chosen[2]);
+        Assert.Equal(0, Int(facts["errors_logged"]));
+        Assert.Equal("step_limit", facts["end_reason"]!.GetValue<string>());
+    }
+
+    [Fact]
     public void 宝箱先开箱再拿一件遗物或者跳过_之后去地图_额度用完时箱子不开()
     {
         JsonObject facts = Check("treasure");

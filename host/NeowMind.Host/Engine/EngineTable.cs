@@ -1,4 +1,5 @@
 using System.Reflection;
+using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using System.Text;
 using Godot.NativeInterop;
@@ -190,16 +191,36 @@ internal static unsafe class EngineTable
         callable[1] = delegateHandle;
     }
 
+    // 游戏投递的延迟调用都由 Callable.From 用无参委托建成：Action，或者有返回值的 Func<T>（例如 GameAction.Cancel
+    // 用 () => TrySetCanceled()）。引擎调它时丢掉返回值，这里也一样。
     [UnmanagedCallersOnly]
     private static void CallableCallDeferred(nint* callable, nint** arguments, int argumentCount)
     {
-        if (argumentCount != 0 || callable[1] == 0 || GCHandle.FromIntPtr(callable[1]).Target is not Action action || DeferredCalls == null)
+        if (argumentCount != 0 || callable[1] == 0 || GCHandle.FromIntPtr(callable[1]).Target is not Delegate target || target.Method.GetParameters().Length != 0 || DeferredCalls == null)
         {
             EngineFault.Exit("带参数或不是由无参委托建的延迟调用");
             return;
         }
         // 句柄在这次调用返回后就由调用方释放，所以这里取出委托本身再投递。
-        DeferredCalls.Post(static state => ((Action)state!)(), action);
+        DeferredCalls.Post(static state => InvokeDeferred((Delegate)state!), target);
+    }
+
+    private static void InvokeDeferred(Delegate target)
+    {
+        if (target is Action action)
+        {
+            action();
+            return;
+        }
+        try
+        {
+            target.DynamicInvoke();
+        }
+        catch (TargetInvocationException wrapped) when (wrapped.InnerException != null)
+        {
+            // 委托自己抛的异常原样抛出，和 Action 那一路一样，不带反射包的一层。
+            ExceptionDispatchInfo.Throw(wrapped.InnerException);
+        }
     }
 
     [UnmanagedCallersOnly]
