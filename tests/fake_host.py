@@ -21,6 +21,7 @@ import json
 import os
 import re
 import socket
+import stat
 import struct
 import sys
 import time
@@ -38,6 +39,17 @@ ENTITY_LIMIT = 8
 CANDIDATE_LIMIT = 4
 VICTORY, DEATH, STEP_LIMIT = 1, 2, 3
 PLAYER, ENEMY, HAND_CARD, OPTION = 1, 2, 5, 9
+
+
+def make_fake_host(directory: Path) -> Path:
+    """在 directory/host/ 下写一个起假宿主的脚本，返回它的路径。假宿主放在自己的目录里：主控每个训练段把宿主所在的
+    整个目录存一份。"""
+    (directory / "host").mkdir()
+    script = directory / "host" / "fake-host"
+    script.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{Path(__file__).resolve()}" "$@"\n')
+    script.chmod(script.stat().st_mode | stat.S_IXUSR)
+    return script
+
 
 # 编造的词表和内容表，不含游戏内容。第 i 行的编号是 i + 2。
 VOCABULARY_NAMES = [

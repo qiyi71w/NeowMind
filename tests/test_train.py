@@ -7,7 +7,6 @@ import json
 import os
 import shutil
 import signal
-import stat
 import subprocess
 import sys
 import tarfile
@@ -16,6 +15,7 @@ from pathlib import Path
 
 import pytest
 
+from fake_host import make_fake_host
 from neowmind.checkpoint import list_checkpoints, read_checkpoint, write_checkpoint
 from neowmind.retention import ARCHIVE_VARIABLE, BACKUP_VARIABLE, LOCKSTEP_VARIABLE
 from neowmind.learner import learning_rate
@@ -27,15 +27,6 @@ HOSTS = 4
 BATCH = 256
 # 假宿主一局 6 个网络决策、每个之后自己走 1 步：一局 12 个模拟步。
 RUN = {"decisions": 6, "autos": 1}
-
-
-def make_fake_host(directory: Path) -> Path:
-    """假宿主放在自己的目录里：主控每个训练段把宿主所在的整个目录存一份。"""
-    (directory / "host").mkdir()
-    script = directory / "host" / "fake-host"
-    script.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{REPO_ROOT / "tests" / "fake_host.py"}" "$@"\n')
-    script.chmod(script.stat().st_mode | stat.S_IXUSR)
-    return script
 
 
 @pytest.fixture

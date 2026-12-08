@@ -9,7 +9,6 @@ import fcntl
 import hashlib
 import json
 import os
-import stat
 import shutil
 import signal
 import subprocess
@@ -20,6 +19,7 @@ from pathlib import Path
 import pytest
 import torch
 
+from fake_host import make_fake_host
 from neowmind import train as train_module
 from neowmind.checkpoint import list_checkpoints, read_checkpoint, write_checkpoint
 from neowmind.evaluation import (
@@ -52,15 +52,6 @@ HOSTS = 4
 GROUP = 4
 INTERVAL = 600
 POOLS = load_pools()
-
-
-def make_fake_host(directory: Path) -> Path:
-    """假宿主放在自己的目录里：主控每个训练段把宿主所在的整个目录存一份。"""
-    (directory / "host").mkdir()
-    script = directory / "host" / "fake-host"
-    script.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{REPO_ROOT / "tests" / "fake_host.py"}" "$@"\n')
-    script.chmod(script.stat().st_mode | stat.S_IXUSR)
-    return script
 
 
 def command(module: str, fake_host: Path, *extra: str) -> list[str]:
