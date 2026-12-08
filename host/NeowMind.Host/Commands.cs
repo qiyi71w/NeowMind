@@ -82,6 +82,8 @@ internal static class Commands
                 {
                     Console.WriteLine($"  {call}");
                 }
+                Console.WriteLine("动作执行器测试开关那一支的补位 1 处：");
+                Console.WriteLine($"  {CanceledActionPop.Description}");
                 Console.WriteLine($"引擎函数表共 {EngineTable.SlotCount} 个入口，有真实现的 {EngineTable.ImplementedSlots.Count} 个：");
                 foreach (string slot in EngineTable.ImplementedSlots)
                 {

@@ -7,8 +7,10 @@ using MegaCrit.Sts2.Core.Combat;
 using MegaCrit.Sts2.Core.Commands;
 using MegaCrit.Sts2.Core.Entities.Cards;
 using MegaCrit.Sts2.Core.Entities.Creatures;
+using MegaCrit.Sts2.Core.Entities.Multiplayer;
 using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.Entities.RestSite;
+using MegaCrit.Sts2.Core.GameActions;
 using MegaCrit.Sts2.Core.GameActions.Multiplayer;
 using MegaCrit.Sts2.Core.Helpers;
 using MegaCrit.Sts2.Core.Map;
@@ -68,6 +70,8 @@ internal static class ScenarioChecks
         ["capacity-refuses"] = CapacityRefuses,
         ["trace-end-fails"] = TraceEndFails,
         ["autoplay-owner-dies"] = AutoplayOwnerDies,
+        ["cancel-game-action"] = CancelGameAction,
+        ["autoplay-choice-ends-combat"] = AutoplayChoiceEndsCombat,
     };
 
     public static int Run(string gameDir, string name, string? traceDir, string? socketPath)
@@ -269,6 +273,64 @@ internal static class ScenarioChecks
         {
             ["turn_start"] = One("turn-start", Label("end_turn"), block: true),
             ["card_draw"] = One("card-draw", static binding => binding.Kind == BindingKind.PlayCard && binding.Card is BattleTrance, block: false),
+        };
+    }
+
+    // 游戏取消一个还没执行的动作：战斗结束时游戏对队列里还没开始的战斗动作逐个这样做。取消的最后一步投递一个延迟调用，
+    // 它由有返回值的委托建成（把动作的完成任务置成已取消）；宿主在下一次抽队列时执行它，进程不因此退出。
+    // 布置时建一个不进队列的钩子动作直接取消，不靠凑出"回合结束时分出胜负、队列里还排着动作"那个局面。
+    private static JsonObject CancelGameAction(Scenario scenario)
+    {
+        bool canceledBeforeSettle = true;
+        bool canceledAfterSettle = false;
+        SubRun run = scenario.Play("hook-action", (s, _) =>
+        {
+            Enter(s, RoomType.Monster);
+            s.Settle();
+            GenericHookGameAction action = new(hookId: 0, s.Me.NetId, GameActionType.Combat);
+            action.Cancel();
+            canceledBeforeSettle = action.CompletionTask.IsCanceled;
+            s.Settle();
+            canceledAfterSettle = action.CompletionTask.IsCanceled;
+        }, [Label("end_turn")], stepLimit: 1);
+        return new JsonObject
+        {
+            ["canceled_before_settle"] = canceledBeforeSettle,
+            ["canceled_after_settle"] = canceledAfterSettle,
+            ["end_reason"] = RunRecord.EndReasonName(run.Outcome!.EndReason),
+        };
+    }
+
+    // 回合结束时钩子里自动打出的牌要玩家选择，选完之后回合结束的流程分出胜负：玩家带 Stampede（回合结束时从手里随机自动打出一张攻击牌）
+    // 和只剩 1 回合的 The Bomb（回合结束前炸所有敌人 40 点），手里只有一张 Headbutt，原来的手牌放进弃牌堆，唯一的敌人剩 20 点生命。
+    // 结束回合：Headbutt 打不死敌人，接着让玩家从弃牌堆选一张放回抽牌堆顶。选完钩子动作完成；等它完成的回合结束流程就在这一刻接着跑，
+    // 炸弹炸死敌人、战斗结束，游戏把这个已经完成的动作当成没开始的取消并移出队列，动作回来弹自己时队列里已经没有它。
+    // 训练里遇到的是 Stone Calendar 在第 7 回合结束时打死 Boss。这一局接着到战斗奖励，游戏不记错误日志。
+    private static JsonObject AutoplayChoiceEndsCombat(Scenario scenario)
+    {
+        int errors = Interventions.GameErrors;
+        SubRun run = scenario.Play("stampede-headbutt", (s, _) =>
+        {
+            Enter(s, RoomType.Monster);
+            s.Settle();
+            CombatState combat = CombatManager.Instance.DebugOnlyGetState()!;
+            Creature me = s.Me.Creature;
+            s.RunGame(PowerCmd.Apply<StampedePower>(new ThrowingPlayerChoiceContext(), me, 1m, me, null), "给玩家 Stampede");
+            s.RunGame(PowerCmd.Apply<TheBombPower>(new ThrowingPlayerChoiceContext(), me, 1m, me, null), "给玩家这回合结束就炸的 The Bomb");
+            foreach (CardModel card in PileType.Hand.GetPile(s.Me).Cards.ToList())
+            {
+                s.RunGame(CardPileCmd.Add(card, PileType.Discard), "手牌放进弃牌堆");
+            }
+            s.RunGame(CardPileCmd.Add(combat.CreateCard<Headbutt>(s.Me), PileType.Hand), "手里放一张 Headbutt");
+            List<Creature> enemies = combat.Enemies.ToList();
+            s.RunGame(CreatureCmd.Kill(enemies.Skip(1).ToList()), "只留一个敌人");
+            s.RunGame(CreatureCmd.SetCurrentHp(enemies[0], 20), "敌人生命压到 Headbutt 打不死、炸弹炸得死");
+        }, [Label("end_turn"), Label("pick ")], stepLimit: 3);
+        return new JsonObject
+        {
+            ["chosen"] = new JsonArray(run.Frames.Select(static frame => (JsonNode)$"{frame.Occasion} {frame.Bindings[frame.Chosen].Label}").ToArray()),
+            ["end_reason"] = RunRecord.EndReasonName(run.Outcome!.EndReason),
+            ["errors_logged"] = Interventions.GameErrors - errors,
         };
     }
 
