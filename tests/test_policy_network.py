@@ -384,10 +384,10 @@ def test_sampling_table_is_recomputed_when_weights_change():
     frame, _ = combat_frame()
     batch = batch_of(frame, full=True)
     sampler = SamplingForward(network(seed=0), entity_limit=ENTITY_LIMIT, candidate_limit=CANDIDATE_LIMIT, common_length=None, fp16=False)
-    before, _, _ = sampler(batch)
+    before, _, _, _ = sampler(batch)
     other = network(seed=1)
     sampler.load_weights(other.state_dict())
-    after, _, _ = sampler(batch)
+    after, _, _, _ = sampler(batch)
     expected = learner_forward(other, batch, fp16=False).scores
     assert not torch.allclose(before, after)
     assert torch.allclose(after, expected, atol=1e-5)
@@ -399,11 +399,11 @@ def test_each_sampler_keeps_its_own_weights_and_table():
     shared = network(seed=0)
     first = SamplingForward(shared, entity_limit=ENTITY_LIMIT, candidate_limit=CANDIDATE_LIMIT, common_length=None, fp16=False)
     second = SamplingForward(shared, entity_limit=ENTITY_LIMIT, candidate_limit=CANDIDATE_LIMIT, common_length=None, fp16=False)
-    old, old_values, _ = second(batch)
+    old, old_values, _, _ = second(batch)
     other = network(seed=1)
     first.load_weights(other.state_dict())
     # 经一个换了权重，另一个仍完整地用原来那一份：不会出现新权重配旧静态表示的混合。
-    kept, kept_values, _ = second(batch)
+    kept, kept_values, _, _ = second(batch)
     assert torch.equal(kept, old) and torch.equal(kept_values, old_values)
     expected = learner_forward(other, batch, fp16=False).scores
     assert torch.allclose(first(batch)[0], expected, atol=1e-5)
@@ -682,10 +682,10 @@ def test_sampler_uses_common_length_unless_some_frame_needs_more():
     sampler = SamplingForward(net, entity_limit=ENTITY_LIMIT, candidate_limit=CANDIDATE_LIMIT, common_length=common, fp16=False)
     assert sampler.fallback_length == ENTITY_LIMIT + 5 + 1
     short = [long_frame(2), combat_frame()[0]]  # 过注意力 1+3+3 和 1+5+4 条
-    scores, values, length = sampler(batch_of(*short, full=True))
+    scores, values, length, _ = sampler(batch_of(*short, full=True))
     assert length == common
     # 一帧超过常用档，这次前向全部走保底档；其余各帧的输出不受影响，网络一侧不截断。
-    mixed, mixed_values, mixed_length = sampler(batch_of(*short, long_frame(ENTITY_LIMIT - 1), full=True))
+    mixed, mixed_values, mixed_length, _ = sampler(batch_of(*short, long_frame(ENTITY_LIMIT - 1), full=True))
     assert mixed_length == sampler.fallback_length
     assert torch.allclose(mixed[:2], scores, atol=1e-5) and torch.allclose(mixed_values[:2], values, atol=1e-5)
     assert torch.isfinite(mixed[2, :2]).all()
@@ -736,8 +736,8 @@ def test_compiled_and_uncompiled_paths_share_weights_on_gpu():
     batches = (batch_of(*frames, long_frame(2), full=True), batch_of(*frames, long_frame(ENTITY_LIMIT - 1), full=True))
     for batch, wanted in zip(batches, (common, plain.fallback_length)):
         batch = batch.to("cuda")
-        expected, expected_values, length = plain(batch)
-        scores, values, compiled_length = compiled(batch)
+        expected, expected_values, length, _ = plain(batch)
+        scores, values, compiled_length, _ = compiled(batch)
         assert length == compiled_length == wanted
         valid = torch.isfinite(expected)
         assert torch.equal(valid, torch.isfinite(scores))
@@ -747,8 +747,8 @@ def test_compiled_and_uncompiled_paths_share_weights_on_gpu():
     plain.load_weights(other)
     compiled.load_weights(other)
     batch = batches[0].to("cuda")
-    expected, _, _ = plain(batch)
-    scores, _, _ = compiled(batch)
+    expected, _, _, _ = plain(batch)
+    scores, _, _, _ = compiled(batch)
     valid = torch.isfinite(expected)
     assert torch.allclose(scores[valid], expected[valid], atol=2e-2)
 
@@ -800,6 +800,7 @@ def test_real_host_frames_point_at_their_own_slots_on_gpu():
         pool_slots = torch.where(plan.in_combat[:count], 5, 3)[:, None, None].expand_as(pointers)
         assert (record_slot[valid] > pool_slots[valid]).all()
         assert (record_slot[valid] < plan.attention_count[:count, None, None].expand_as(pointers)[valid]).all()
-        scores, values, _ = sampler(batch)
+        scores, values, _, dangling = sampler(batch)
+        assert not any(dangling)
         assert torch.isfinite(scores[:count][plan.candidate_valid[:count]]).all() and torch.isfinite(values[:count]).all()
     assert len(payloads) > 50

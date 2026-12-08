@@ -497,6 +497,42 @@ def test_a_host_lost_while_stopping_takes_only_an_unfinished_run_out_of_the_wait
         assert table.receive(table.learner)[0] == "stop"
 
 
+# 假宿主帧里候选动作那一段的起点：全局字段 40 个，公开奖励事实 8 × 3，实体记录 ENTITY_LIMIT × 20。
+CANDIDATES = 40 + 8 * 3 + fake_host.ENTITY_LIMIT * 20
+
+
+@pytest.mark.parametrize(
+    ("pointer", "rejected"),
+    # 战斗帧有 3 条实体记录：3 是第一个补齐位，2 是最后一条实际的记录。
+    [(3, True), (-2, True), (2, False), (-1, False)],
+)
+def test_a_frame_whose_valid_candidate_points_at_padding_or_below_minus_one_disconnects_its_host(bench, pointer, rejected):
+    table = bench(hosts=2, batch=2, gather_wait=0.3)
+    checked, other = table.open(2)
+    payload = fake_host.frame(checked.step, 0, checked.ascension, True, [])
+    ints = list(struct.unpack(f"<{len(payload) // 4}i", payload))
+    # 第二个候选动作（有效）的第一个指针；第三个候选动作位是补齐的，上面的指针不查。
+    ints[CANDIDATES + 8 + 1] = pointer
+    ints[CANDIDATES + 2 * 8 + 1] = -5
+    checked.channel.send(fake_host.STEP, struct.pack(f"<{len(ints)}i", *ints))
+    other.ask()
+
+    # 两帧在同一次前向里：另一台照常得到动作。
+    other.answered()
+    if rejected:
+        # 没有动作，不成行：连接被关掉，请主控杀进程，退出之后照崩溃结清。
+        assert checked.channel.receive() is None
+        assert table.receive(table.master) == ("kill", checked.slot, 1)
+        table.exited(checked)
+        assert table.verdict() == ("settled", checked.slot, 1)
+    else:
+        checked.answered()
+
+    record = table.stop()
+    assert (record["forwards"], record["requests_per_forward"]) == (1, 2.0)
+    assert (record["host_crashes"], record["runs_discarded_by_crash"]) == (int(rejected), int(rejected))
+
+
 # ---------------------------------------------------------------------------
 # 检查点：什么时候让学习端写，写进去的是哪一刻的数，接着训时核对什么
 # ---------------------------------------------------------------------------

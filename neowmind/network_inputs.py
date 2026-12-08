@@ -751,3 +751,12 @@ class FrameEncoder(nn.Module):
         kind = entities[..., _KIND].long()
         pointed_kind = torch.gather(kind, 1, pointer.clamp(min=0).flatten(1)).view_as(pointer)
         return (pointed & self.expands_when_pointed[pointed_kind]).flatten(1).any(dim=1)
+
+    def dangling(self, batch: RawBatch) -> torch.Tensor:
+        """每一帧的指针有没有悬空 (行,) bool：有效的候选动作里有指针既不是 -1，也不是这一帧实际有的实体记录的下标
+        （指到补齐位或小于 -1）。这样的帧不合协议，采样端不拿它抽动作。补齐的候选动作位上的指针不看。"""
+        globals_, _, candidates = batch
+        valid = torch.arange(candidates.shape[1], device=candidates.device) < globals_[:, GLOBAL_CANDIDATE_COUNT, None]
+        pointer = candidates[..., _CANDIDATE_POINTERS]
+        outside = (pointer < -1) | (pointer >= globals_[:, GLOBAL_ENTITY_COUNT, None, None])
+        return (valid[..., None] & outside).flatten(1).any(dim=1)
