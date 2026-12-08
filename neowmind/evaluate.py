@@ -13,11 +13,20 @@ import sys
 from pathlib import Path
 
 from neowmind.checkpoint import KIND_EVALUATION, CheckpointError
-from neowmind.evaluation import EvaluationRefused, owed_groups, results_directory
+from neowmind.evaluation import EvaluationRefused, group_size_problem, owed_groups, results_directory
 from neowmind.evaluation_pools import PoolError
 from neowmind.retention import CHECKPOINTS_DIRECTORY, RetentionError
 from neowmind.sampler import SamplerSettings
-from neowmind.train import EXIT_ERROR, EXIT_OK, EvaluationSession, StopSignals, add_process_arguments, checkpoint_index
+from neowmind.train import (
+    EXIT_ERROR,
+    EXIT_OK,
+    DirectoryInUse,
+    EvaluationSession,
+    RunDirectoryLock,
+    StopSignals,
+    add_process_arguments,
+    checkpoint_index,
+)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -31,15 +40,20 @@ def main(argv: list[str] | None = None) -> int:
     arguments.out = str(checkpoint.parent.parent)
     try:
         out = Path(arguments.out)
-        entry = checkpoint_index(out).get(checkpoint.name)
-        if entry is None or entry["kind"] != KIND_EVALUATION:
-            raise EvaluationRefused(f"{checkpoint.name} 不是评测检查点：只有评测检查点能评")
-        if not owed_groups(results_directory(out, checkpoint.name), entry["run_kind"], entry["simulation_steps"], arguments.group_size):
-            print(f"{checkpoint.name} 已经评完了", file=sys.stderr)
-            return EXIT_OK
-        with StopSignals() as signals:
-            return EvaluationSession(arguments, signals, checkpoint).run()
-    except (CheckpointError, RetentionError, EvaluationRefused, PoolError) as error:
+        with RunDirectoryLock(out) as lock:
+            lock.hold()
+            entry = checkpoint_index(out).get(checkpoint.name)
+            if entry is None or entry["kind"] != KIND_EVALUATION:
+                raise EvaluationRefused(f"{checkpoint.name} 不是评测检查点：只有评测检查点能评")
+            problem = group_size_problem(entry["run_kind"], arguments.hosts, arguments.group_size)
+            if problem is not None:
+                raise EvaluationRefused(problem)
+            if not owed_groups(results_directory(out, checkpoint.name), entry["run_kind"], entry["simulation_steps"], arguments.group_size):
+                print(f"{checkpoint.name} 已经评完了", file=sys.stderr)
+                return EXIT_OK
+            with StopSignals() as signals:
+                return EvaluationSession(arguments, signals, checkpoint).run()
+    except (CheckpointError, RetentionError, EvaluationRefused, PoolError, DirectoryInUse) as error:
         print(f"拒绝启动：{error}", file=sys.stderr)
         return EXIT_ERROR
 

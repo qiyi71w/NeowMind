@@ -38,6 +38,8 @@ POOL_CODES = {DEVELOPMENT: 1, EXPLORATION: 2, SEALED: 3}
 
 EVALUATIONS = "evaluations"  # <输出目录>/evaluations/<评测检查点的文件名去掉 .pt>/
 GROUPS = "groups"
+RECORDS = "records"  # 宿主写的对局记录：run-<局编号>.record
+STATES = "states"  # 宿主写的房间末状态摘要：run-<局编号>.states
 SUMMARY = "summary.json"
 END_HOST_CRASH = "host_crash"  # 评测局里宿主崩溃：计为输
 
@@ -147,8 +149,31 @@ def read_group(results: Path, group: Group) -> dict | None:
 
 
 def owed_groups(results: Path, kind: str, steps: int, group_size: int) -> list[Group]:
-    """这份评测检查点上还欠着的组：要评、还没有结果的。"""
+    """这份评测检查点上还欠着的组：要评、还没有结果的。每组局数和已评完的组不一样时抛 EvaluationRefused：组的序号换了
+    含义，按文件在不在算不出欠着哪些。"""
+    for path in sorted((results / GROUPS).glob("*.json")):
+        earlier = json.loads(path.read_text(encoding="utf-8"))["settings"]["group_size"]
+        if earlier != group_size:
+            raise EvaluationRefused(f"评测的设置和这个评测点上已评完的组不一样：group_size 从 {earlier!r} 变成 {group_size!r}")
+        break
     return [group for group in evaluation_groups(kind, steps, group_size) if not group_path(results, group).is_file()]
+
+
+def group_size_problem(kind: str, hosts: int, group_size: int) -> str | None:
+    """这种运行的评测点上开不起一组评测局，或者每组局数不整除要读的种子数时，返回原因。"""
+    if group_size < 1:
+        return "每组局数要是正数"
+    if hosts < group_size:
+        return f"宿主数 {hosts} 不到每组局数 {group_size}"
+    counts = {DEVELOPMENT: DEVELOPMENT_PREFIX}
+    if kind == RUN_EXPLORATION:
+        counts[EXPLORATION] = POOL_SIZES[EXPLORATION]
+    if kind == RUN_FINAL:
+        counts[SEALED] = POOL_SIZES[SEALED]
+    for pool, count in counts.items():
+        if count % group_size:
+            return f"每组局数 {group_size} 不整除 {pool} 池要读的 {count} 个种子"
+    return None
 
 
 def owed_evaluations(out: Path, index: dict, group_size: int) -> list[dict]:
@@ -186,16 +211,28 @@ def tally(runs: list[dict]) -> dict:
     }
 
 
+def wall_seconds(groups: list[dict]) -> float:
+    """这些组从开评到评完占的墙钟秒：同时在评的组重叠的那段只算一次。"""
+    total, reached = 0.0, float("-inf")
+    for start, end in sorted((group["started_at"], group["started_at"] + group["seconds"]) for group in groups):
+        if end > reached:
+            total += end - max(start, reached)
+            reached = end
+    return total
+
+
 def summarize(results: Path, kind: str, steps: int, group_size: int) -> dict:
-    """一个评测点的汇总：每个池每个进阶的五个量，评测走的模拟步和用的时间，放行线和读数落在哪一侧。只读已评完的组；
+    """一个评测点的汇总：每个池每个进阶的五个量，评测走的模拟步和用的墙钟秒，放行线和读数落在哪一侧。只读已评完的组；
     complete 说明是不是全都评完了。"""
     pools: dict[str, dict] = {}
     complete = True
+    every: list[dict] = []
     for pool, count in evaluation_pools(kind, steps):
         by_ascension = {}
         for ascension in ASCENSIONS:
             groups = [read_group(results, Group(pool, ascension, index, group_size)) for index in range(count // group_size)]
             done = [group for group in groups if group is not None]
+            every += done
             complete &= len(done) == len(groups)
             by_ascension[str(ascension)] = {
                 **tally([run for group in done for run in group["runs"]]),
@@ -203,10 +240,18 @@ def summarize(results: Path, kind: str, steps: int, group_size: int) -> dict:
                 "groups": len(groups),
                 "groups_done": len(done),
                 "evaluation_steps": sum(group["evaluation_steps"] for group in done),
-                "seconds": sum(group["seconds"] for group in done),
+                "seconds": wall_seconds(done),
             }
         pools[pool] = by_ascension
-    summary = {"run_kind": kind, "simulation_steps": steps, "group_size": group_size, "complete": complete, "pools": pools}
+    summary = {
+        "run_kind": kind,
+        "simulation_steps": steps,
+        "group_size": group_size,
+        "complete": complete,
+        "evaluation_steps": sum(group["evaluation_steps"] for group in every),
+        "seconds": wall_seconds(every),
+        "pools": pools,
+    }
     line = release_line(kind, steps)
     if line is not None:
         reading = pools[RELEASE_POOL][str(RELEASE_ASCENSION)]

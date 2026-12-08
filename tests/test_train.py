@@ -48,6 +48,8 @@ def command(fake_host: Path, out: Path, target: int, *extra: str, stream: str = 
         sys.executable, "-m", "neowmind.train",
         "--host", str(fake_host), "--out", str(out), "--stream", stream, "--target-steps", str(target),
         "--hosts", str(HOSTS), "--device", "cpu", "--no-compile", "--no-fp16", "--batch-decisions", str(BATCH),
+        # 目标写得很远、靠停下命令收场的测试也走得到评测点：每组局数要评得起。
+        "--group-size", str(HOSTS),
         # 假宿主的帧只有 8 条实体记录的位置：常用档跟着取小。
         "--common-length", "10",
         # 测试只写几 MB，放在多半不大的临时目录里：不要留存余量。
@@ -283,7 +285,7 @@ def test_training_started_again_goes_on_from_the_checkpoint_of_the_stop(stopped,
     written = identity["written"]
     assert written["commit"] == first["commit"] and written["environment"]["game_version"] == "fake"
     assert written["fixing_list"] == {
-        "hosts": HOSTS, "gather_wait": 200e-6, "step_limit": 20_000, "common_length": 10, "group_size": 10, "entity_limit": 8, "candidate_limit": 4
+        "hosts": HOSTS, "gather_wait": 200e-6, "step_limit": 20_000, "common_length": 10, "group_size": HOSTS, "entity_limit": 8, "candidate_limit": 4
     }  # fmt: skip
     assert written["method_settings"]["batch_decisions"] == BATCH and written["method_settings"]["learning_rate"] == 3e-4
     provenance = identity["provenance"]

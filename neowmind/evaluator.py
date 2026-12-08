@@ -24,11 +24,14 @@ from neowmind.evaluation import (
     DEFAULT_GROUP_SIZE,
     END_HOST_CRASH,
     GROUPS,
+    RECORDS,
+    STATES,
     SUMMARY,
     EvaluationRefused,
     Group,
     checkpoint_run_kind,
     group_path,
+    is_formal,
     owed_groups,
     run_id,
     summarize,
@@ -131,6 +134,7 @@ class Evaluator:
         self.steps = saved["state"]["simulation_steps"]
         self._content = identity["content"]
         self._averaged = saved["state"]["averaged_weights"]
+        self._fixing_list = identity["written"]["fixing_list"]
         self.pending = owed_groups(results, self.run_kind, self.steps, settings.group_size)
         self.owed_at_start = len(self.pending)
         self.pools = load_pools()
@@ -287,6 +291,15 @@ class Evaluator:
                 changed = "；".join(f"{key} 从 {earlier.get(key)!r} 变成 {value!r}" for key, value in self._settings.items() if earlier.get(key) != value)
                 self._finish(RESULT_REFUSED, f"评测的设置和这个评测点上已评完的组不一样：{changed}")
             break
+        if is_formal(self.run_kind):
+            # 正式训练的评测点用这一遍定下的每组局数、单局步数上限和帧的上限评，和它的检查点里记下的一样。
+            changed = "；".join(
+                f"{key} 从 {self._fixing_list.get(key)!r} 变成 {self._settings[key]!r}"
+                for key in ("group_size", "step_limit", "entity_limit", "candidate_limit")
+                if self._fixing_list.get(key) != self._settings[key]
+            )
+            if changed:
+                self._finish(RESULT_REFUSED, f"正式训练的评测检查点只照它记下的定数清单评：{changed}")
         self._character = hello.vocabulary_names().index(f"model:{settings.character}")
         network = PolicyNetwork(self.network_size, static)
         # 评测的前向：不编译，每次都补到保底档，批量固定为每组局数。评滑动平均权重，静态表示的表随之重算。
@@ -310,6 +323,10 @@ class Evaluator:
         group = self.pending.pop(0)
         seeds = self.pools[group.pool]
         members = [_Member(index, seeds[index], group.ascension, run_id(group.pool, group.ascension, index)) for index in group.seed_indexes]
+        # 这一组上次评到一半停下过：上一次留下的对局记录、状态摘要和决策细节不属于这一次的结果，先删掉。
+        for member in members:
+            for directory, suffix in ((RECORDS, "record"), (STATES, "states"), (DECISIONS, "decisions")):
+                (self.results / directory / f"run-{member.run_id:016x}.{suffix}").unlink(missing_ok=True)
         self._blocks[block] = _Running(group, block, members, time.monotonic(), time.time())
         for host, member in zip(hosts, members):
             host.member = member

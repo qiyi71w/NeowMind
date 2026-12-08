@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import fcntl
 import importlib.metadata
 import json
 import os
@@ -46,12 +47,16 @@ from neowmind.checkpoint import (
 from neowmind.evaluation import (
     DEFAULT_GROUP_SIZE,
     EVALUATION_INTERVAL,
+    RECORDS,
     RUN_FINAL,
+    RUN_FIXING,
     RUN_KINDS,
     RUN_TRIAL,
+    STATES,
     EvaluationRefused,
     checkpoint_run_kind,
     final_stage_block,
+    group_size_problem,
     is_formal,
     next_stop,
     owed_evaluations,
@@ -277,10 +282,8 @@ def plan_start(out: Path, settings: SamplerSettings, learner_settings: LearnerSe
     state, provenance = saved["state"], saved["identity"]["provenance"]
     if settings.formal and provenance["forked_from"] is not None:
         raise CheckpointRefused("正式训练的每一遍都从零起：这条运行是从检查点分出来的")
-    written_kind = checkpoint_run_kind(saved["identity"])
-    if not fork and written_kind != settings.run_kind and (is_formal(written_kind) or settings.formal):
-        # 探索阶段的一遍和最终那一遍只接自己的检查点：试跑的检查点接不成正式训练，正式训练也不能换成别的运行类型接着训。
-        raise CheckpointRefused(f"检查点是运行类型 {written_kind!r} 写的，这次是 {settings.run_kind!r}：正式训练的一遍从零起，只接自己的检查点")
+    if not fork:
+        check_run_kind(checkpoint_run_kind(saved["identity"]), settings.run_kind)
     if state["simulation_steps"] >= settings.target_steps:
         raise CheckpointRefused(f"检查点的累计模拟步已经是 {state['simulation_steps']}，不小于目标 {settings.target_steps}")
     current = {"fixing_list": fixing_list(settings), "method_settings": method_settings(settings, learner_settings)}
@@ -394,6 +397,44 @@ class StopSignals:
         self.requested = True
 
 
+class DirectoryInUse(Exception):
+    """输出目录正被另一条训练或评测命令用着。"""
+
+
+class RunDirectoryLock:
+    """一遍训练的输出目录同时只给一条训练或评测命令用：锁住目录本身，命令退出时自然放开。目录还不在时先不锁，建出来
+    之后下一轮开始时锁上。"""
+
+    def __init__(self, out: Path) -> None:
+        self.out = out
+        self.descriptor: int | None = None
+
+    def __enter__(self) -> RunDirectoryLock:
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        if self.descriptor is not None:
+            os.close(self.descriptor)
+
+    def hold(self) -> None:
+        """锁上输出目录；另一条命令锁着时抛 DirectoryInUse。"""
+        if self.descriptor is not None or not self.out.is_dir():
+            return
+        descriptor = os.open(self.out, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(descriptor)
+            raise DirectoryInUse(f"输出目录 {self.out} 正在用：另一条训练或评测命令还开着") from None
+        self.descriptor = descriptor
+
+
+def check_run_kind(written: str, requested: str) -> None:
+    """接着一份检查点训或评：探索阶段的一遍和最终那一遍只接自己的检查点，试跑的检查点也接不成正式训练。"""
+    if written != requested and (is_formal(written) or is_formal(requested)):
+        raise CheckpointRefused(f"检查点是运行类型 {written!r} 写的，这次是 {requested!r}：正式训练的一遍从零起，只接自己的检查点")
+
+
 class _Processes:
     """一轮运行的进程：一个协调进程（训练时是采样端，评测时是评测端），训练时另有学习端，和一组无界面宿主。主控起它们、
     看着它们，认定宿主退出，等协调进程结清之后重启那一台，直到协调进程报收场；然后收掉全部进程，写下这一轮的记录。"""
@@ -409,7 +450,9 @@ class _Processes:
         self.storage = replace(Storage.from_environment(), lockstep=None)
         self.reserve = arguments.min_free_gb * 2**30
         self.gpu = arguments.device != "cpu"
-        cores = physical_cores(os.sched_getaffinity(0))
+        # 主控起宿主之前把自己绑到宿主那几个核上（宿主随它），这一轮收场时放回：一条命令里下一轮还从全部可用的核分。
+        self.available_cores = os.sched_getaffinity(0)
+        cores = physical_cores(self.available_cores)
         pin = len(cores) >= MINIMUM_PHYSICAL_CORES_FOR_PINNING
         self.coordinator_cores = cores[0] if pin else None
         self.learner_cores = cores[1] if pin else None
@@ -487,6 +530,7 @@ class _Processes:
             self._shut_down()
             self.selector.close()
             shutil.rmtree(self.sockets, ignore_errors=True)
+            os.sched_setaffinity(0, self.available_cores)
         code = self._write_record()
         self._retain()
         return code
@@ -809,10 +853,8 @@ class EvaluationSession(_Processes):
     uses_learner = False
 
     def __init__(self, arguments: argparse.Namespace, signals: StopSignals, checkpoint: Path) -> None:
-        """训练目录所在的盘不够留存余量时抛 RetentionError，宿主不够一组时抛 EvaluationRefused；这时什么都还没写。"""
+        """训练目录所在的盘不够留存余量时抛 RetentionError；这时什么都还没写。"""
         super().__init__(arguments, signals)
-        if arguments.hosts < arguments.group_size:
-            raise EvaluationRefused(f"宿主数 {arguments.hosts} 不到每组局数 {arguments.group_size}")
         self._check_reserve()
         self.checkpoint = checkpoint
         self.results = results_directory(self.out, checkpoint.name)
@@ -858,9 +900,9 @@ class EvaluationSession(_Processes):
             "--socket",
             str(self.sockets / f"host-{host.slot:02d}.sock"),
             "--record-dir",
-            str(self.results / "records"),
+            str(self.results / RECORDS),
             "--state-dir",
-            str(self.results / "states"),
+            str(self.results / STATES),
             *self._host_limits(),
         ]
 
@@ -891,11 +933,14 @@ def run_command(arguments: argparse.Namespace) -> int:
     out = Path(arguments.out)
     fork_from = None if arguments.fork_from is None else Path(arguments.fork_from)
     worked = False
-    with StopSignals() as signals:
+    with StopSignals() as signals, RunDirectoryLock(out) as lock:
         while not signals.requested:
+            lock.hold()
             index = checkpoint_index(out)
             owed = owed_evaluations(out, index, arguments.group_size)
             if owed:
+                # 欠着的评测也只给这一遍自己的运行类型补：换了运行类型的命令在开评之前就拒绝。
+                check_run_kind(owed[0]["run_kind"], arguments.run_kind)
                 session = EvaluationSession(arguments, signals, out / CHECKPOINTS_DIRECTORY / owed[0]["name"])
                 code = session.run()
                 worked = True
@@ -990,9 +1035,14 @@ def main(argv: list[str] | None = None) -> int:
     end = run_end(arguments.run_kind)
     if end is not None and arguments.target_steps > end:
         parser.error(f"{arguments.run_kind} 这种运行最多走到 {end} 模拟步")
+    # 走得到评测点、到点要评的运行：宿主数和每组局数要在开训之前就评得起，不等训到评测点才发现。
+    if arguments.run_kind != RUN_FIXING and arguments.target_steps >= arguments.evaluation_interval_steps:
+        problem = group_size_problem(arguments.run_kind, arguments.hosts, arguments.group_size)
+        if problem is not None:
+            parser.error(f"这遍训练到评测点时评不了：{problem}")
     try:
         return run_command(arguments)
-    except (CheckpointRefused, CheckpointError, RetentionError, EvaluationRefused, PoolError) as error:
+    except (CheckpointRefused, CheckpointError, RetentionError, EvaluationRefused, PoolError, DirectoryInUse) as error:
         print(f"拒绝启动：{error}", file=sys.stderr)
         return EXIT_ERROR
 

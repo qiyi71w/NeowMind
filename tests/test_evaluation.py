@@ -5,6 +5,7 @@
 文件这一层算证据：真宿主和显卡上的评测不在这里。
 """
 
+import fcntl
 import hashlib
 import json
 import os
@@ -19,6 +20,7 @@ from pathlib import Path
 import pytest
 import torch
 
+from neowmind import train as train_module
 from neowmind.checkpoint import list_checkpoints, read_checkpoint, write_checkpoint
 from neowmind.evaluation import (
     RUN_EXPLORATION,
@@ -28,6 +30,7 @@ from neowmind.evaluation import (
     evaluation_pools,
     next_stop,
     run_id,
+    summarize,
 )
 from neowmind.evaluation_pools import (
     DEVELOPMENT,
@@ -308,16 +311,15 @@ def test_an_evaluation_stopped_half_way_keeps_its_groups_and_the_next_start_fini
     assert 20 <= len(kept) < 250 and not (directory / "summary.json").exists()
     assert json.loads((directory / "session-0001.json").read_text())["result"] == "stopped"
 
-    # 换了每组局数就和已评完的组对不上：不评，已评完的组不动。
+    # 换了每组局数就和已评完的组对不上：开评之前就拒绝，已评完的组不动。
     changed = evaluate(fake_host, out / "checkpoints" / "checkpoint-000001-evaluation.pt", "--group-size", "5", "--hosts", "5")
-    assert changed.returncode == 1
-    refused = json.loads((directory / "session-0002.json").read_text())
-    assert refused["result"] == "evaluation_refused" and "group_size 从 4 变成 5" in refused["detail"]
+    assert changed.returncode == 1 and "group_size 从 4 变成 5" in changed.stderr
+    assert not (directory / "session-0002.json").exists()
 
     done = train(fake_host, out, 2 * INTERVAL)
 
     assert done.returncode == 0, done.stderr
-    finishing = json.loads((directory / "session-0003.json").read_text())
+    finishing = json.loads((directory / "session-0002.json").read_text())
     assert (finishing["result"], finishing["groups_owed_at_start"], finishing["groups_done"]) == ("completed", 250 - len(kept), 250 - len(kept))
     assert {name: (directory / "groups" / name).read_bytes() for name in kept} == kept
     assert len(groups(directory)) == 250 and json.loads((directory / "summary.json").read_text())["complete"]
@@ -405,7 +407,7 @@ def as_final_stage_end(out: Path, *, victories: int, missing: str | None = None)
                         | dict.fromkeys(("entered_second_act", "entered_third_act", "reached_final_boss"), win)
                     )
                 if name != missing:
-                    group = {"settings": settings, "runs": runs, "evaluation_steps": 48, "seconds": 0.0}
+                    group = {"settings": settings, "runs": runs, "evaluation_steps": 48, "started_at": 0.0, "seconds": 0.0}
                     (directory / "groups" / f"{name}.json").write_text(json.dumps(group))
     return directory
 
@@ -441,3 +443,106 @@ def test_the_final_run_finishes_an_unfinished_release_evaluation_before_it_goes_
     segment = json.loads((copied / "segment-0002" / "segment.json").read_text())
     assert segment["started_from"]["checkpoint"] == "checkpoint-000002-evaluation.pt" and segment["run_kind"] == RUN_FINAL
     assert segment["settings"]["sampler"]["target_steps"] == 550_000_000
+
+
+# ---- 评测的入口和设置 ----
+
+
+def test_a_command_of_another_run_kind_is_refused_before_it_evaluates_owed_groups(copied, fake_host):
+    directory = as_final_stage_end(copied, victories=712, missing="sealed-a10-g0999")
+
+    done = train(fake_host, copied, 500_000_000, "--run-kind", "trial", "--evaluation-interval-steps", "50000000")
+
+    assert done.returncode == 1 and "运行类型" in done.stderr
+    assert not (directory / "groups" / "sealed-a10-g0999.json").exists() and not list(directory.glob("session-*.json"))
+
+
+def test_a_different_group_size_does_not_count_groups_of_another_size_as_done(copied, fake_host):
+    directory = results(copied, "checkpoint-000001-evaluation.pt")
+    before = {path.name: path.read_bytes() for path in (directory / "groups").iterdir()}
+
+    done = evaluate(fake_host, copied / "checkpoints" / "checkpoint-000001-evaluation.pt", "--group-size", "5", "--hosts", "5")
+
+    assert done.returncode == 1 and "group_size" in done.stderr
+    assert {path.name: path.read_bytes() for path in (directory / "groups").iterdir()} == before
+    assert not (directory / "session-0002.json").exists()
+
+
+@pytest.mark.parametrize(
+    ("extra", "written", "key"),
+    [
+        (("--step-limit", "9"), {}, "step_limit"),
+        ((), {"entity_limit": 192}, "entity_limit"),
+    ],
+)
+def test_a_formal_evaluation_checkpoint_is_only_evaluated_with_the_settings_it_was_trained_with(copied, fake_host, extra, written, key):
+    saved = read_checkpoint(copied / "checkpoints" / "checkpoint-000001-evaluation.pt")
+    del saved["format"]
+    saved["identity"]["structure"]["run_kind"] = RUN_EXPLORATION
+    saved["identity"]["written"]["fixing_list"].update(written)
+    saved["state"]["simulation_steps"] = 50_000_000
+    write_checkpoint(copied / "checkpoints", "checkpoint-000002-evaluation.pt", saved)
+
+    done = evaluate(fake_host, copied / "checkpoints" / "checkpoint-000002-evaluation.pt", *extra)
+
+    assert done.returncode == 1 and key in done.stdout + done.stderr
+    assert not list((results(copied, "checkpoint-000002-evaluation.pt") / "groups").glob("*.json"))
+
+
+def test_the_summary_counts_the_wall_clock_of_groups_that_ran_at_the_same_time_once(tmp_path):
+    (tmp_path / "groups").mkdir()
+    run = {"end_reason": "death", "total_floor": 3, "entered_second_act": False, "entered_third_act": False, "reached_final_boss": False}
+    for index in range(2):
+        group = {"runs": [run] * GROUP, "evaluation_steps": 40, "started_at": 1_000.0, "seconds": 10.0}
+        (tmp_path / "groups" / f"development-a10-g{index:04d}.json").write_text(json.dumps(group))
+
+    summary = summarize(tmp_path, RUN_TRIAL, INTERVAL, GROUP)
+
+    assert summary["pools"][DEVELOPMENT]["10"]["seconds"] == 10.0 and summary["seconds"] == 10.0
+
+
+@pytest.mark.parametrize(("size", "reason"), [("5", "宿主数"), ("3", "不整除")])
+def test_a_run_that_could_not_evaluate_its_evaluation_points_is_refused_before_training(tmp_path, fake_host, size, reason):
+    done = train(fake_host, tmp_path / "out", INTERVAL, "--group-size", size)
+
+    assert done.returncode == 2 and reason in done.stderr and not (tmp_path / "out").exists()
+
+
+def test_the_training_command_gives_back_the_cores_it_pinned_itself_to(tmp_path, fake_host, monkeypatch):
+    monkeypatch.setenv("NEOWMIND_FAKE_HOST", "{}")
+    monkeypatch.chdir(REPO_ROOT)
+    before = os.sched_getaffinity(0)
+
+    code = train_module.main(train_command(fake_host, tmp_path / "out", INTERVAL, "--run-kind", "fixing")[3:])
+
+    assert code == 0 and os.sched_getaffinity(0) == before
+
+
+def test_a_game_evaluated_again_leaves_no_files_of_the_attempt_before(copied, fake_host):
+    directory = results(copied, "checkpoint-000001-evaluation.pt")
+    crashed = run_id(DEVELOPMENT, 10, 5)
+    stale = [path for path in directory.rglob(f"run-{crashed:016x}.*") if path.parent.name in ("records", "states")]
+    assert len(stale) == 2
+    (directory / "groups" / "development-a10-g0001.json").unlink()
+
+    done = evaluate(fake_host, copied / "checkpoints" / "checkpoint-000001-evaluation.pt", crash_runs=[crashed])
+
+    assert done.returncode == 0, done.stderr
+    assert next(run for run in groups(directory)["development-a10-g0001"]["runs"] if run["run_id"] == crashed)["end_reason"] == "host_crash"
+    assert not any(path.exists() for path in stale)
+
+
+def test_a_run_directory_in_use_by_another_command_is_refused(copied, fake_host):
+    directory = results(copied, "checkpoint-000001-evaluation.pt")
+    (directory / "groups" / "development-a10-g0001.json").unlink()
+    descriptor = os.open(copied, os.O_RDONLY)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        evaluated = evaluate(fake_host, copied / "checkpoints" / "checkpoint-000001-evaluation.pt")
+        trained = train(fake_host, copied, 2 * INTERVAL)
+    finally:
+        os.close(descriptor)
+
+    assert evaluated.returncode == 1 and "正在用" in evaluated.stderr
+    assert trained.returncode == 1 and "正在用" in trained.stderr
+    assert not (directory / "groups" / "development-a10-g0001.json").exists() and not (copied / "segment-0002").exists()
