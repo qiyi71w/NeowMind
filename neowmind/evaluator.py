@@ -21,8 +21,11 @@ import torch
 
 from neowmind.checkpoint import KIND_EVALUATION, CheckpointRefused, check_content, read_checkpoint
 from neowmind.evaluation import (
+    ADMITTED_BY,
+    DECISIONS,
     DEFAULT_GROUP_SIZE,
     END_HOST_CRASH,
+    FIRST_GROUP,
     GROUPS,
     RECORDS,
     STATES,
@@ -34,9 +37,10 @@ from neowmind.evaluation import (
     is_formal,
     owed_groups,
     run_id,
+    run_name,
     summarize,
 )
-from neowmind.evaluation_pools import load_pools
+from neowmind.evaluation_pools import DEVELOPMENT, load_pools
 from neowmind.files import write_atomically, write_json
 from neowmind.host_protocol import (
     EXIT_FRAME_CAPACITY,
@@ -52,12 +56,12 @@ from neowmind.host_protocol import (
 )
 from neowmind.network_inputs import build_static_inputs, raw_batch
 from neowmind.policy_network import PolicyNetwork, SamplingForward
+from neowmind.qualification import host_mismatch
 from neowmind.random_runs import summary_fields
 from neowmind.sampler import RESULT_CAPACITY, RESULT_ERROR, RESULT_STOPPED, host_identity
 
 RESULT_COMPLETED = "completed"  # 欠着的组都评完了
 RESULT_REFUSED = "evaluation_refused"  # 检查点和这次握手的内容、或者评测的设置和已评完的组对不上：没有开评
-DECISIONS = "decisions"
 GLOBAL_ACT = 3
 GLOBAL_TOTAL_FLOOR = 4
 
@@ -118,13 +122,31 @@ class _Finished(Exception):
 
 
 class Evaluator:
-    def __init__(self, settings: EvaluationSettings, checkpoint: Path, results: Path, socket_directory: Path, session: int) -> None:
+    def __init__(
+        self,
+        settings: EvaluationSettings,
+        checkpoint: Path,
+        results: Path,
+        socket_directory: Path,
+        session: int,
+        *,
+        groups: list[Group] | None = None,
+        admitted_by: str | None = None,
+        expected_host: dict | None = None,
+    ) -> None:
+        """groups 不给时评这份评测检查点上欠着的组，评完写汇总；给了（资格生成的一遍、复评）只评这几组，只能是开发池的，
+        不写汇总。admitted_by 是放行这次评测的通过记录的名字，记进每一组的结果。expected_host 是环境钥匙里由宿主定的
+        几项，第一台宿主握手时核对。"""
         if settings.hosts < settings.group_size:
             raise EvaluationRefused(f"宿主数 {settings.hosts} 不到每组局数 {settings.group_size}")
+        if groups is not None and any(group.pool != DEVELOPMENT for group in groups):
+            raise EvaluationRefused("另指的组只能是开发池的：别的池读不读只由评测检查点自己的评测点决定")
         self.settings = settings
         self.results = results
         self.session = session
         self.checkpoint = checkpoint
+        self.admitted_by = admitted_by
+        self.expected_host = expected_host
         saved = read_checkpoint(checkpoint)
         identity = saved["identity"]
         if identity["provenance"]["kind"] != KIND_EVALUATION:
@@ -135,7 +157,8 @@ class Evaluator:
         self._content = identity["content"]
         self._averaged = saved["state"]["averaged_weights"]
         self._fixing_list = identity["written"]["fixing_list"]
-        self.pending = owed_groups(results, self.run_kind, self.steps, settings.group_size)
+        self.summarizes = groups is None
+        self.pending = owed_groups(results, self.run_kind, self.steps, settings.group_size) if groups is None else list(groups)
         self.owed_at_start = len(self.pending)
         self.pools = load_pools()
         self.device = torch.device(settings.device)
@@ -212,7 +235,8 @@ class Evaluator:
             if running is None and self.pending and self._forward is not None:
                 self._open(block)
         if not self.pending and all(running is None for running in self._blocks):
-            write_json(self.results / SUMMARY, summarize(self.results, self.run_kind, self.steps, self.settings.group_size))
+            if self.summarizes:
+                write_json(self.results / SUMMARY, summarize(self.results, self.run_kind, self.steps, self.settings.group_size))
             self._finish(RESULT_COMPLETED, None)
 
     # ---- 主控 ----
@@ -268,8 +292,11 @@ class Evaluator:
         self._selector.register(connection, selectors.EVENT_READ, ("host", host))
 
     def _prepare(self, hello) -> None:
-        """第一台宿主握了手：核对检查点的内容，核对评测的设置和这个评测点上已评完的组一样，建评测的前向，换上滑动平均权重。"""
+        """第一台宿主握了手：核对宿主报的和环境钥匙一样、检查点的内容，核对评测的设置和这个评测点上已评完的组一样，建评测的
+        前向，换上滑动平均权重。"""
         self._hello = hello
+        if self.expected_host is not None and (mismatch := host_mismatch(self.expected_host, hello)) is not None:
+            self._finish(RESULT_REFUSED, f"宿主报的和环境钥匙对不上：{mismatch}")
         static = build_static_inputs(hello.vocabulary, hello.content_table)
         try:
             check_content(self._content, static.vocabulary_sha256, static.columns_sha256)
@@ -326,7 +353,7 @@ class Evaluator:
         # 这一组上次评到一半停下过：上一次留下的对局记录、状态摘要和决策细节不属于这一次的结果，先删掉。
         for member in members:
             for directory, suffix in ((RECORDS, "record"), (STATES, "states"), (DECISIONS, "decisions")):
-                (self.results / directory / f"run-{member.run_id:016x}.{suffix}").unlink(missing_ok=True)
+                (self.results / directory / f"{run_name(member.run_id)}.{suffix}").unlink(missing_ok=True)
         self._blocks[block] = _Running(group, block, members, time.monotonic(), time.time())
         for host, member in zip(hosts, members):
             host.member = member
@@ -444,7 +471,8 @@ class Evaluator:
             self._send(host, lambda: host.connection.act(step, actions[row]))
 
     def _complete(self, running: _Running) -> None:
-        """一组打完了：每一局的决策细节各写一个文件，最后整份写下这一组的结果。组的结果在，这一组就算评完了。"""
+        """一组打完了：每一局的决策细节各写一个文件；过了准入的评测在开发池的第一组上另存一份每步的分数，给下一个评测点
+        的复评比；最后整份写下这一组的结果。组的结果在，这一组就算评完了。"""
         group = running.group
         runs = []
         for member in running.members:
@@ -463,27 +491,45 @@ class Evaluator:
                     },
                     buffer,
                 )
-                write_atomically(self.results / DECISIONS / f"run-{member.run_id:016x}.decisions", buffer.getbuffer())
+                write_atomically(self.results / DECISIONS / f"{run_name(member.run_id)}.decisions", buffer.getbuffer())
             runs.append({**member.result, "pool": group.pool, "seed_index": member.seed_index})
-        write_json(
-            group_path(self.results, group),
-            {
-                "checkpoint": self.checkpoint.name,
-                "run_kind": self.run_kind,
-                "simulation_steps": self.steps,
-                "pool": group.pool,
-                "ascension": group.ascension,
-                "group": group.index,
-                "settings": self._settings,
-                "session": self.session,
-                "started_at": running.started_at,
-                "seconds": time.monotonic() - running.started,
-                "forwards": running.forwards,
-                "evaluation_steps": sum(run["steps"] for run in runs),
-                "runs": runs,
-            },
-        )
+        result = {
+            "checkpoint": self.checkpoint.name,
+            "run_kind": self.run_kind,
+            "simulation_steps": self.steps,
+            "pool": group.pool,
+            "ascension": group.ascension,
+            "group": group.index,
+            "settings": self._settings,
+            "session": self.session,
+            "started_at": running.started_at,
+            "seconds": time.monotonic() - running.started,
+            "forwards": running.forwards,
+            "evaluation_steps": sum(run["steps"] for run in runs),
+            "runs": runs,
+        }
+        if self.admitted_by is not None:
+            result[ADMITTED_BY] = self.admitted_by
+            if group.pool == DEVELOPMENT and group.index == 0:
+                self._keep_first_group(running)
+        write_json(group_path(self.results, group), result)
         self._done += 1
+
+    def _keep_first_group(self, running: _Running) -> None:
+        stored = {
+            member.run_id: None
+            if not member.actions
+            else {
+                "steps": torch.tensor(member.steps, dtype=torch.int64),
+                "actions": torch.tensor(member.actions, dtype=torch.int64),
+                "scores": torch.stack(member.scores),
+            }
+            for member in running.members
+        }
+        buffer = io.BytesIO()
+        torch.save(stored, buffer)
+        (self.results / FIRST_GROUP).mkdir(exist_ok=True)
+        write_atomically(self.results / FIRST_GROUP / f"{running.group.name}.pt", buffer.getbuffer())
 
     def _finish(self, result: str, detail: str | None) -> None:
         if detail:
@@ -523,6 +569,9 @@ def main(argv: list[str] | None = None) -> int:
         Path(config["results"]),
         Path(config["socket_directory"]),
         config["session"],
+        groups=None if config["groups"] is None else [Group(*group) for group in config["groups"]],
+        admitted_by=config["admitted_by"],
+        expected_host=config["expected_host"],
     )
     status = evaluator.run()
     return 0 if status["result"] in (RESULT_COMPLETED, RESULT_STOPPED) else 1

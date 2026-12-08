@@ -55,6 +55,7 @@ from neowmind.learner import LearnerSettings
 from neowmind.learner_process import read_weights_message
 from neowmind.network_inputs import build_static_inputs, raw_batch
 from neowmind.policy_network import DEFAULT_COMMON_LENGTH, PolicyNetwork, SamplingForward
+from neowmind.qualification import host_mismatch
 from neowmind.random_runs import summary_fields
 from neowmind.step_account import AccountingError, AmbiguousStep, LedgerError, StepAccount, read_ledger
 from neowmind.training_seeds import LOW_ASCENSION, SAMPLER_ACTION_STRING, TrainingSeeds, stream_seed
@@ -240,11 +241,19 @@ class _Finished(Exception):
 
 class Sampler:
     def __init__(
-        self, settings: SamplerSettings, learner_settings: LearnerSettings, directory: Path, socket_directory: Path, checkpoints: CheckpointPlan
+        self,
+        settings: SamplerSettings,
+        learner_settings: LearnerSettings,
+        directory: Path,
+        socket_directory: Path,
+        checkpoints: CheckpointPlan,
+        expected_host: dict | None = None,
     ) -> None:
+        """expected_host：正式训练过了准入时，环境钥匙里由宿主定的几项，第一台宿主握手时核对。"""
         self.settings = settings
         self.learner_settings = learner_settings
         self.directory = directory
+        self.expected_host = expected_host
         self.account = StepAccount(settings.segment, settings.target_steps, settings.start_steps)
         # 派生出的训练种子撞上任何一个评测种子就跳过。种子文件先拿定稿的哈希核对，对不上就起不来。
         evaluation_seeds = frozenset(seed for pool in load_pools().values() for seed in pool)
@@ -535,6 +544,8 @@ class Sampler:
             self._static = build_static_inputs(hello.vocabulary, hello.content_table)
             self._identity = self._describe(hello)
             self._check_start_identity()
+            if self.expected_host is not None and (mismatch := host_mismatch(self.expected_host, hello)) is not None:
+                self._abort(RESULT_REFUSED, f"宿主报的和环境钥匙对不上：{mismatch}")
             rows = self.learner_settings.batch_decisions
             self._slots = [
                 BatchSlot.create(f"neowmind-{os.getpid()}-{index}", rows, self.settings.hosts, hello.step_bytes) for index in range(2)
@@ -1248,6 +1259,7 @@ def main(argv: list[str] | None = None) -> int:
             checkpoints["fork"],
             checkpoints["environment"],
         ),
+        config["expected_host"],
     )
     status = sampler.run()
     return 0 if status["result"] in (RESULT_TARGET, RESULT_STOPPED) else 1

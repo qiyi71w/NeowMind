@@ -1,0 +1,321 @@
+"""评测资格的验收：资格生成（两次冷启动互比、重走核对、原子发布）、准入、每次评测前的复评、换钥匙。
+
+用一份测试用的记录目录和资格检查点（tests/qualified.py）做；"改一位"是测试里注入的。进程是真的，宿主是假宿主，都在
+CPU 上：只对进程和文件这一层算证据，G4 上的显卡和固定版本副本不在这里。
+"""
+
+import base64
+import json
+import shutil
+import subprocess
+import sys
+import time
+from argparse import Namespace
+from pathlib import Path
+
+import pytest
+import torch
+
+from qualified import GROUP, HOSTS, INTERVAL, PROCESS, REPO_ROOT, Qualified, fake_game
+from neowmind import qualify as qualify_module
+from neowmind.checkpoint import read_checkpoint
+from neowmind.evaluation import ADMITTED_BY, DEVELOPMENT, run_id, run_name
+from neowmind.evaluation_pools import load_pools
+from neowmind.qualification import NoRecord, Round, RecordExists, admit, key_name, publish, record_digest
+from neowmind.train import current_key, read_environment
+
+SEEDS = load_pools()[DEVELOPMENT]
+FIRST = "checkpoint-000001-evaluation.pt"
+SECOND = "checkpoint-000002-evaluation.pt"
+
+
+def command(module: str, qualified: Qualified, *extra: str) -> list[str]:
+    return [sys.executable, "-m", f"neowmind.{module}", "--host", str(qualified.host), *PROCESS, *extra]
+
+
+def run(arguments: list[str], qualified: Qualified, game: Path | None = None, **behaviour: object) -> subprocess.CompletedProcess:
+    return subprocess.run(arguments, cwd=REPO_ROOT, env=qualified.environment(game, **behaviour), timeout=600, capture_output=True, text=True)
+
+
+def train(qualified: Qualified, out: Path, target: int, *extra: str, records: Path | None = None, game: Path | None = None) -> subprocess.CompletedProcess:
+    arguments = command(
+        "train", qualified, *qualified.qualification(records),
+        "--out", str(out), "--stream", "qualification-test", "--target-steps", str(target),
+        "--no-compile", "--batch-decisions", "256", "--common-length", "10", "--evaluation-interval-steps", str(INTERVAL), *extra,
+    )  # fmt: skip
+    return run(arguments, qualified, game)
+
+
+def evaluate(qualified: Qualified, checkpoint: Path, *extra: str, records: Path | None = None, game: Path | None = None) -> subprocess.CompletedProcess:
+    return run(command("evaluate", qualified, *qualified.qualification(records), "--checkpoint", str(checkpoint), *extra), qualified, game)
+
+
+def results(out: Path, name: str) -> Path:
+    return out / "evaluations" / Path(name).stem
+
+
+def groups(directory: Path) -> dict[str, dict]:
+    return {path.stem: json.loads(path.read_text()) for path in sorted((directory / "groups").glob("*.json"))}
+
+
+def files(directory: Path) -> dict[str, bytes]:
+    return {path.relative_to(directory).as_posix(): path.read_bytes() for path in sorted(directory.rglob("*")) if path.is_file()}
+
+
+def published(records: Path) -> Path:
+    [path] = records.glob("*/*.json")
+    return path
+
+
+def flip_record_score(records: Path, *, digest: bool) -> None:
+    """通过记录里第一组第一局第 2 个网络决策的第一个分数翻一位；digest 为真时按改后的内容重算校验摘要。"""
+    path = published(records)
+    record = json.loads(path.read_bytes())
+    trace = record["first_group"][0]["trace"]
+    data = bytearray(base64.b64decode(trace["scores"]))
+    data[2 * trace["width"]] ^= 1
+    trace["scores"] = base64.b64encode(bytes(data)).decode("ascii")
+    if digest:
+        record["digest"] = record_digest(record)
+    path.write_text(json.dumps(record))
+
+
+def owe_first_evaluation(out: Path) -> None:
+    """第一个评测点的评测结果整个不在：这份评测检查点上全部的组都欠着。"""
+    shutil.rmtree(results(out, FIRST))
+
+
+@pytest.fixture(scope="module")
+def admitted(qualified: Qualified, tmp_path_factory) -> tuple[Path, str]:
+    """一遍试跑从零训到第一个评测点（600 步），过了准入、复评之后评完。给出输出目录和命令的标准错误。"""
+    out = tmp_path_factory.mktemp("admitted") / "out"
+    done = train(qualified, out, INTERVAL)
+    assert done.returncode == 0, done.stderr
+    return out, done.stderr
+
+
+@pytest.fixture
+def copied(admitted: tuple[Path, str], tmp_path: Path) -> Path:
+    out = tmp_path / "out"
+    shutil.copytree(admitted[0], out)
+    return out
+
+
+# ---- 准入的验收 ----
+
+
+def test_an_empty_record_directory_lets_neither_formal_training_nor_an_evaluation_through(qualified, copied, tmp_path):
+    empty = tmp_path / "records"
+    empty.mkdir()
+
+    formal = train(qualified, tmp_path / "formal", 3 * INTERVAL, "--run-kind", "exploration", "--evaluation-interval-steps", "50000000", records=empty)
+    owe_first_evaluation(copied)
+    evaluation = evaluate(qualified, copied / "checkpoints" / FIRST, records=empty)
+
+    for done in (formal, evaluation):
+        assert done.returncode == 1 and "没有与当前钥匙对应的通过记录" in done.stderr
+    # 不写检查点、不打局，记录目录仍为空。
+    assert not any((tmp_path / "formal").iterdir())
+    assert not results(copied, FIRST).exists()
+    assert not any(empty.iterdir())
+
+
+def test_a_record_generated_into_an_empty_directory_lets_the_first_evaluation_point_through(qualified, admitted):
+    out, stderr = admitted
+    # 记录目录里只多了一条以当前钥匙命名的记录，没有临时文件。
+    assert [path.suffix for path in qualified.records.rglob("*") if path.is_file()] == [".json"]
+    path = published(qualified.records)
+    record = json.loads(path.read_bytes())
+    assert path.stem == record["key_name"] == key_name(record["key"]) and record["digest"] == record_digest(record)
+    assert (record["key"]["group_size"], record["key"]["step_limit"], record["key"]["entity_limit"], record["key"]["candidate_limit"]) == (GROUP, 20_000, 8, 4)
+    assert len(record["runs"]) == 1_000 and all(len(run["actions"]) == 6 for run in record["runs"])
+    assert [(run["ascension"], run["seed_index"]) for run in record["first_group"]] == [(10, index) for index in range(GROUP)] + [(0, index) for index in range(GROUP)]
+    # 重走核对：每个进阶按种子序号等距抽 10 局。
+    assert [(run["ascension"], run["seed_index"]) for run in record["replay"]["runs"]] == [(ascension, 50 * index) for ascension in (10, 0) for index in range(10)]
+
+    # 准入找到它；没有上一个评测检查点，复评在资格检查点上重评第一组、和记录逐位相同，然后开评。
+    assert "复评和通过记录里资格检查点上的第一组逐位相同" in stderr
+    directory = results(out, FIRST)
+    recheck = json.loads((directory / "rechecks" / "recheck-0001" / "session-0001.json").read_text())
+    assert recheck["result"] == "completed" and recheck["groups"] == ["development-a10-g0000", "development-a00-g0000"]
+    found = groups(directory)
+    assert len(found) == 2 * 500 // GROUP and all(group[ADMITTED_BY] == path.name for group in found.values())
+    assert json.loads((directory / "session-0001.json").read_text())["qualification"] == path.name
+
+
+def test_a_publication_killed_before_the_rename_counts_as_no_record(qualified, copied, tmp_path):
+    records = tmp_path / "records"
+    arguments = command("qualify", qualified, *qualified.qualification(records), "--work", str(tmp_path / "work"), "--publish-pause-seconds", "600")
+    process = subprocess.Popen(arguments, cwd=REPO_ROOT, env=qualified.environment(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        deadline = time.monotonic() + 300
+        while not list(records.glob("*/*.json.tmp")):
+            assert process.poll() is None and time.monotonic() < deadline, "没等到临时文件写完"
+            time.sleep(0.05)
+    finally:
+        process.kill()
+        process.wait()
+
+    assert not list(records.glob("*/*.json"))
+    owe_first_evaluation(copied)
+    done = evaluate(qualified, copied / "checkpoints" / FIRST, records=records)
+    assert done.returncode == 1 and "没有与当前钥匙对应的通过记录" in done.stderr
+    assert not results(copied, FIRST).exists()
+
+
+def test_the_fixing_sampling_evaluation_runs_without_a_record_and_leaves_none(qualified, tmp_path):
+    out = tmp_path / "fixing"
+    shutil.copytree(qualified.checkpoint.parent.parent, out)
+    empty = tmp_path / "records"
+    empty.mkdir()
+
+    done = evaluate(qualified, out / "checkpoints" / FIRST, records=empty)
+
+    assert done.returncode == 0, done.stderr
+    directory = results(out, FIRST)
+    found = groups(directory)
+    # 照跑，但不经准入、不复评：结果里没有通过记录，也不留给下一次复评比的分数；记录目录仍为空。
+    assert len(found) == 2 * 500 // GROUP and not any(ADMITTED_BY in group for group in found.values())
+    assert not (directory / "rechecks").exists() and not (directory / "first-group").exists()
+    assert not any(empty.iterdir())
+
+
+def test_a_bit_flipped_between_the_two_passes_is_reported_and_nothing_is_published(qualified, tmp_path, monkeypatch, capsys):
+    flipped = run_id(DEVELOPMENT, 0, 7)
+    cold = qualify_module.run_cold
+
+    def second_pass_with_a_flipped_bit(argv, number, signals):
+        code = cold(argv, number, signals)
+        if number == 2:
+            path = tmp_path / "work" / "pass-2" / "decisions" / f"{run_name(flipped)}.decisions"
+            saved = torch.load(path)
+            saved["scores"].view(torch.int32)[3, 0] ^= 1
+            torch.save(saved, path)
+        return code
+
+    monkeypatch.setattr(qualify_module, "run_cold", second_pass_with_a_flipped_bit)
+    for name, value in qualified.environment().items():
+        monkeypatch.setenv(name, value)
+    records = tmp_path / "records"
+
+    code = qualify_module.main(["--host", str(qualified.host), *PROCESS, *qualified.qualification(records), "--work", str(tmp_path / "work")])
+
+    assert code == 5
+    assert f"种子 {SEEDS[7]}（开发池第 7 个）、进阶 0、第 3 个网络决策" in capsys.readouterr().err
+    assert not records.exists()
+
+
+def test_a_bit_flipped_in_a_published_record_is_a_broken_record(qualified, copied, tmp_path):
+    records = tmp_path / "records"
+    shutil.copytree(qualified.records, records)
+    flip_record_score(records, digest=False)
+    before = files(records)
+    owe_first_evaluation(copied)
+
+    done = evaluate(qualified, copied / "checkpoints" / FIRST, records=records)
+
+    assert done.returncode == 5 and "停下找作者" in done.stderr and "校验摘要" in done.stderr
+    # 不覆盖、不重做、不开评。
+    assert files(records) == before and not results(copied, FIRST).exists()
+
+
+def test_a_bit_flipped_in_a_record_with_its_digest_recomputed_fails_the_recheck(qualified, copied, tmp_path):
+    records = tmp_path / "records"
+    shutil.copytree(qualified.records, records)
+    flip_record_score(records, digest=True)
+    owe_first_evaluation(copied)
+
+    done = evaluate(qualified, copied / "checkpoints" / FIRST, records=records)
+
+    assert done.returncode == 5, done.stderr
+    assert f"复评和通过记录里资格检查点上的第一组不同，第一处：种子 {SEEDS[0]}（开发池第 0 个）、进阶 10、第 2 个网络决策" in done.stderr
+    assert not (results(copied, FIRST) / "groups").exists()
+
+
+def test_a_bit_flipped_in_the_scores_kept_by_the_last_evaluation_stops_the_next_one(qualified, copied):
+    path = results(copied, FIRST) / "first-group" / "development-a00-g0000.pt"
+    kept = torch.load(path)
+    kept[run_id(DEVELOPMENT, 0, 1)]["scores"].view(torch.int32)[4, 0] ^= 1
+    torch.save(kept, path)
+
+    done = train(qualified, copied, 2 * INTERVAL)
+
+    assert done.returncode == 5, done.stderr
+    where = f"种子 {SEEDS[1]}（开发池第 1 个）、进阶 0、第 4 个网络决策"
+    assert f"复评和上一个评测检查点 {FIRST} 存下的第一组不同，第一处：{where}" in done.stderr
+    assert not (results(copied, SECOND) / "groups").exists()
+
+
+# ---- 换钥匙 ----
+
+
+@pytest.mark.parametrize("change", ["main_assembly", "group_size", "step_limit"])
+def test_a_record_of_another_key_does_not_let_an_evaluation_through(qualified, copied, tmp_path, change):
+    owe_first_evaluation(copied)
+    game, extra = None, ()
+    if change == "main_assembly":
+        game = fake_game(tmp_path, b"another main assembly")
+    elif change == "group_size":
+        extra = ("--hosts", str(HOSTS + 1), "--group-size", str(GROUP + 1))
+    else:
+        extra = ("--step-limit", "9")
+
+    done = evaluate(qualified, copied / "checkpoints" / FIRST, *extra, game=game)
+
+    assert done.returncode == 1 and "没有与当前钥匙对应的通过记录" in done.stderr
+    assert not results(copied, FIRST).exists()
+
+
+def test_another_gpu_driver_is_another_key(qualified, monkeypatch):
+    monkeypatch.setenv("NEOWMIND_GAME_DIR", str(qualified.game))
+    arguments = Namespace(group_size=GROUP, entity_limit=8, candidate_limit=4, step_limit=20_000, device="cpu", no_fp16=True)
+    network = read_checkpoint(qualified.checkpoint)["identity"]["structure"]["network_size"]
+    environment = read_environment(False)
+    # 这里算出的钥匙和主控算的一样：它的记录就是那一条。
+    admit(qualified.records, qualified.checkpoint, current_key(arguments, environment, network))
+
+    with pytest.raises(NoRecord, match="没有与当前钥匙对应的通过记录"):
+        admit(qualified.records, qualified.checkpoint, current_key(arguments, {**environment, "gpu_driver": "999.99"}, network))
+
+
+def test_a_trial_with_a_new_key_still_has_to_match_the_last_evaluation_in_its_recheck(qualified, copied, short_run_records):
+    # 单局步数上限改成 9：这把钥匙有自己的通过记录，准入放行；上一个评测检查点是按原来的钥匙评的，复评不同就停下。
+    done = train(qualified, copied, 2 * INTERVAL, "--step-limit", "9", records=short_run_records)
+
+    assert done.returncode == 5, done.stderr
+    assert f"复评和上一个评测检查点 {FIRST} 存下的第一组不同" in done.stderr
+    assert not (results(copied, SECOND) / "groups").exists()
+
+
+# ---- 资格生成 ----
+
+
+def test_a_record_already_published_for_the_key_is_not_overwritten(qualified, tmp_path):
+    records = tmp_path / "records"
+    shutil.copytree(qualified.records, records)
+    before = files(records)
+
+    done = qualified.qualify(records, tmp_path / "work")
+
+    assert done.returncode == 5 and "不覆盖" in done.stderr
+    assert files(records) == before and not (tmp_path / "work").exists()
+
+
+def test_publishing_over_a_record_that_appeared_meanwhile_keeps_the_old_one(tmp_path):
+    current = Round("checkpoint", "seeds", tmp_path)
+    key = {"group_size": GROUP}
+    current.record_path(key).write_bytes(b"published before")
+
+    with pytest.raises(RecordExists):
+        publish(current, key, {"digest": "new"})
+
+    assert files(tmp_path) == {current.record_path(key).name: b"published before"}
+
+
+def test_a_game_that_replays_differently_in_a_new_process_fails_the_qualification(qualified, tmp_path):
+    records = tmp_path / "records"
+
+    done = qualified.qualify(records, tmp_path / "work", replay_differs=[run_id(DEVELOPMENT, 0, 250)])
+
+    assert done.returncode == 5 and f"重走核对：种子 {SEEDS[250]}（开发池第 250 个）、进阶 0" in done.stderr
+    assert not records.exists()

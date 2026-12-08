@@ -2,7 +2,8 @@
 
 进程是真的（主控、采样端、学习端、评测端），宿主是假宿主（tests/fake_host.py），都在 CPU 上。评测点用只给测试的
 --evaluation-interval-steps 挪到 600 步；开发池前 500 个种子、两个进阶共 1,000 局照真的数。假宿主只对进程、协议、
-文件这一层算证据：真宿主和显卡上的评测不在这里。
+文件这一层算证据：真宿主和显卡上的评测不在这里。常规评测要过准入：命令都带上测试用的资格检查点和通过记录
+（tests/qualified.py）；准入、复评和资格生成本身的验收在 tests/test_qualification.py。
 """
 
 import fcntl
@@ -20,6 +21,7 @@ import pytest
 import torch
 
 from fake_host import make_fake_host
+from qualified import Qualified
 from neowmind import train as train_module
 from neowmind.checkpoint import list_checkpoints, read_checkpoint, write_checkpoint
 from neowmind.evaluation import (
@@ -52,12 +54,20 @@ HOSTS = 4
 GROUP = 4
 INTERVAL = 600
 POOLS = load_pools()
+QUALIFIED: Qualified  # 下面的夹具填上：这个模块的命令都用它的资格检查点、通过记录和假游戏目录
+
+
+@pytest.fixture(scope="module", autouse=True)
+def qualification(qualified: Qualified) -> None:
+    global QUALIFIED
+    QUALIFIED = qualified
 
 
 def command(module: str, fake_host: Path, *extra: str) -> list[str]:
     return [
         sys.executable, "-m", f"neowmind.{module}", "--host", str(fake_host),
-        "--hosts", str(HOSTS), "--group-size", str(GROUP), "--device", "cpu", "--no-fp16", "--min-free-gb", "0", *extra,
+        "--hosts", str(HOSTS), "--group-size", str(GROUP), "--device", "cpu", "--no-fp16", "--min-free-gb", "0",
+        *QUALIFIED.arguments(), *extra,
     ]  # fmt: skip
 
 
@@ -70,7 +80,7 @@ def train_command(fake_host: Path, out: Path, target: int, *extra: str) -> list[
 
 
 def environment(**behaviour: object) -> dict[str, str]:
-    return {**os.environ, "NEOWMIND_FAKE_HOST": json.dumps(behaviour)}
+    return QUALIFIED.environment(**behaviour)
 
 
 def train(fake_host: Path, out: Path, target: int, *extra: str, **behaviour: object) -> subprocess.CompletedProcess:
@@ -317,14 +327,19 @@ def test_an_evaluation_stopped_half_way_keeps_its_groups_and_the_next_start_fini
     # 补完之后才接着训：第二个训练段从评测检查点起，走到下一个评测点又评了一遍。
     assert json.loads((out / "segment-0002" / "segment.json").read_text())["started_from"]["checkpoint"] == "checkpoint-000001-evaluation.pt"
     assert len(groups(results(out, "checkpoint-000002-evaluation.pt"))) == 250
+    # 补评前的复评：正在补的这一份之前没有过了准入评过的评测检查点，比通过记录；下一个评测点比正在补完的这一份。
+    first = done.stderr.index("复评和通过记录里资格检查点上的第一组逐位相同")
+    assert done.stderr.index("复评和上一个评测检查点 checkpoint-000001-evaluation.pt 存下的第一组逐位相同") > first
 
 
-def test_a_host_crash_or_the_step_limit_in_an_evaluation_game_counts_as_a_loss(copied, fake_host):
+def test_a_host_crash_or_the_step_limit_in_an_evaluation_game_counts_as_a_loss(copied, fake_host, short_run_records):
     directory = results(copied, "checkpoint-000001-evaluation.pt")
     shutil.rmtree(directory)
     crashed = run_id(DEVELOPMENT, 10, 5)
 
-    done = evaluate(fake_host, copied / "checkpoints" / "checkpoint-000001-evaluation.pt", "--step-limit", "9", crash_runs=[crashed])
+    # 单局步数上限 9 是另一把钥匙：记录目录里有它的通过记录。
+    limit = ("--step-limit", "9", "--qualification-records", str(short_run_records))
+    done = evaluate(fake_host, copied / "checkpoints" / "checkpoint-000001-evaluation.pt", *limit, crash_runs=[crashed])
 
     assert done.returncode == 0, done.stderr
     group = groups(directory)["development-a10-g0001"]
@@ -480,17 +495,6 @@ def test_a_different_group_size_does_not_count_groups_of_another_size_as_done(co
     assert not (directory / "session-0002.json").exists()
 
 
-def test_a_trial_goes_on_with_another_group_size_after_its_evaluations_are_finished(copied, fake_host):
-    first = results(copied, "checkpoint-000001-evaluation.pt")
-    before = {path.name: path.read_bytes() for path in first.rglob("*") if path.is_file()}
-
-    done = train(fake_host, copied, 2 * INTERVAL, "--hosts", "5", "--group-size", "5")
-
-    assert done.returncode == 0, done.stderr
-    assert {path.name: path.read_bytes() for path in first.rglob("*") if path.is_file()} == before
-    assert len(groups(results(copied, "checkpoint-000002-evaluation.pt"))) == 200
-
-
 @pytest.mark.parametrize(
     ("extra", "written", "key"),
     [
@@ -498,13 +502,16 @@ def test_a_trial_goes_on_with_another_group_size_after_its_evaluations_are_finis
         ((), {"entity_limit": 192}, "entity_limit"),
     ],
 )
-def test_a_formal_evaluation_checkpoint_is_only_evaluated_with_the_settings_it_was_trained_with(copied, fake_host, extra, written, key):
+def test_a_formal_evaluation_checkpoint_is_only_evaluated_with_the_settings_it_was_trained_with(copied, fake_host, short_run_records, extra, written, key):
     saved = read_checkpoint(copied / "checkpoints" / "checkpoint-000001-evaluation.pt")
     del saved["format"]
     saved["identity"]["structure"]["run_kind"] = RUN_EXPLORATION
     saved["identity"]["written"]["fixing_list"].update(written)
     saved["state"]["simulation_steps"] = 50_000_000
     write_checkpoint(copied / "checkpoints", "checkpoint-000002-evaluation.pt", saved)
+    if key == "step_limit":
+        # 单局步数上限 9 那把钥匙另有完好的通过记录，也不能豁免。
+        extra = (*extra, "--qualification-records", str(short_run_records))
 
     done = evaluate(fake_host, copied / "checkpoints" / "checkpoint-000002-evaluation.pt", *extra)
 

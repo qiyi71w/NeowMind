@@ -47,6 +47,7 @@ from neowmind.checkpoint import (
 from neowmind.evaluation import (
     DEFAULT_GROUP_SIZE,
     EVALUATION_INTERVAL,
+    RECHECKS,
     RECORDS,
     RUN_FINAL,
     RUN_FIXING,
@@ -54,8 +55,11 @@ from neowmind.evaluation import (
     RUN_TRIAL,
     STATES,
     EvaluationRefused,
+    Group,
+    admitted_evaluation_before,
     checkpoint_run_kind,
     final_stage_block,
+    first_groups,
     group_size_problem,
     is_formal,
     next_stop,
@@ -68,6 +72,15 @@ from neowmind.evaluator import RESULT_COMPLETED, EvaluationSettings
 from neowmind.evaluation_pools import PoolError
 from neowmind.files import sync_directory, write_json
 from neowmind.learner import LearnerSettings
+from neowmind.qualification import (
+    QualificationError,
+    admit,
+    compare_recheck,
+    environment_key,
+    expected_host,
+    record_traces,
+    stored_first_group,
+)
 from neowmind.retention import (
     CHECKPOINTS_DIRECTORY,
     SEGMENT_RECORD,
@@ -102,11 +115,13 @@ from neowmind.step_account import LedgerError, read_ledger
 
 REPOSITORY = Path(__file__).resolve().parents[1]
 # 退出码：正常停下（走到目标或收到停下的命令）是 0；留下没法认定的在途动作是 3，这个训练段不产生新的训练状态；最终那一遍
-# 有一段的放行评测没过（或者没评完、评不出来）是 4，不跑下一段。
+# 有一段的放行评测没过（或者没评完、评不出来）是 4，不跑下一段；评测资格这一关要停下找作者（通过记录坏了、复评不同、
+# 资格生成两遍不同或重走不同、同名的通过记录已在）是 5。没有通过记录是拒绝启动，和别的拒绝一样是 1。
 EXIT_OK = 0
 EXIT_ERROR = 1
 EXIT_AMBIGUOUS = 3
 EXIT_RELEASE = 4
+EXIT_QUALIFICATION = 5
 # 采样端和学习端各占一个专用的物理核（它的全部逻辑核），宿主和主控用其余的。物理核不到这么多时不绑。
 MINIMUM_PHYSICAL_CORES_FOR_PINNING = 4
 TELEMETRY_INTERVAL = 10.0
@@ -709,8 +724,9 @@ class TrainingSegment(_Processes):
     命令时停下。"""
 
     def __init__(self, arguments: argparse.Namespace, signals: StopSignals, fork_from: Path | None) -> None:
-        """定下这个训练段从哪里起、走到哪里，建它的目录。检查点和当前的配置对不上时抛 CheckpointRefused，这时什么都还没建；
-        之前的训练段归档不成、或者训练目录所在的盘不够留存余量时抛 RetentionError，这时只补记了意外中断。"""
+        """定下这个训练段从哪里起、走到哪里，建它的目录。检查点和当前的配置对不上时抛 CheckpointRefused，正式训练没过准入
+        时抛 QualificationError，这时什么都还没建；之前的训练段归档不成、或者训练目录所在的盘不够留存余量时抛
+        RetentionError，这时只补记了意外中断。"""
         super().__init__(arguments, signals)
         out = self.out
         check_stream_name(arguments.stream)
@@ -747,6 +763,14 @@ class TrainingSegment(_Processes):
             start_seed_count=start.training_seed_count,
             start_training_seconds=start.training_seconds,
         )
+        self.environment = read_environment(self.gpu)
+        self.qualification: str | None = None
+        self.expected_host: dict | None = None
+        if settings.formal:
+            # 正式训练的每个训练段都要过准入：没有与当前环境钥匙对应、完好的通过记录就不启动。
+            key = current_key(arguments, self.environment, settings.network_size)
+            path, _ = admit(arguments.qualification_records, arguments.qualification_checkpoint, key)
+            self.qualification, self.expected_host = path.name, expected_host(key)
         # 意外中断记在检查点之外：存在检查点里，回退时会跟着一起退回去。先记下再建新的训练段，中间被杀时下次启动照样补记，
         # 已经记过的训练段不重记。
         append_interruptions(out, list(start.interruptions))
@@ -757,7 +781,6 @@ class TrainingSegment(_Processes):
             except OSError as error:
                 raise RetentionError(f"之前的训练段归档不成：{error}") from error
         self._check_reserve()
-        self.environment = read_environment(self.gpu)
         out.mkdir(parents=True, exist_ok=True)
         host_build = keep_host_build(out, Path(arguments.host))
         self.checkpoints = out / CHECKPOINTS_DIRECTORY
@@ -779,6 +802,7 @@ class TrainingSegment(_Processes):
             "software": {key: self.environment[key] for key in ("torch", "triton", "gpu_driver")},
             "hardware": read_hardware(self.gpu),
             "host_build": host_build,
+            "qualification": self.qualification,
             "settings": {"sampler": asdict(self.sampler_settings), "learner": asdict(self.learner_settings)},
         }
         self._create_segment()
@@ -809,6 +833,7 @@ class TrainingSegment(_Processes):
                 "fork": start.fork,
                 "environment": self.environment,
             },
+            "expected_host": self.expected_host,
         }
 
     def _host_command(self, host: _HostProcess) -> list[str]:
@@ -842,17 +867,33 @@ class TrainingSegment(_Processes):
 
 class EvaluationSession(_Processes):
     """评测模式的一次启动：评测端和一组宿主，没有学习端。把一份评测检查点上欠着的组评完，或者收到停下的命令时停下
-    （已评完的组留着）。结果写在 <输出目录>/evaluations/<检查点的文件名去掉 .pt>/ 下。"""
+    （已评完的组留着）。结果写在 <输出目录>/evaluations/<检查点的文件名去掉 .pt>/ 下。
+
+    资格生成的一遍和复评另给结果目录和要评的组（只能是开发池的）：只评这几组，不写汇总，收场时不归档。"""
 
     coordinator = "evaluator"
     uses_learner = False
 
-    def __init__(self, arguments: argparse.Namespace, signals: StopSignals, checkpoint: Path) -> None:
-        """训练目录所在的盘不够留存余量时抛 RetentionError；这时什么都还没写。"""
+    def __init__(
+        self,
+        arguments: argparse.Namespace,
+        signals: StopSignals,
+        checkpoint: Path,
+        *,
+        results: Path | None = None,
+        groups: list[Group] | None = None,
+        admitted_by: str | None = None,
+        expected_host: dict | None = None,
+    ) -> None:
+        """admitted_by 是放行这次评测的通过记录的名字；expected_host 是环境钥匙里由宿主定的几项，评测端握手时核对。
+        训练目录所在的盘不够留存余量时抛 RetentionError；这时什么都还没写。"""
         super().__init__(arguments, signals)
         self._check_reserve()
         self.checkpoint = checkpoint
-        self.results = results_directory(self.out, checkpoint.name)
+        self.results = results_directory(self.out, checkpoint.name) if results is None else results
+        self.groups = groups
+        self.admitted_by = admitted_by
+        self.expected_host = expected_host
         (self.results / "logs").mkdir(parents=True, exist_ok=True)
         self.session = len(list(self.results.glob("session-*.json"))) + 1
         self.record_path = self.results / f"session-{self.session:04d}.json"
@@ -876,6 +917,8 @@ class EvaluationSession(_Processes):
             "software": {key: environment[key] for key in ("torch", "triton", "gpu_driver")},
             "hardware": read_hardware(self.gpu),
             "settings": asdict(self.settings),
+            "qualification": admitted_by,
+            "groups": None if groups is None else [group.name for group in groups],
         }
         write_json(self.record_path, self.opening)
 
@@ -885,7 +928,15 @@ class EvaluationSession(_Processes):
             "results": str(self.results),
             "settings": asdict(self.settings),
             "session": self.session,
+            "groups": None if self.groups is None else [[group.pool, group.ascension, group.index, group.size] for group in self.groups],
+            "admitted_by": self.admitted_by,
+            "expected_host": self.expected_host,
         }
+
+    def _retain(self) -> None:
+        # 资格生成的一遍和复评不是这一遍训练的评测：不归档。复评刚评完的每局文件还要拿来比。
+        if self.groups is None:
+            super()._retain()
 
     def _host_command(self, host: _HostProcess) -> list[str]:
         # 评测局不计步：没有计步账本，开局消息里的训练段编号是 0。
@@ -910,6 +961,82 @@ class EvaluationSession(_Processes):
         write_json(self.record_path, record)
         print(json.dumps({key: record.get(key) for key in ("result", "detail", "checkpoint", "groups_done", "groups_left")}, ensure_ascii=False))
         return EXIT_OK if status["result"] in (RESULT_COMPLETED, RESULT_STOPPED) else EXIT_ERROR
+
+
+def current_key(arguments: argparse.Namespace, environment: dict, network_size: str) -> dict:
+    """这次启动的环境钥匙：主控读的环境各项，加网络档位、每组局数、帧的上限、单局步数上限、设备和 fp16。"""
+    return environment_key(
+        environment,
+        network_size=network_size,
+        group_size=arguments.group_size,
+        entity_limit=arguments.entity_limit,
+        candidate_limit=arguments.candidate_limit,
+        step_limit=arguments.step_limit,
+        device=arguments.device,
+        fp16=not arguments.no_fp16,
+    )
+
+
+def check_formal_evaluation(run_kind: str, identity: dict, key: dict) -> None:
+    """正式训练的评测检查点只照它定数清单里记下的每组局数、单局步数上限和帧的上限评。在准入之前查：另有这把钥匙的
+    通过记录也不能豁免。"""
+    if not is_formal(run_kind):
+        return
+    written = identity["written"]["fixing_list"]
+    names = ("group_size", "step_limit", "entity_limit", "candidate_limit")
+    changed = "；".join(f"{name} 从 {written.get(name)!r} 变成 {key[name]!r}" for name in names if written.get(name) != key[name])
+    if changed:
+        raise EvaluationRefused(f"正式训练的评测检查点只照它记下的定数清单评：{changed}")
+
+
+def evaluate_checkpoint(arguments: argparse.Namespace, signals: StopSignals, out: Path, index: dict, name: str) -> tuple[int, dict | None]:
+    """评一份评测检查点上欠着的组，返回退出码和评测模式收场时的状态（没开评时是 None）。
+
+    常规评测先过准入、再做复评，都过了才开评，每一组的结果记下放行它的通过记录。定数试跑写的评测检查点上的是定数采样
+    评测：不经准入、不复评，结果里没有通过记录。没过准入抛 QualificationError，这时什么都没写；复评不同也抛它，这时
+    只留下复评自己的结果。"""
+    entry = index[name]
+    checkpoint = out / CHECKPOINTS_DIRECTORY / name
+    if entry["run_kind"] == RUN_FIXING:
+        session = EvaluationSession(arguments, signals, checkpoint)
+        return session.run(), session.status
+    identity = read_checkpoint(checkpoint)["identity"]
+    key = current_key(arguments, read_environment(arguments.device != "cpu"), identity["structure"]["network_size"])
+    check_formal_evaluation(entry["run_kind"], identity, key)
+    path, record = admit(arguments.qualification_records, arguments.qualification_checkpoint, key)
+    host = expected_host(key)
+    stopped = recheck(arguments, signals, out, index, entry, record, host)
+    if stopped is not None:
+        return stopped
+    session = EvaluationSession(arguments, signals, checkpoint, admitted_by=path.name, expected_host=host)
+    return session.run(), session.status
+
+
+def recheck(
+    arguments: argparse.Namespace, signals: StopSignals, out: Path, index: dict, entry: dict, record: dict, host: dict
+) -> tuple[int, dict | None] | None:
+    """每次评测开评之前的复评：重评开发池的第一组（两个进阶），和存下的每步分数逐位比。这一遍里有过了准入评过的上一个
+    评测检查点时重评它、和它存下的比（补评时是正在补的这一份之前的那一个）；没有时在资格检查点上重评、和通过记录里的比。
+    相同返回 None；复评没评完（停下了或出错）返回它的退出码和状态；不同抛 Different。"""
+    previous = admitted_evaluation_before(out, index, entry["sequence"])
+    if previous is None:
+        checkpoint = arguments.qualification_checkpoint
+        reference = record_traces(record)
+        source = "通过记录里资格检查点上的第一组"
+    else:
+        checkpoint = out / CHECKPOINTS_DIRECTORY / previous["name"]
+        reference = stored_first_group(results_directory(out, previous["name"]))
+        source = f"上一个评测检查点 {previous['name']} 存下的第一组"
+    directory = results_directory(out, entry["name"]) / RECHECKS
+    results = directory / f"recheck-{len(list(directory.glob('recheck-*'))) + 1:04d}"
+    groups = first_groups(arguments.group_size)
+    session = EvaluationSession(arguments, signals, checkpoint, results=results, groups=groups, expected_host=host)
+    code = session.run()
+    if code != EXIT_OK or session.status is None or session.status["result"] != RESULT_COMPLETED:
+        return code, session.status
+    compare_recheck(results, groups, reference, source)
+    print(f"复评和{source}逐位相同", file=sys.stderr)
+    return None
 
 
 def checkpoint_index(out: Path) -> dict:
@@ -943,10 +1070,9 @@ def _run_rounds(arguments: argparse.Namespace, signals: StopSignals, out: Path, 
         if owed:
             # 欠着的评测也只给这一遍自己的运行类型补：换了运行类型的命令在开评之前就拒绝。
             check_run_kind(owed[0]["run_kind"], arguments.run_kind)
-            session = EvaluationSession(arguments, signals, out / CHECKPOINTS_DIRECTORY / owed[0]["name"])
-            code = session.run()
+            code, status = evaluate_checkpoint(arguments, signals, out, index, owed[0]["name"])
             worked = True
-            if code != EXIT_OK or session.status is None or session.status["result"] != RESULT_COMPLETED:
+            if code != EXIT_OK or status is None or status["result"] != RESULT_COMPLETED:
                 return code
             continue
         # 评完了却没有汇总的（写汇总之前被杀），从组的结果补写，不重打组。
@@ -987,6 +1113,18 @@ def add_process_arguments(parser: argparse.ArgumentParser, defaults: SamplerSett
         default=DEFAULT_MIN_FREE_GB,
         help="训练目录所在的盘（和 NEOWMIND_WORKING_DISKS 列的几处）至少留多少 GiB：启动时不到就拒绝，运行当中到了就停下",
     )
+    parser.add_argument(
+        "--qualification-records",
+        type=Path,
+        help="通过记录的目录：每一轮资格（一份资格检查点加开发池的种子文件）一个子目录，一把环境钥匙一条记录",
+    )
+    parser.add_argument("--qualification-checkpoint", type=Path, help="资格检查点：资格生成评的、复评在没有上一个评测检查点时重评的那一份")
+
+
+def report_qualification(error: QualificationError) -> int:
+    """评测资格没过：要停下找作者的报出来、退出码 5；没有通过记录是拒绝启动，退出码 1。"""
+    print(f"{'停下找作者' if error.stop else '拒绝启动'}：{error}", file=sys.stderr)
+    return EXIT_QUALIFICATION if error.stop else EXIT_ERROR
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1049,6 +1187,8 @@ def main(argv: list[str] | None = None) -> int:
     except (CheckpointRefused, CheckpointError, RetentionError, EvaluationRefused, PoolError, DirectoryInUse) as error:
         print(f"拒绝启动：{error}", file=sys.stderr)
         return EXIT_ERROR
+    except QualificationError as error:
+        return report_qualification(error)
 
 
 if __name__ == "__main__":
