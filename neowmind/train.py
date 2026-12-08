@@ -402,24 +402,14 @@ class DirectoryInUse(Exception):
 
 
 class RunDirectoryLock:
-    """一遍训练的输出目录同时只给一条训练或评测命令用：锁住目录本身，命令退出时自然放开。目录还不在时先不锁，建出来
-    之后下一轮开始时锁上。"""
+    """一遍训练的输出目录同时只给一条训练或评测命令用：锁住目录本身（目录要已经在），命令退出时自然放开。另一条命令
+    锁着时进入就抛 DirectoryInUse。"""
 
     def __init__(self, out: Path) -> None:
         self.out = out
         self.descriptor: int | None = None
 
     def __enter__(self) -> RunDirectoryLock:
-        return self
-
-    def __exit__(self, *exc_info: object) -> None:
-        if self.descriptor is not None:
-            os.close(self.descriptor)
-
-    def hold(self) -> None:
-        """锁上输出目录；另一条命令锁着时抛 DirectoryInUse。"""
-        if self.descriptor is not None or not self.out.is_dir():
-            return
         descriptor = os.open(self.out, os.O_RDONLY | os.O_DIRECTORY)
         try:
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -427,6 +417,10 @@ class RunDirectoryLock:
             os.close(descriptor)
             raise DirectoryInUse(f"输出目录 {self.out} 正在用：另一条训练或评测命令还开着") from None
         self.descriptor = descriptor
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        os.close(self.descriptor)
 
 
 def check_run_kind(written: str, requested: str) -> None:
@@ -932,38 +926,52 @@ def run_command(arguments: argparse.Namespace) -> int:
     收到停下的命令、出错，或者最终那一遍有一段的放行评测没过。"""
     out = Path(arguments.out)
     fork_from = None if arguments.fork_from is None else Path(arguments.fork_from)
+    # 输出目录先建好再锁上，从一开始就不让另一条命令进来；被拒绝、什么都没写时把这个空目录删掉。
+    created = not out.exists()
+    out.mkdir(parents=True, exist_ok=True)
+    try:
+        with StopSignals() as signals, RunDirectoryLock(out):
+            return _run_rounds(arguments, signals, out, fork_from)
+    finally:
+        if created:
+            try:
+                out.rmdir()
+            except OSError:
+                pass
+
+
+def _run_rounds(arguments: argparse.Namespace, signals: StopSignals, out: Path, fork_from: Path | None) -> int:
+    """锁着输出目录，一轮一轮地补评测、起训练段。"""
     worked = False
-    with StopSignals() as signals, RunDirectoryLock(out) as lock:
-        while not signals.requested:
-            lock.hold()
-            index = checkpoint_index(out)
-            owed = owed_evaluations(out, index, arguments.group_size)
-            if owed:
-                # 欠着的评测也只给这一遍自己的运行类型补：换了运行类型的命令在开评之前就拒绝。
-                check_run_kind(owed[0]["run_kind"], arguments.run_kind)
-                session = EvaluationSession(arguments, signals, out / CHECKPOINTS_DIRECTORY / owed[0]["name"])
-                code = session.run()
-                worked = True
-                if code != EXIT_OK or session.status is None or session.status["result"] != RESULT_COMPLETED:
-                    return code
-                continue
-            latest = latest_checkpoint(out / CHECKPOINTS_DIRECTORY)
-            steps = 0 if latest is None else index[latest.name]["simulation_steps"]
-            if worked and steps >= arguments.target_steps:
-                return EXIT_OK
-            if arguments.run_kind == RUN_FINAL:
-                # 放行评测没评完或者没过就不跑下一段。
-                block = final_stage_block(out, index, steps, arguments.group_size)
-                if block is not None:
-                    print(f"最终那一遍不跑下一段：{block}", file=sys.stderr)
-                    return EXIT_RELEASE
-            segment = TrainingSegment(arguments, signals, fork_from)
-            # 分出的运行写下自己的检查点之后，接着训不再带 --fork-from。
-            fork_from = None
+    while not signals.requested:
+        index = checkpoint_index(out)
+        owed = owed_evaluations(out, index, arguments.group_size)
+        if owed:
+            # 欠着的评测也只给这一遍自己的运行类型补：换了运行类型的命令在开评之前就拒绝。
+            check_run_kind(owed[0]["run_kind"], arguments.run_kind)
+            session = EvaluationSession(arguments, signals, out / CHECKPOINTS_DIRECTORY / owed[0]["name"])
+            code = session.run()
             worked = True
-            code = segment.run()
-            if code != EXIT_OK or segment.status is None or segment.status["result"] != RESULT_TARGET:
+            if code != EXIT_OK or session.status is None or session.status["result"] != RESULT_COMPLETED:
                 return code
+            continue
+        latest = latest_checkpoint(out / CHECKPOINTS_DIRECTORY)
+        steps = 0 if latest is None else index[latest.name]["simulation_steps"]
+        if worked and steps >= arguments.target_steps:
+            return EXIT_OK
+        if arguments.run_kind == RUN_FINAL:
+            # 放行评测没评完或者没过就不跑下一段。
+            block = final_stage_block(out, index, steps, arguments.group_size)
+            if block is not None:
+                print(f"最终那一遍不跑下一段：{block}", file=sys.stderr)
+                return EXIT_RELEASE
+        segment = TrainingSegment(arguments, signals, fork_from)
+        # 分出的运行写下自己的检查点之后，接着训不再带 --fork-from。
+        fork_from = None
+        worked = True
+        code = segment.run()
+        if code != EXIT_OK or segment.status is None or segment.status["result"] != RESULT_TARGET:
+            return code
     return EXIT_OK
 
 

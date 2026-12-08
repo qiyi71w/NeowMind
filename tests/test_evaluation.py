@@ -459,6 +459,8 @@ def test_a_command_of_another_run_kind_is_refused_before_it_evaluates_owed_group
 
 def test_a_different_group_size_does_not_count_groups_of_another_size_as_done(copied, fake_host):
     directory = results(copied, "checkpoint-000001-evaluation.pt")
+    # 每组 4 局时还欠最后一组；每组 5 局的组序号只到 99，按文件在不在算会以为都评完了。
+    (directory / "groups" / "development-a00-g0124.json").unlink()
     before = {path.name: path.read_bytes() for path in (directory / "groups").iterdir()}
 
     done = evaluate(fake_host, copied / "checkpoints" / "checkpoint-000001-evaluation.pt", "--group-size", "5", "--hosts", "5")
@@ -466,6 +468,17 @@ def test_a_different_group_size_does_not_count_groups_of_another_size_as_done(co
     assert done.returncode == 1 and "group_size" in done.stderr
     assert {path.name: path.read_bytes() for path in (directory / "groups").iterdir()} == before
     assert not (directory / "session-0002.json").exists()
+
+
+def test_a_trial_goes_on_with_another_group_size_after_its_evaluations_are_finished(copied, fake_host):
+    first = results(copied, "checkpoint-000001-evaluation.pt")
+    before = {path.name: path.read_bytes() for path in first.rglob("*") if path.is_file()}
+
+    done = train(fake_host, copied, 2 * INTERVAL, "--hosts", "5", "--group-size", "5")
+
+    assert done.returncode == 0, done.stderr
+    assert {path.name: path.read_bytes() for path in first.rglob("*") if path.is_file()} == before
+    assert len(groups(results(copied, "checkpoint-000002-evaluation.pt"))) == 200
 
 
 @pytest.mark.parametrize(
@@ -546,3 +559,18 @@ def test_a_run_directory_in_use_by_another_command_is_refused(copied, fake_host)
     assert evaluated.returncode == 1 and "正在用" in evaluated.stderr
     assert trained.returncode == 1 and "正在用" in trained.stderr
     assert not (directory / "groups" / "development-a10-g0001.json").exists() and not (copied / "segment-0002").exists()
+
+
+def test_a_new_run_directory_is_held_from_the_start(tmp_path, fake_host):
+    out = tmp_path / "out"
+    # 第一条命令的学习端学得很慢：训练段开了、第一份检查点还没写的时候，起第二条命令。
+    process = subprocess.Popen(train_command(fake_host, out, INTERVAL, "--learner-delay-seconds", "60"), cwd=REPO_ROOT, env=environment())
+    try:
+        wait_for(process, lambda: (out / "segment-0001" / "segment.json").is_file(), "第一个训练段")
+        second = train(fake_host, out, INTERVAL)
+    finally:
+        process.kill()
+        process.wait()
+
+    assert second.returncode == 1 and "正在用" in second.stderr
+    assert not (out / "segment-0002").exists()

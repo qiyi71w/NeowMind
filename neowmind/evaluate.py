@@ -40,8 +40,7 @@ def main(argv: list[str] | None = None) -> int:
     arguments.out = str(checkpoint.parent.parent)
     try:
         out = Path(arguments.out)
-        with RunDirectoryLock(out) as lock:
-            lock.hold()
+        with RunDirectoryLock(out):
             entry = checkpoint_index(out).get(checkpoint.name)
             if entry is None or entry["kind"] != KIND_EVALUATION:
                 raise EvaluationRefused(f"{checkpoint.name} 不是评测检查点：只有评测检查点能评")

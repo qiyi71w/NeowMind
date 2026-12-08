@@ -148,14 +148,20 @@ def read_group(results: Path, group: Group) -> dict | None:
         return None
 
 
+def recorded_group_size(results: Path) -> int | None:
+    """这个评测点上已评完的组用的每组局数；还没有评完的组时是 None。同一个评测点上的组都用同一套设置。"""
+    path = next((results / GROUPS).glob("*.json"), None)
+    return None if path is None else json.loads(path.read_text(encoding="utf-8"))["settings"]["group_size"]
+
+
 def owed_groups(results: Path, kind: str, steps: int, group_size: int) -> list[Group]:
-    """这份评测检查点上还欠着的组：要评、还没有结果的。每组局数和已评完的组不一样时抛 EvaluationRefused：组的序号换了
-    含义，按文件在不在算不出欠着哪些。"""
-    for path in sorted((results / GROUPS).glob("*.json")):
-        earlier = json.loads(path.read_text(encoding="utf-8"))["settings"]["group_size"]
-        if earlier != group_size:
-            raise EvaluationRefused(f"评测的设置和这个评测点上已评完的组不一样：group_size 从 {earlier!r} 变成 {group_size!r}")
-        break
+    """这份评测检查点上还欠着的组：要评、还没有结果的。已评完的组用的每组局数和这次的不一样时，组的序号换了含义：按它们
+    自己的每组局数算，都评完了就不欠；还欠着就抛 EvaluationRefused，补评要用原来的每组局数。"""
+    recorded = recorded_group_size(results)
+    if recorded is not None and recorded != group_size:
+        if any(not group_path(results, group).is_file() for group in evaluation_groups(kind, steps, recorded)):
+            raise EvaluationRefused(f"评测的设置和这个评测点上已评完的组不一样：group_size 从 {recorded!r} 变成 {group_size!r}")
+        return []
     return [group for group in evaluation_groups(kind, steps, group_size) if not group_path(results, group).is_file()]
 
 
@@ -278,7 +284,9 @@ def final_stage_block(out: Path, index: dict, steps: int, group_size: int) -> st
         entry = entries.get(end)
         if entry is None:
             return f"第 {stage} 段的终点 {end} 步没有评测检查点"
-        summary = summarize(results_directory(out, entry["name"]), RUN_FINAL, end, group_size)
+        results = results_directory(out, entry["name"])
+        # 按已评完的组自己的每组局数读：组的序号只在那个每组局数下有意义。
+        summary = summarize(results, RUN_FINAL, end, recorded_group_size(results) or group_size)
         release = summary["release"]
         if release["passed"] is None:
             return f"第 {stage} 段的放行评测（{entry['name']}）没评完"
