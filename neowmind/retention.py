@@ -547,10 +547,10 @@ OTHER_BYTES_PER_STEP = 1
 # 存档里打成 zstd 包之后小了多少倍（同一批对局记录和状态摘要实测）。
 RECORD_COMPRESSION = 3.5
 STATE_COMPRESSION = 2.6
-# 一份检查点：128×4 实测；192×4 按参数个数（3,064,520 个，每个 16 字节：权重、滑动平均权重、AdamW 的两份矩）加同样的
-# 固定部分算。权重文件（weights.pt、averaged_weights.pt 各一份）同理，每个参数 4 字节。
-CHECKPOINT_BYTES = {"128x4": 24_181_243, "192x4": 49_176_059}
-WEIGHTS_BYTES = {"128x4": 6_041_411, "192x4": 12_290_115}
+# 一份检查点、一份权重文件（weights.pt；averaged_weights.pt 只多 1–2 KB，按同样大算）：四档都实测，各在真宿主上
+# 从零训到 8 万模拟步（32 台宿主、默认开关，学了 2 批）之后写的那份续训检查点和训练段末的权重文件。
+CHECKPOINT_BYTES = {"128x4": 24_181_179, "192x4": 49_176_059, "256x4": 82_822_523, "256x6": 108_129_099}
+WEIGHTS_BYTES = {"128x4": 6_041_411, "192x4": 12_290_115, "256x4": 20_701_699, "256x6": 27_027_727}
 HOST_BUILD_BYTES = 80_000_000
 EVALUATION_INTERVAL_STEPS = 50_000_000
 EVALUATION_GAMES_PER_POINT = 1_000  # 开发池前 500 个种子，两个进阶各一遍
