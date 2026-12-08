@@ -671,16 +671,16 @@ def test_a_checkpoint_for_other_content_is_not_loaded(bench, key):
     assert table.receive(table.learner) == ("abort", None)
 
 
-@pytest.mark.parametrize("formal", [True, False])
-def test_a_frame_limit_that_differs_from_the_checkpoint_stops_formal_training_and_is_recorded_in_a_trial(bench, formal):
+@pytest.mark.parametrize("run_kind", ["exploration", "trial"])
+def test_a_frame_limit_that_differs_from_the_checkpoint_stops_formal_training_and_is_recorded_in_a_trial(bench, run_kind):
     request = first_checkpoint(bench(hosts=2, batch=2, checkpoint_interval=0.01))
     # 检查点是在实体记录条数上限 192 的宿主上写的，这次握手的宿主是 8。
     path = write_out(request, lambda identity: identity["written"]["fixing_list"].update(entity_limit=192))
 
-    table = bench(hosts=2, batch=2, start=path, start_steps=4, start_seed_count=2, formal=formal)
+    table = bench(hosts=2, batch=2, start=path, start_steps=4, start_seed_count=2, run_kind=run_kind)
     table.hosts = [Host(table, 0)]
 
-    if formal:
+    if run_kind == "exploration":
         verdict = table.verdict()
         assert verdict[0] == "finished" and verdict[1]["result"] == "checkpoint_refused" and "entity_limit" in verdict[1]["detail"]
         assert table.receive(table.learner) == ("abort", None)

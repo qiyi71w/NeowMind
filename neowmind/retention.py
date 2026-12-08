@@ -29,7 +29,8 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 
-from neowmind.checkpoint import KIND_MILESTONE, KIND_RESUME, RESUME_KEPT, CheckpointError, list_checkpoints, read_checkpoint
+from neowmind.checkpoint import KIND_EVALUATION, KIND_MILESTONE, KIND_RESUME, RESUME_KEPT, CheckpointError, list_checkpoints, read_checkpoint
+from neowmind.evaluation import ASCENSIONS, DEVELOPMENT_PREFIX, EVALUATION_INTERVAL, EVALUATIONS, checkpoint_run_kind
 from neowmind.files import PARTIAL_SUFFIX, sync_directory, write_json, write_json_lines
 from neowmind.sampler import RESULT_REFUSED, RESULT_STOPPED, RESULT_TARGET
 
@@ -45,7 +46,6 @@ CURVES_FILE = "curves.jsonl"
 ANNOTATIONS_FILE = "annotations.json"
 ARCHIVE_STATE = "archive.json"
 HOST_BUILDS = "host-builds"
-EVALUATIONS = "evaluations"
 SUMMARIES_FILE = "summaries.jsonl"
 BATCHES_FILE = "batches.jsonl"
 # 一个文件一局（或一次启动）的目录。归档时各打成一个 zstd 压缩的 tar：往另一块盘逐个拷，每个文件约 30 ms；对局记录
@@ -213,8 +213,8 @@ def write_state(out: Path, state: dict) -> None:
 
 
 def index_checkpoints(out: Path, state: dict) -> None:
-    """训练目录里还没进索引的检查点各读一次（顺带核对校验码），记下种类、序号、累计模拟步和累计训练时间。
-    从训练目录清掉、或者被滚动删掉的检查点，索引里照留。"""
+    """训练目录里还没进索引的检查点各读一次（顺带核对校验码），记下种类、序号、运行类型、累计模拟步和累计训练时间。
+    从训练目录清掉、或者被滚动删掉的检查点，索引里照留。主控靠索引里的评测检查点算出欠着哪些评测。"""
     for sequence, kind, path in list_checkpoints(out / CHECKPOINTS_DIRECTORY):
         if path.name in state["checkpoints"]:
             continue
@@ -227,6 +227,7 @@ def index_checkpoints(out: Path, state: dict) -> None:
             "name": path.name,
             "kind": kind,
             "sequence": sequence,
+            "run_kind": checkpoint_run_kind(saved["identity"]),
             "segment": provenance["segment"],
             "written_at": provenance["written_at"],
             "simulation_steps": saved["state"]["simulation_steps"],
@@ -402,6 +403,7 @@ def describe_run(out: Path, state: dict) -> dict:
         "format": DESCRIPTION_FORMAT,
         "stream": first.get("stream"),
         "formal": first.get("formal"),
+        "run_kind": first.get("run_kind"),
         "method": sampler.get("method"),
         "network_size": sampler.get("network_size"),
         "purpose": annotations.get("purpose"),
@@ -418,6 +420,9 @@ def describe_run(out: Path, state: dict) -> dict:
         },
         "milestone_checkpoints": [
             {key: entry[key] for key in ("name", "simulation_steps", "training_seconds")} for entry in index if entry["kind"] == KIND_MILESTONE
+        ],
+        "evaluation_checkpoints": [
+            {key: entry[key] for key in ("name", "simulation_steps", "training_seconds")} for entry in index if entry["kind"] == KIND_EVALUATION
         ],
     }
 
@@ -552,8 +557,7 @@ STATE_COMPRESSION = 2.6
 CHECKPOINT_BYTES = {"128x4": 24_181_179, "192x4": 49_176_059, "256x4": 82_822_523, "256x6": 108_129_099}
 WEIGHTS_BYTES = {"128x4": 6_041_411, "192x4": 12_290_115, "256x4": 20_701_699, "256x6": 27_027_727}
 HOST_BUILD_BYTES = 80_000_000
-EVALUATION_INTERVAL_STEPS = 50_000_000
-EVALUATION_GAMES_PER_POINT = 1_000  # 开发池前 500 个种子，两个进阶各一遍
+EVALUATION_GAMES_PER_POINT = DEVELOPMENT_PREFIX * len(ASCENSIONS)  # 开发池前 500 个种子，两个进阶各一遍
 # 评测局的数据还没有实测：按一局 1,000 步，每步的决策细节按候选动作的上限 128 个、每个分数和概率各 4 字节，加价值头 8 个数估，偏大。
 EVALUATION_STEPS_PER_GAME = 1_000
 DECISION_BYTES_PER_STEP = 128 * 8 + 32
@@ -580,8 +584,8 @@ def estimate_run(
     archived_per_step = RECORD_BYTES_PER_STEP / RECORD_COMPRESSION + STATE_BYTES_PER_STEP / STATE_COMPRESSION + SUMMARY_BYTES_PER_STEP + OTHER_BYTES_PER_STEP
     checkpoint, weights = CHECKPOINT_BYTES[network_size], WEIGHTS_BYTES[network_size]
     milestones = math.floor(hours)
-    points = target_steps // EVALUATION_INTERVAL_STEPS - start_steps // EVALUATION_INTERVAL_STEPS
-    evaluation_checkpoints = points + (1 if target_steps % EVALUATION_INTERVAL_STEPS else 0)
+    points = target_steps // EVALUATION_INTERVAL - start_steps // EVALUATION_INTERVAL
+    evaluation_checkpoints = points + (1 if target_steps % EVALUATION_INTERVAL else 0)
     games = evaluation_checkpoints * EVALUATION_GAMES_PER_POINT + 2 * end_pool_seeds
     per_game = EVALUATION_STEPS_PER_GAME * (RECORD_BYTES_PER_STEP + STATE_BYTES_PER_STEP + DECISION_BYTES_PER_STEP)
     archived_per_game = EVALUATION_STEPS_PER_GAME * (RECORD_BYTES_PER_STEP / RECORD_COMPRESSION + STATE_BYTES_PER_STEP / STATE_COMPRESSION + DECISION_BYTES_PER_STEP)

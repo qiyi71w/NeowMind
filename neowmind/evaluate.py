@@ -1,0 +1,48 @@
+"""单独评一份评测检查点：起评测端和一组无界面宿主，把它上面欠着的组评完。
+
+    uv run python -m neowmind.evaluate --host <neowmind-host> --checkpoint <输出目录>/checkpoints/checkpoint-<序号>-evaluation.pt
+
+读哪些池只由检查点自己记下的运行类型和累计模拟步定，这里不能另指；评过的组不再评。结果和训练命令自动评的一样写在
+<输出目录>/evaluations/<检查点的文件名去掉 .pt>/ 下。评测的规矩见 docs/evaluation-protocol.md。
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+from neowmind.checkpoint import KIND_EVALUATION, CheckpointError
+from neowmind.evaluation import EvaluationRefused, owed_groups, results_directory
+from neowmind.evaluation_pools import PoolError
+from neowmind.retention import CHECKPOINTS_DIRECTORY, RetentionError
+from neowmind.sampler import SamplerSettings
+from neowmind.train import EXIT_ERROR, EXIT_OK, EvaluationSession, StopSignals, add_process_arguments, checkpoint_index
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="单独评一份评测检查点，或者把它上面没评完的组补完")
+    add_process_arguments(parser, SamplerSettings(stream="", segment=1, target_steps=0))
+    parser.add_argument("--checkpoint", required=True, type=Path, help="要评的评测检查点：一遍训练的输出目录里 checkpoints/ 下的文件")
+    arguments = parser.parse_args(argv)
+    checkpoint: Path = arguments.checkpoint
+    if checkpoint.parent.name != CHECKPOINTS_DIRECTORY or not checkpoint.is_file():
+        parser.error(f"--checkpoint 要是一遍训练的输出目录里 {CHECKPOINTS_DIRECTORY}/ 下的检查点")
+    arguments.out = str(checkpoint.parent.parent)
+    try:
+        out = Path(arguments.out)
+        entry = checkpoint_index(out).get(checkpoint.name)
+        if entry is None or entry["kind"] != KIND_EVALUATION:
+            raise EvaluationRefused(f"{checkpoint.name} 不是评测检查点：只有评测检查点能评")
+        if not owed_groups(results_directory(out, checkpoint.name), entry["run_kind"], entry["simulation_steps"], arguments.group_size):
+            print(f"{checkpoint.name} 已经评完了", file=sys.stderr)
+            return EXIT_OK
+        with StopSignals() as signals:
+            return EvaluationSession(arguments, signals, checkpoint).run()
+    except (CheckpointError, RetentionError, EvaluationRefused, PoolError) as error:
+        print(f"拒绝启动：{error}", file=sys.stderr)
+        return EXIT_ERROR
+
+
+if __name__ == "__main__":
+    sys.exit(main())

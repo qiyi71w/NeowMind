@@ -7,8 +7,11 @@
 - crashes：一组 {"slot", "launch", "step", "phase"}。那个位置的那一次启动，在它启动以来的第 step 个模拟步上自己退出：
   phase 是 "in_flight" 时在登记了在途、还没记下完成的时候退出；是 "completed" 时在记下完成之后、发下一条消息之前退出；
   是 "stall" 时不退出，记下完成之后就停住、什么都不再发：这一步已经落账，采样端还不知道。
+- crash_runs：一组局编号。打这一局的宿主回完第一个动作之后自己退出（给不计步的评测局用）。
+- win_on_digit：为真时种子以数字开头的局通关，其余照旧死亡。
 
-额度、在途标志和完成步序照真宿主的规矩记进计步账本。
+计步的局（开局消息里训练段编号不是 0）照真宿主的规矩把额度、在途标志和完成步序记进计步账本；不计步的局（评测局）
+不用额度，命令行上也可以不给账本。
 """
 
 from __future__ import annotations
@@ -33,7 +36,7 @@ VERSION = 6
 HELLO, START_RUN, STEP, ACTION, OUTCOME, FAULT, QUOTA, RECEIPT = range(1, 9)
 ENTITY_LIMIT = 8
 CANDIDATE_LIMIT = 4
-DEATH, STEP_LIMIT = 2, 3
+VICTORY, DEATH, STEP_LIMIT = 1, 2, 3
 PLAYER, ENEMY, HAND_CARD, OPTION = 1, 2, 5, 9
 
 # 编造的词表和内容表，不含游戏内容。第 i 行的编号是 i + 2。
@@ -185,15 +188,36 @@ def outcome(run_id: int, reason: int, steps: int, client_decisions: int, facts: 
     return (payload + hashlib.sha256(record).digest()).ljust(256, b"\0")
 
 
-def play(channel: Channel, meter: Meter, start: bytes, decisions: int, autos: int, directories: dict[str, str | None]) -> None:
+class Uncounted:
+    """不计步的局：不用额度，不记账本。"""
+
+    def begin_run(self, segment_id: int, launch: int, run_id: int, grant: int) -> None:
+        assert grant == 0 and launch == 0, "不计步的局带了额度或启动编号"
+
+    def grant(self, count: int) -> None:
+        assert count == 0, "不计步的局收到了额度"
+
+    def register(self, wait: bool) -> None:
+        pass
+
+    def complete(self) -> None:
+        pass
+
+
+def play(channel: Channel, meter: Meter | None, start: bytes, config: dict, directories: dict[str, str | None]) -> None:
     seed, ascension, _character, step_limit, run_id, grant, segment_id, launch = struct.unpack("<16s3i4xQi4xQQ", start)
+    if segment_id:
+        assert meter is not None, "计步的局要有账本"
+    else:
+        meter = Uncounted()
     meter.begin_run(segment_id, launch, run_id, grant)
+    seed = seed.rstrip(b"\0").decode()
     steps = 0
     answered = 0
     autos_before = 0
     facts: list[tuple[int, int, int]] = [(1, 0, 1)]
-    reason = DEATH
-    for decision in range(decisions):
+    reason = VICTORY if config.get("win_on_digit") and seed[0].isdigit() else DEATH
+    for decision in range(config.get("decisions", 6)):
         meter.complete()
         if steps >= step_limit:
             reason = STEP_LIMIT
@@ -205,13 +229,15 @@ def play(channel: Channel, meter: Meter, start: bytes, decisions: int, autos: in
         kind, payload = reply
         candidate, step, more = struct.unpack_from("<3i", payload)
         assert kind == ACTION and step == steps and 0 <= candidate < 2, "动作不合协议"
+        if run_id in config.get("crash_runs", ()):
+            os._exit(9)
         meter.grant(more)
         meter.register(wait=False)
         steps += 1
         answered += 1
         facts = [(1, 0, decision + 2)] if decision % 2 else []
         autos_before = 0
-        for _ in range(autos):
+        for _ in range(config.get("autos", 1)):
             meter.complete()
             if steps >= step_limit:
                 break
@@ -220,7 +246,7 @@ def play(channel: Channel, meter: Meter, start: bytes, decisions: int, autos: in
             autos_before += 1
     meter.complete()
     name = f"run-{run_id:016x}"
-    record = f"fake-record seed {seed.rstrip(b'\0').decode()} ascension {ascension} steps {steps}\n".encode()
+    record = f"fake-record seed {seed} ascension {ascension} steps {steps}\n".encode()
     if directories["record"]:
         Path(directories["record"], name + ".record").write_bytes(record)
     if directories["state"]:
@@ -233,20 +259,22 @@ def main(argv: list[str]) -> int:
     options = dict(zip(argv[1::2], argv[2::2]))
     config = json.loads(os.environ.get("NEOWMIND_FAKE_HOST", "{}"))
     slot = int(re.search(r"host-(\d+)\.sock$", options["--socket"]).group(1))
-    launch = int(re.search(r"launch-(\d+)\.ledger$", options["--ledger"]).group(1))
-    crashes = [crash for crash in config.get("crashes", []) if (crash["slot"], crash["launch"]) == (slot, launch)]
     for key in ("--record-dir", "--state-dir"):
         if key in options:
             os.makedirs(options[key], exist_ok=True)
     channel = Channel(options["--socket"])
-    # 真宿主一启动就建账本，然后才握手。
-    meter = Meter(channel, options["--ledger"], crashes)
+    meter = None
+    if "--ledger" in options:
+        # 真宿主一启动就建账本，然后才握手。
+        launch = int(re.search(r"launch-(\d+)\.ledger$", options["--ledger"]).group(1))
+        crashes = [crash for crash in config.get("crashes", []) if (crash["slot"], crash["launch"]) == (slot, launch)]
+        meter = Meter(channel, options["--ledger"], crashes)
     channel.send(HELLO, hello())
     directories = {"record": options.get("--record-dir"), "state": options.get("--state-dir")}
     while (message := channel.receive()) is not None:
         kind, payload = message
         assert kind == START_RUN, "两局之间只接受开局"
-        play(channel, meter, payload, config.get("decisions", 6), config.get("autos", 1), directories)
+        play(channel, meter, payload, config, directories)
     return 0
 
 

@@ -279,10 +279,12 @@ def test_training_started_again_goes_on_from_the_checkpoint_of_the_stop(stopped,
     # 检查点带 4 组身份项。
     assert identity.keys() == {"content", "structure", "written", "provenance"}
     assert identity["content"].keys() == {"vocabulary_sha256", "content_columns_sha256"}
-    assert identity["structure"] == {"network_size": "128x4", "method": "control"}
+    assert identity["structure"] == {"network_size": "128x4", "method": "control", "run_kind": "trial"}
     written = identity["written"]
     assert written["commit"] == first["commit"] and written["environment"]["game_version"] == "fake"
-    assert written["fixing_list"] == {"hosts": HOSTS, "gather_wait": 200e-6, "step_limit": 20_000, "common_length": 10, "entity_limit": 8, "candidate_limit": 4}
+    assert written["fixing_list"] == {
+        "hosts": HOSTS, "gather_wait": 200e-6, "step_limit": 20_000, "common_length": 10, "group_size": 10, "entity_limit": 8, "candidate_limit": 4
+    }  # fmt: skip
     assert written["method_settings"]["batch_decisions"] == BATCH and written["method_settings"]["learning_rate"] == 3e-4
     provenance = identity["provenance"]
     assert (provenance["kind"], provenance["segment"], provenance["sequence"], provenance["forked_from"]) == ("resume", 1, 1, None)
@@ -445,7 +447,7 @@ def test_a_trial_forked_from_a_checkpoint_gets_a_new_stream_and_its_own_director
     assert forked["identity"]["provenance"]["forked_from"] == origin and forked["identity"]["structure"]["method"] == "control"
     assert {path.name: path.read_bytes() for _, _, path in checkpoints(stopped)} == before
     # 分出的运行不能在下一段变成正式训练：正式训练的每一遍都从零起。
-    done = run(fake_host, out, 4_000, "--formal", stream="fork-stream")
+    done = run(fake_host, out, 4_000, "--run-kind", "exploration", stream="fork-stream")
     assert done.returncode == 1 and "分出" in done.stderr and not (out / "segment-0002").exists()
 
 
@@ -454,14 +456,29 @@ def test_a_trial_forked_from_a_checkpoint_gets_a_new_stream_and_its_own_director
     [
         ((), "another-stream", "流名"),
         (("--network", "192x4"), "test-stream", "网络档位"),
-        (("--formal", "--hosts", "3"), "test-stream", "fixing_list.hosts"),
-        (("--formal", "--batch-decisions", "128"), "test-stream", "method_settings.batch_decisions"),
+        (("--run-kind", "exploration", "--hosts", "3"), "test-stream", "fixing_list.hosts"),
+        (("--run-kind", "exploration", "--batch-decisions", "128"), "test-stream", "method_settings.batch_decisions"),
+        (("--run-kind", "exploration", "--group-size", "5"), "test-stream", "fixing_list.group_size"),
     ],
 )
 def test_resuming_is_refused_when_the_configuration_differs_from_the_checkpoint(stopped, fake_host, extra, stream, reason):
+    if "exploration" in extra:
+        # 当作探索阶段的一遍写的检查点：正式训练里定数清单和取法各数要和它一样。
+        doctor(latest(stopped)[0], lambda checkpoint: checkpoint["identity"]["structure"].update(run_kind="exploration"))
+
     done = run(fake_host, stopped, 3_000, *extra, stream=stream)
 
     assert done.returncode == 1 and "拒绝启动" in done.stderr and reason in done.stderr
+    assert not (stopped / "segment-0002").exists()
+
+
+@pytest.mark.parametrize("written, current", [("trial", "exploration"), ("trial", "final"), ("exploration", "trial"), ("final", "exploration")])
+def test_a_formal_run_only_goes_on_from_its_own_kind_of_checkpoint(stopped, fake_host, written, current):
+    doctor(latest(stopped)[0], lambda checkpoint: checkpoint["identity"]["structure"].update(run_kind=written))
+
+    done = run(fake_host, stopped, 3_000, "--run-kind", current)
+
+    assert done.returncode == 1 and "运行类型" in done.stderr
     assert not (stopped / "segment-0002").exists()
 
 
@@ -474,7 +491,7 @@ def test_resuming_a_checkpoint_of_another_method_is_refused(stopped, fake_host):
     assert not (stopped / "segment-0002").exists()
 
 
-@pytest.mark.parametrize("extra, stream, reason", [((), "test-stream", "流名"), (("--formal",), "fork-stream", "正式训练")])
+@pytest.mark.parametrize("extra, stream, reason", [((), "test-stream", "流名"), (("--run-kind", "final"), "fork-stream", "正式训练")])
 def test_forking_is_refused_without_a_new_stream_or_in_formal_training(stopped, tmp_path, fake_host, extra, stream, reason):
     out = tmp_path / "fork"
 
@@ -485,23 +502,23 @@ def test_forking_is_refused_without_a_new_stream_or_in_formal_training(stopped, 
 
 
 def test_a_trial_goes_on_with_changed_settings_and_records_what_changed(stopped, fake_host):
-    done = run(fake_host, stopped, 2_500, "--hosts", "3")
+    done = run(fake_host, stopped, 2_500, "--hosts", "3", "--run-kind", "fixing")
 
     assert done.returncode == 0, done.stderr
     result = record(stopped, 2)
-    assert (result["simulation_steps"], result["formal"]) == (2_500, False)
+    assert (result["simulation_steps"], result["formal"], result["run_kind"]) == (2_500, False, "fixing")
     assert result["settings_changed"] == {"fixing_list.hosts": [HOSTS, 3]}
 
 
 def test_formal_training_goes_on_when_nothing_in_the_configuration_changed(tmp_path, fake_host):
     out = tmp_path / "out"
-    assert run(fake_host, out, 1_500, "--formal").returncode == 0
+    assert run(fake_host, out, 1_500, "--run-kind", "exploration").returncode == 0
 
-    done = run(fake_host, out, 2_500, "--formal")
+    done = run(fake_host, out, 2_500, "--run-kind", "exploration")
 
     assert done.returncode == 0, done.stderr
     result = record(out, 2)
-    assert (result["formal"], result["simulation_steps"], result["settings_changed"]) == (True, 2_500, {})
+    assert (result["formal"], result["run_kind"], result["simulation_steps"], result["settings_changed"]) == (True, "exploration", 2_500, {})
 
 
 def test_a_fork_interrupted_before_its_first_checkpoint_starts_again_from_the_source(stopped, tmp_path, fake_host):

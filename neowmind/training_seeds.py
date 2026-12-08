@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import hashlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from neowmind.host_protocol import SEED_ALPHABET, SEED_LENGTH
 
@@ -48,14 +48,21 @@ def training_ascension(seed: str) -> int:
 
 @dataclass
 class TrainingSeeds:
-    """按计数往下发训练种子。count 是下一个要发的计数，接着训时从检查点里的数起。"""
+    """按计数往下发训练种子。count 是下一个要发的计数，接着训时从检查点里的数起。
+
+    派生出的种子撞上任何一个评测种子（excluded，按字符串比）就跳过：那个计数用掉了，记进 skipped，接着派生下一个。"""
 
     stream: str
     count: int = 0
+    excluded: frozenset[str] = frozenset()
+    skipped: list[int] = field(default_factory=list)
 
     def take(self) -> tuple[int, str, int]:
         """（计数，种子，进阶）。"""
-        index = self.count
-        self.count += 1
-        seed = training_seed(self.stream, index)
-        return index, seed, training_ascension(seed)
+        while True:
+            index = self.count
+            self.count += 1
+            seed = training_seed(self.stream, index)
+            if seed not in self.excluded:
+                return index, seed, training_ascension(seed)
+            self.skipped.append(index)

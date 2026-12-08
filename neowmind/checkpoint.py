@@ -18,6 +18,7 @@ from neowmind.files import PARTIAL_SUFFIX, write_atomically
 CHECKPOINT_FORMAT = 1
 KIND_RESUME = "resume"  # 续训检查点：只留最近 RESUME_KEPT 份
 KIND_MILESTONE = "milestone"  # 里程碑检查点：不删
+KIND_EVALUATION = "evaluation"  # 评测检查点：在评测点上留下，不删
 RESUME_KEPT = 3
 _NAME = re.compile(r"checkpoint-(\d{6})-([a-z]+)\.pt")
 
