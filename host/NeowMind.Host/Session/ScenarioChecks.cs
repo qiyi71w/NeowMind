@@ -9,17 +9,21 @@ using MegaCrit.Sts2.Core.Entities.Cards;
 using MegaCrit.Sts2.Core.Entities.Creatures;
 using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.Entities.RestSite;
+using MegaCrit.Sts2.Core.GameActions.Multiplayer;
 using MegaCrit.Sts2.Core.Helpers;
 using MegaCrit.Sts2.Core.Map;
 using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Models.Cards;
 using MegaCrit.Sts2.Core.Models.Characters;
 using MegaCrit.Sts2.Core.Models.Potions;
+using MegaCrit.Sts2.Core.Models.Powers;
 using MegaCrit.Sts2.Core.Models.Relics;
 using MegaCrit.Sts2.Core.Multiplayer.Game;
 using MegaCrit.Sts2.Core.Rewards;
 using MegaCrit.Sts2.Core.Rooms;
 using MegaCrit.Sts2.Core.Runs;
+using MegaCrit.Sts2.Core.ValueProps;
+using NeowMind.Host.Engine;
 using NeowMind.Host.Game;
 using NeowMind.Host.Observation;
 using NeowMind.Protocol;
@@ -63,6 +67,7 @@ internal static class ScenarioChecks
         ["capacity-truncates"] = CapacityTruncates,
         ["capacity-refuses"] = CapacityRefuses,
         ["trace-end-fails"] = TraceEndFails,
+        ["autoplay-owner-dies"] = AutoplayOwnerDies,
     };
 
     public static int Run(string gameDir, string name, string? traceDir, string? socketPath)
@@ -219,6 +224,51 @@ internal static class ScenarioChecks
             ["end_reason"] = RunRecord.EndReasonName(run.Outcome!.EndReason),
             ["first_occasion"] = run.Frames[0].Occasion.ToString(),
             ["combat_frames"] = run.Frames.Count(static frame => frame.Occasion == Occasion.Combat),
+        };
+    }
+
+    // 钩子里自动打出的牌打到一半玩家死了：玩家带 Hellraiser（抽到打击就自动打出）、只剩 1 点生命，敌人带荆棘，抽牌堆顶一张打击。
+    // 一局结束回合（带够挡住敌人这一回合攻击的格挡），下一回合开始抽到它；一局打出 Battle Trance 抽到它。
+    // 游戏这时记一条"要弹的模型不在栈顶"的错误日志，宿主不把它当故障：这一局以死亡结束。
+    private static JsonObject AutoplayOwnerDies(Scenario scenario)
+    {
+        JsonObject One(string label, Func<Binding, bool> play, bool block)
+        {
+            int errors = Interventions.GameErrors;
+            int tolerated = Interventions.ToleratedGameErrors;
+            SubRun run = scenario.Play(label, (s, _) =>
+            {
+                Enter(s, RoomType.Monster);
+                s.Settle();
+                CombatState combat = CombatManager.Instance.DebugOnlyGetState()!;
+                Creature me = s.Me.Creature;
+                s.RunGame(PowerCmd.Apply<HellraiserPower>(new ThrowingPlayerChoiceContext(), me, 1m, me, null), "给玩家 Hellraiser");
+                foreach (Creature enemy in combat.Enemies.ToList())
+                {
+                    s.RunGame(PowerCmd.Apply<ThornsPower>(new ThrowingPlayerChoiceContext(), enemy, 99m, enemy, null), "给敌人荆棘");
+                }
+                s.RunGame(CardPileCmd.Add(combat.CreateCard<BattleTrance>(s.Me), PileType.Hand), "手里放一张 Battle Trance");
+                s.RunGame(CardPileCmd.Add(combat.CreateCard<StrikeIronclad>(s.Me), PileType.Draw, CardPilePosition.Top), "抽牌堆顶放一张打击");
+                s.RunGame(CreatureCmd.SetCurrentHp(me, 1), "生命压到 1");
+                if (block)
+                {
+                    s.RunGame(CreatureCmd.GainBlock(me, 999m, ValueProp.Unpowered, null), "给玩家格挡");
+                }
+            }, [play], stepLimit: 1);
+            return new JsonObject
+            {
+                ["chosen"] = run.Frames[0].Bindings[run.Frames[0].Chosen].Label,
+                ["end_reason"] = RunRecord.EndReasonName(run.Outcome!.EndReason),
+                ["hp"] = run.Me.Creature.CurrentHp,
+                ["errors_logged"] = Interventions.GameErrors - errors,
+                ["tolerated_errors_logged"] = Interventions.ToleratedGameErrors - tolerated,
+            };
+        }
+
+        return new JsonObject
+        {
+            ["turn_start"] = One("turn-start", Label("end_turn"), block: true),
+            ["card_draw"] = One("card-draw", static binding => binding.Kind == BindingKind.PlayCard && binding.Card is BattleTrance, block: false),
         };
     }
 
