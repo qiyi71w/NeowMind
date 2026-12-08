@@ -9,6 +9,7 @@ import json
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from argparse import Namespace
 from pathlib import Path
@@ -21,7 +22,7 @@ from neowmind import qualify as qualify_module
 from neowmind.checkpoint import read_checkpoint
 from neowmind.evaluation import ADMITTED_BY, DEVELOPMENT, run_id, run_name
 from neowmind.evaluation_pools import load_pools
-from neowmind.qualification import NoRecord, Round, RecordExists, admit, key_name, publish, record_digest
+from neowmind.qualification import IMAGE_VARIABLE, NoRecord, Round, RecordExists, admit, key_name, publish, record_digest
 from neowmind.train import current_key, read_environment
 
 SEEDS = load_pools()[DEVELOPMENT]
@@ -128,7 +129,8 @@ def test_a_record_generated_into_an_empty_directory_lets_the_first_evaluation_po
     record = json.loads(path.read_bytes())
     assert path.stem == record["key_name"] == key_name(record["key"]) and record["digest"] == record_digest(record)
     assert (record["key"]["group_size"], record["key"]["step_limit"], record["key"]["entity_limit"], record["key"]["candidate_limit"]) == (GROUP, 20_000, 8, 4)
-    assert len(record["runs"]) == 1_000 and all(len(run["actions"]) == 6 for run in record["runs"])
+    # 动作序列是对局记录里每一步选的（宿主自己走的也在），和对局记录的 SHA-256 一起记下。
+    assert len(record["runs"]) == 1_000 and all(len(run["actions"]) == run["steps"] and run["record_sha256"] for run in record["runs"])
     assert [(run["ascension"], run["seed_index"]) for run in record["first_group"]] == [(10, index) for index in range(GROUP)] + [(0, index) for index in range(GROUP)]
     # 重走核对：每个进阶按种子序号等距抽 10 局。
     assert [(run["ascension"], run["seed_index"]) for run in record["replay"]["runs"]] == [(ascension, 50 * index) for ascension in (10, 0) for index in range(10)]
@@ -149,7 +151,8 @@ def test_a_publication_killed_before_the_rename_counts_as_no_record(qualified, c
     process = subprocess.Popen(arguments, cwd=REPO_ROOT, env=qualified.environment(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         deadline = time.monotonic() + 300
-        while not list(records.glob("*/*.json.tmp")):
+        # 临时文件写完、落了盘（最后一个字节是换行）才杀：停在发布之前。
+        while not any(path.read_bytes().endswith(b"\n") for path in records.glob("*/*.tmp")):
             assert process.poll() is None and time.monotonic() < deadline, "没等到临时文件写完"
             time.sleep(0.05)
     finally:
@@ -180,20 +183,50 @@ def test_the_fixing_sampling_evaluation_runs_without_a_record_and_leaves_none(qu
     assert not any(empty.iterdir())
 
 
-def test_a_bit_flipped_between_the_two_passes_is_reported_and_nothing_is_published(qualified, tmp_path, monkeypatch, capsys):
-    flipped = run_id(DEVELOPMENT, 0, 7)
+CHANGED = run_id(DEVELOPMENT, 0, 7)
+
+
+def flip_a_score(work: Path) -> None:
+    path = work / "pass-2" / "decisions" / f"{run_name(CHANGED)}.decisions"
+    saved = torch.load(path)
+    saved["scores"].view(torch.int32)[3, 0] ^= 1
+    torch.save(saved, path)
+
+
+def change_a_host_action(work: Path) -> None:
+    """改宿主自己走的那一步（模拟步序 3，对局记录第 8 行）：网络决策和分数都不动。"""
+    path = work / "pass-2" / "records" / f"{run_name(CHANGED)}.record"
+    lines = path.read_text().splitlines(keepends=True)
+    assert lines[7].startswith("step 3 auto ")
+    lines[7] = lines[7].replace(" fake", " another")
+    path.write_text("".join(lines))
+
+
+def drop_a_run(work: Path) -> None:
+    path = work / "pass-2" / "groups" / "development-a00-g0001.json"
+    found = json.loads(path.read_text())
+    found["runs"].pop()
+    path.write_text(json.dumps(found))
+
+
+@pytest.mark.parametrize(
+    "change, reported",
+    [
+        (flip_a_score, f"种子 {SEEDS[7]}（开发池第 7 个）、进阶 0、第 3 个网络决策"),
+        (change_a_host_action, f"种子 {SEEDS[7]}（开发池第 7 个）、进阶 0、模拟步序 3：对局记录第 8 行不同"),
+        (drop_a_run, f"第二遍的 development-a00-g0001 里逐局的结果和这一组的 {GROUP} 局对不上"),
+    ],
+)
+def test_a_change_between_the_two_passes_is_reported_and_nothing_is_published(qualified, tmp_path, monkeypatch, capsys, change, reported):
     cold = qualify_module.run_cold
 
-    def second_pass_with_a_flipped_bit(argv, number, signals):
+    def second_pass_changed(argv, number, signals):
         code = cold(argv, number, signals)
         if number == 2:
-            path = tmp_path / "work" / "pass-2" / "decisions" / f"{run_name(flipped)}.decisions"
-            saved = torch.load(path)
-            saved["scores"].view(torch.int32)[3, 0] ^= 1
-            torch.save(saved, path)
+            change(tmp_path / "work")
         return code
 
-    monkeypatch.setattr(qualify_module, "run_cold", second_pass_with_a_flipped_bit)
+    monkeypatch.setattr(qualify_module, "run_cold", second_pass_changed)
     for name, value in qualified.environment().items():
         monkeypatch.setenv(name, value)
     records = tmp_path / "records"
@@ -201,7 +234,7 @@ def test_a_bit_flipped_between_the_two_passes_is_reported_and_nothing_is_publish
     code = qualify_module.main(["--host", str(qualified.host), *PROCESS, *qualified.qualification(records), "--work", str(tmp_path / "work")])
 
     assert code == 5
-    assert f"种子 {SEEDS[7]}（开发池第 7 个）、进阶 0、第 3 个网络决策" in capsys.readouterr().err
+    assert reported in capsys.readouterr().err
     assert not records.exists()
 
 
@@ -232,6 +265,26 @@ def test_a_bit_flipped_in_a_record_with_its_digest_recomputed_fails_the_recheck(
     assert not (results(copied, FIRST) / "groups").exists()
 
 
+@pytest.mark.parametrize("part", ["replay", "first_group"])
+def test_a_record_missing_runs_with_its_digest_recomputed_does_not_let_formal_training_through(qualified, tmp_path, part):
+    records = tmp_path / "records"
+    shutil.copytree(qualified.records, records)
+    path = published(records)
+    record = json.loads(path.read_bytes())
+    if part == "replay":
+        record["replay"]["runs"] = []
+    else:
+        record["first_group"].pop()
+    record["digest"] = record_digest(record)
+    path.write_text(json.dumps(record))
+    before = files(records)
+
+    done = train(qualified, tmp_path / "formal", 3 * INTERVAL, "--run-kind", "exploration", "--evaluation-interval-steps", "50000000", records=records)
+
+    assert done.returncode == 5 and "缺项或者格式不对" in done.stderr
+    assert files(records) == before and not any((tmp_path / "formal").iterdir())
+
+
 def test_a_bit_flipped_in_the_scores_kept_by_the_last_evaluation_stops_the_next_one(qualified, copied):
     path = results(copied, FIRST) / "first-group" / "development-a00-g0000.pt"
     kept = torch.load(path)
@@ -243,6 +296,20 @@ def test_a_bit_flipped_in_the_scores_kept_by_the_last_evaluation_stops_the_next_
     assert done.returncode == 5, done.stderr
     where = f"种子 {SEEDS[1]}（开发池第 1 个）、进阶 0、第 4 个网络决策"
     assert f"复评和上一个评测检查点 {FIRST} 存下的第一组不同，第一处：{where}" in done.stderr
+    assert not (results(copied, SECOND) / "groups").exists()
+
+
+def test_a_last_evaluation_that_kept_more_runs_than_the_recheck_replays_stops_the_next_one(qualified, copied):
+    # 上一个评测检查点存下的第一组比这次重评的多一局（像是存下时每组局数更大）：比不全，不开评。
+    path = results(copied, FIRST) / "first-group" / "development-a00-g0000.pt"
+    kept = torch.load(path)
+    kept[run_id(DEVELOPMENT, 0, GROUP)] = kept[run_id(DEVELOPMENT, 0, 0)]
+    torch.save(kept, path)
+
+    done = train(qualified, copied, 2 * INTERVAL)
+
+    assert done.returncode == 5, done.stderr
+    assert f"复评：上一个评测检查点 {FIRST} 存下的第一组里有 1 局这次没有重评" in done.stderr
     assert not (results(copied, SECOND) / "groups").exists()
 
 
@@ -266,8 +333,9 @@ def test_a_record_of_another_key_does_not_let_an_evaluation_through(qualified, c
     assert not results(copied, FIRST).exists()
 
 
-def test_another_gpu_driver_is_another_key(qualified, monkeypatch):
+def test_another_gpu_driver_or_runtime_image_is_another_key(qualified, monkeypatch):
     monkeypatch.setenv("NEOWMIND_GAME_DIR", str(qualified.game))
+    monkeypatch.delenv(IMAGE_VARIABLE, raising=False)
     arguments = Namespace(group_size=GROUP, entity_limit=8, candidate_limit=4, step_limit=20_000, device="cpu", no_fp16=True)
     network = read_checkpoint(qualified.checkpoint)["identity"]["structure"]["network_size"]
     environment = read_environment(False)
@@ -276,6 +344,12 @@ def test_another_gpu_driver_is_another_key(qualified, monkeypatch):
 
     with pytest.raises(NoRecord, match="没有与当前钥匙对应的通过记录"):
         admit(qualified.records, qualified.checkpoint, current_key(arguments, {**environment, "gpu_driver": "999.99"}, network))
+    monkeypatch.setenv(IMAGE_VARIABLE, "release-colab_another")
+    with pytest.raises(NoRecord, match="没有与当前钥匙对应的通过记录"):
+        admit(qualified.records, qualified.checkpoint, current_key(arguments, environment, network))
+    # 用显卡时读不出驱动的版本：凑不齐钥匙，不当作哪个驱动都行。
+    with pytest.raises(NoRecord, match="读不出显卡驱动的版本"):
+        current_key(Namespace(**{**vars(arguments), "device": "cuda"}), {**environment, "gpu_driver": None}, network)
 
 
 def test_a_trial_with_a_new_key_still_has_to_match_the_last_evaluation_in_its_recheck(qualified, copied, short_run_records):
@@ -310,6 +384,34 @@ def test_publishing_over_a_record_that_appeared_meanwhile_keeps_the_old_one(tmp_
         publish(current, key, {"digest": "new"})
 
     assert files(tmp_path) == {current.record_path(key).name: b"published before"}
+
+
+def test_two_publications_of_one_key_at_once_leave_one_complete_record_that_does_not_change(tmp_path):
+    current = Round("checkpoint", "seeds", tmp_path)
+    key = {"group_size": GROUP}
+    outcome = {}
+
+    def slow() -> None:
+        try:
+            publish(current, key, {"digest": "slow"}, pause=1.0)
+            outcome["slow"] = "published"
+        except RecordExists:
+            outcome["slow"] = "exists"
+
+    thread = threading.Thread(target=slow)
+    thread.start()
+    # 慢的那一次临时文件写完、正停在发布之前，另一次发布同一把钥匙。
+    deadline = time.monotonic() + 30
+    while not any(path.read_bytes().endswith(b"\n") for path in tmp_path.glob("*.tmp")):
+        assert time.monotonic() < deadline, "没等到临时文件写完"
+        time.sleep(0.01)
+    publish(current, key, {"digest": "fast"})
+    first_seen = current.record_path(key).read_bytes()
+    thread.join()
+
+    assert outcome == {"slow": "exists"}
+    assert json.loads(first_seen) == {"digest": "fast"}
+    assert files(tmp_path) == {current.record_path(key).name: first_seen}
 
 
 def test_a_game_that_replays_differently_in_a_new_process_fails_the_qualification(qualified, tmp_path):

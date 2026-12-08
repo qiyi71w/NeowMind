@@ -39,7 +39,6 @@ from neowmind.sampler import RESULT_STOPPED, SamplerSettings
 from neowmind.train import (
     EXIT_ERROR,
     EXIT_OK,
-    REPOSITORY,
     DirectoryInUse,
     EvaluationSession,
     RunDirectoryLock,
@@ -82,8 +81,9 @@ def run_pass(arguments: argparse.Namespace) -> int:
 
 
 def run_cold(argv: list[str], number: int, signals: StopSignals) -> int:
-    """冷启动一遍：另起一个主控进程跑第 number 遍，等它和它起的全部进程退出。这边收到停下的命令就转给它。"""
-    process = subprocess.Popen([sys.executable, "-m", "neowmind.qualify", *argv, "--run-pass", str(number)], cwd=REPOSITORY)
+    """冷启动一遍：另起一个主控进程跑第 number 遍，等它和它起的全部进程退出。这边收到停下的命令就转给它。它和这边在同一个
+    目录下启动，命令行上的相对路径指的是同一处。"""
+    process = subprocess.Popen([sys.executable, "-m", "neowmind.qualify", *argv, "--run-pass", str(number)])
     forwarded = False
     while (code := process.poll()) is None:
         if signals.requested and not forwarded:
@@ -135,9 +135,11 @@ def generate(arguments: argparse.Namespace, argv: list[str]) -> int:
             code = run_cold(argv, number, signals)
             session = pass_directory(work, number) / "session-0001.json"
             result = json.loads(session.read_text(encoding="utf-8"))["result"] if session.is_file() else None
+            if result == RESULT_STOPPED and code == EXIT_OK:
+                print(f"第 {number} 遍停下了：没有发布通过记录", file=sys.stderr)
+                return EXIT_OK
             if result != RESULT_COMPLETED:
-                print(f"第 {number} 遍没评完（{result}）：没有发布通过记录", file=sys.stderr)
-                return EXIT_OK if result == RESULT_STOPPED and code == EXIT_OK else (code or EXIT_ERROR)
+                raise QualificationError(f"第 {number} 遍没评完（{result}，退出码 {code}）：没有发布通过记录")
         groups = development_groups(arguments.group_size)
         first = pass_directory(work, 1)
         difference = compare_passes(first, pass_directory(work, 2), groups)
@@ -161,6 +163,9 @@ def main(argv: list[str] | None = None) -> int:
     arguments = parser.parse_args(argv)
     if arguments.qualification_records is None or arguments.qualification_checkpoint is None:
         parser.error("要给 --qualification-records 和 --qualification-checkpoint")
+    # 评测端在仓库目录下起：交给它的路径都要是绝对的。
+    for name in ("work", "qualification_records", "qualification_checkpoint"):
+        setattr(arguments, name, getattr(arguments, name).absolute())
     problem = group_size_problem(RUN_TRIAL, arguments.hosts, arguments.group_size)
     if problem is not None:
         parser.error(problem)

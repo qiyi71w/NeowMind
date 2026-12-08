@@ -3,6 +3,7 @@
 假宿主只对进程、协议和计步这一层算证据；对着真宿主和显卡的验收不在这里。
 """
 
+import hashlib
 import json
 import os
 import shutil
@@ -519,6 +520,21 @@ def test_formal_training_goes_on_when_nothing_in_the_configuration_changed(tmp_p
     result = record(out, 2)
     assert (result["formal"], result["run_kind"], result["simulation_steps"], result["settings_changed"]) == (True, "exploration", 2_500, {})
     assert result["qualification"] == next(qualified.records.glob("*/*.json")).name
+
+
+def test_formal_training_keeps_to_the_qualification_checkpoint_it_started_with(tmp_path, fake_host, qualified):
+    out = tmp_path / "out"
+    formal = ("--run-kind", "exploration", *qualified.arguments())
+    assert run(fake_host, out, 1_500, *formal, game=qualified.game).returncode == 0
+    kept = json.loads((out / "qualification-round.json").read_text())
+    assert kept["qualification_checkpoint_sha256"] == hashlib.sha256(qualified.checkpoint.read_bytes()).hexdigest()
+    # 这一遍记下的是另一份资格检查点：这次的通过记录同样完好，也不放行。
+    (out / "qualification-round.json").write_text(json.dumps({**kept, "qualification_checkpoint_sha256": "0" * 64}))
+
+    done = run(fake_host, out, 2_500, *formal, game=qualified.game)
+
+    assert done.returncode == 5 and "换 commit 不换资格检查点" in done.stderr
+    assert not (out / "segment-0002").exists()
 
 
 def test_a_fork_interrupted_before_its_first_checkpoint_starts_again_from_the_source(stopped, tmp_path, fake_host):

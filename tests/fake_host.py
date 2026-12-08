@@ -238,6 +238,12 @@ def play(channel: Channel, meter: Meter | None, start: bytes, config: dict, dire
     autos_before = 0
     facts: list[tuple[int, int, int]] = [(1, 0, 1)]
     reason = VICTORY if config.get("win_on_digit") and seed[0].isdigit() else DEATH
+    # 对局记录照真宿主的格式：开头几行，然后一步一行（步序、谁走的、候选个数、选的第几个、帧的哈希、描述），最后是结局。
+    lines = ["neowmind-run-record 1", f"seed {seed}", f"ascension {ascension}", f"step_limit {step_limit}"]
+
+    def record_step(kind: str, candidates: int, chosen: int) -> None:
+        lines.append(f"step {steps} {kind} {candidates} {chosen} {hashlib.sha256(f'{seed} {ascension} {steps}'.encode()).hexdigest()} fake")
+
     for decision in range(config.get("decisions", 6)):
         meter.complete()
         if steps >= step_limit:
@@ -254,6 +260,7 @@ def play(channel: Channel, meter: Meter | None, start: bytes, config: dict, dire
             os._exit(9)
         meter.grant(more)
         meter.register(wait=False)
+        record_step("client", 2, candidate)
         steps += 1
         answered += 1
         facts = [(1, 0, decision + 2)] if decision % 2 else []
@@ -263,11 +270,13 @@ def play(channel: Channel, meter: Meter | None, start: bytes, config: dict, dire
             if steps >= step_limit:
                 break
             meter.register(wait=True)
+            record_step("auto", 1, 0)
             steps += 1
             autos_before += 1
     meter.complete()
     name = f"run-{run_id:016x}"
-    record = f"fake-record seed {seed} ascension {ascension} steps {steps}\n".encode()
+    lines.append(f"outcome steps={steps}")
+    record = "".join(f"{line}\n" for line in lines).encode()
     if directories["record"]:
         Path(directories["record"], name + ".record").write_bytes(record)
     if directories["state"]:
