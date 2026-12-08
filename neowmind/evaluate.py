@@ -1,9 +1,11 @@
 """单独评一份评测检查点：起评测端和一组无界面宿主，把它上面欠着的组评完。
 
-    uv run python -m neowmind.evaluate --host <neowmind-host> --checkpoint <输出目录>/checkpoints/checkpoint-<序号>-evaluation.pt
+    uv run python -m neowmind.evaluate --host <neowmind-host> --checkpoint <输出目录>/checkpoints/checkpoint-<序号>-evaluation.pt \
+        --qualification-records <通过记录的目录> --qualification-checkpoint <资格检查点>
 
 读哪些池只由检查点自己记下的运行类型和累计模拟步定，这里不能另指；评过的组不再评。结果和训练命令自动评的一样写在
-<输出目录>/evaluations/<检查点的文件名去掉 .pt>/ 下。评测的规矩见 docs/evaluation-protocol.md。
+<输出目录>/evaluations/<检查点的文件名去掉 .pt>/ 下。常规评测先过准入、做复评；定数试跑写的评测检查点上的是定数采样
+评测，不经准入。评测的规矩见 docs/evaluation-protocol.md。
 """
 
 from __future__ import annotations
@@ -15,17 +17,19 @@ from pathlib import Path
 from neowmind.checkpoint import KIND_EVALUATION, CheckpointError
 from neowmind.evaluation import EvaluationRefused, group_size_problem, owed_groups, results_directory, write_missing_summary
 from neowmind.evaluation_pools import PoolError
+from neowmind.qualification import QualificationError
 from neowmind.retention import CHECKPOINTS_DIRECTORY, RetentionError
 from neowmind.sampler import SamplerSettings
 from neowmind.train import (
     EXIT_ERROR,
     EXIT_OK,
     DirectoryInUse,
-    EvaluationSession,
     RunDirectoryLock,
     StopSignals,
     add_process_arguments,
     checkpoint_index,
+    evaluate_checkpoint,
+    report_qualification,
 )
 
 
@@ -41,7 +45,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         out = Path(arguments.out)
         with RunDirectoryLock(out):
-            entry = checkpoint_index(out).get(checkpoint.name)
+            index = checkpoint_index(out)
+            entry = index.get(checkpoint.name)
             if entry is None or entry["kind"] != KIND_EVALUATION:
                 raise EvaluationRefused(f"{checkpoint.name} 不是评测检查点：只有评测检查点能评")
             problem = group_size_problem(entry["run_kind"], arguments.hosts, arguments.group_size)
@@ -55,10 +60,13 @@ def main(argv: list[str] | None = None) -> int:
                     print(f"{checkpoint.name} 已经评完了", file=sys.stderr)
                 return EXIT_OK
             with StopSignals() as signals:
-                return EvaluationSession(arguments, signals, checkpoint).run()
+                code, _ = evaluate_checkpoint(arguments, signals, out, index, checkpoint.name)
+                return code
     except (CheckpointError, RetentionError, EvaluationRefused, PoolError, DirectoryInUse) as error:
         print(f"拒绝启动：{error}", file=sys.stderr)
         return EXIT_ERROR
+    except QualificationError as error:
+        return report_qualification(error)
 
 
 if __name__ == "__main__":

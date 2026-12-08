@@ -9,9 +9,13 @@
   是 "stall" 时不退出，记下完成之后就停住、什么都不再发：这一步已经落账，采样端还不知道。
 - crash_runs：一组局编号。打这一局的宿主回完第一个动作之后自己退出（给不计步的评测局用）。
 - win_on_digit：为真时种子以数字开头的局通关，其余照旧死亡。
+- replay_differs：一组局编号。replay 子命令重走这几局时报不同（退出码 10）。
 
 计步的局（开局消息里训练段编号不是 0）照真宿主的规矩把额度、在途标志和完成步序记进计步账本；不计步的局（评测局）
 不用额度，命令行上也可以不给账本。
+
+握手时报的主程序集哈希是 NEOWMIND_GAME_DIR 下 data_sts2_windows_x86_64/sts2.dll 的 SHA-256（没有这个文件时是全零），
+和真宿主核对的是同一个文件。replay 子命令只核对对局记录和状态摘要都在，照 replay_differs 报相同或不同。
 """
 
 from __future__ import annotations
@@ -178,10 +182,15 @@ class Meter:
             time.sleep(3600)
 
 
+def main_assembly_sha256() -> bytes:
+    path = Path(os.environ.get("NEOWMIND_GAME_DIR", "/nonexistent"), "data_sts2_windows_x86_64", "sts2.dll")
+    return hashlib.sha256(path.read_bytes()).digest() if path.is_file() else bytes(32)
+
+
 def hello() -> bytes:
     fixed = struct.pack("<8i", ENTITY_LIMIT, CANDIDATE_LIMIT, 40, 20, 8, 8, len(VOCABULARY_NAMES) + 2, 4)
     fixed += struct.pack("<4i", 2, 6, 7, 8) + struct.pack("<4i", 4, 1, 1, 0)
-    fixed += hashlib.sha256(VOCABULARY).digest() + hashlib.sha256(CONTENT_TABLE).digest() + bytes(96)
+    fixed += hashlib.sha256(VOCABULARY).digest() + hashlib.sha256(CONTENT_TABLE).digest() + main_assembly_sha256() + bytes(64)
     fixed += struct.pack("<2i", len(VOCABULARY), len(CONTENT_TABLE))
     fixed += b"zhs".ljust(8, b"\0") + b"fake".ljust(16, b"\0") + b"0".ljust(16, b"\0") + b"fake-profile".ljust(48, b"\0")
     return fixed.ljust(384, b"\0") + VOCABULARY + CONTENT_TABLE
@@ -229,6 +238,12 @@ def play(channel: Channel, meter: Meter | None, start: bytes, config: dict, dire
     autos_before = 0
     facts: list[tuple[int, int, int]] = [(1, 0, 1)]
     reason = VICTORY if config.get("win_on_digit") and seed[0].isdigit() else DEATH
+    # 对局记录照真宿主的格式：开头几行，然后一步一行（步序、谁走的、候选个数、选的第几个、帧的哈希、描述），最后是结局。
+    lines = ["neowmind-run-record 1", f"seed {seed}", f"ascension {ascension}", f"step_limit {step_limit}"]
+
+    def record_step(kind: str, candidates: int, chosen: int) -> None:
+        lines.append(f"step {steps} {kind} {candidates} {chosen} {hashlib.sha256(f'{seed} {ascension} {steps}'.encode()).hexdigest()} fake")
+
     for decision in range(config.get("decisions", 6)):
         meter.complete()
         if steps >= step_limit:
@@ -245,6 +260,7 @@ def play(channel: Channel, meter: Meter | None, start: bytes, config: dict, dire
             os._exit(9)
         meter.grant(more)
         meter.register(wait=False)
+        record_step("client", 2, candidate)
         steps += 1
         answered += 1
         facts = [(1, 0, decision + 2)] if decision % 2 else []
@@ -254,11 +270,13 @@ def play(channel: Channel, meter: Meter | None, start: bytes, config: dict, dire
             if steps >= step_limit:
                 break
             meter.register(wait=True)
+            record_step("auto", 1, 0)
             steps += 1
             autos_before += 1
     meter.complete()
     name = f"run-{run_id:016x}"
-    record = f"fake-record seed {seed} ascension {ascension} steps {steps}\n".encode()
+    lines.append(f"outcome steps={steps}")
+    record = "".join(f"{line}\n" for line in lines).encode()
     if directories["record"]:
         Path(directories["record"], name + ".record").write_bytes(record)
     if directories["state"]:
@@ -266,10 +284,22 @@ def play(channel: Channel, meter: Meter | None, start: bytes, config: dict, dire
     channel.send(OUTCOME, outcome(run_id, reason, steps, answered, facts, record))
 
 
+def replay(options: dict[str, str], config: dict) -> int:
+    record, states = Path(options["--record"]), Path(options["--states"])
+    identifier = int(re.search(r"run-([0-9a-f]{16})\.record$", record.name).group(1), 16)
+    if not states.is_file() or identifier in config.get("replay_differs", ()):
+        print("重走生成的记录与原记录不是逐字节相同。", file=sys.stderr)
+        return 10
+    print(f"replay_identical record_sha256={hashlib.sha256(record.read_bytes()).hexdigest()} room_states_identical rooms=1")
+    return 0
+
+
 def main(argv: list[str]) -> int:
-    assert argv[0] == "serve", "假宿主只有 serve"
     options = dict(zip(argv[1::2], argv[2::2]))
     config = json.loads(os.environ.get("NEOWMIND_FAKE_HOST", "{}"))
+    if argv[0] == "replay":
+        return replay(options, config)
+    assert argv[0] == "serve", "假宿主只有 serve 和 replay"
     slot = int(re.search(r"host-(\d+)\.sock$", options["--socket"]).group(1))
     for key in ("--record-dir", "--state-dir"):
         if key in options:

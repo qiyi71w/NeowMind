@@ -41,8 +41,15 @@ EVALUATIONS = "evaluations"  # <输出目录>/evaluations/<评测检查点的文
 GROUPS = "groups"
 RECORDS = "records"  # 宿主写的对局记录：run-<局编号>.record
 STATES = "states"  # 宿主写的房间末状态摘要：run-<局编号>.states
+DECISIONS = "decisions"  # 评测端写的每一步的决策细节：run-<局编号>.decisions
+RECHECKS = "rechecks"  # 每次开评之前的复评：<这个评测点的结果>/rechecks/recheck-<序号>/
+# 过了准入的评测另存开发池第一组（两个进阶）每步的分数：<这个评测点的结果>/first-group/<组名>.pt。下一个评测点的复评拿它比；
+# 它不是一局一个文件，归档时不清。
+FIRST_GROUP = "first-group"
 SUMMARY = "summary.json"
 END_HOST_CRASH = "host_crash"  # 评测局里宿主崩溃：计为输
+# 组的结果里这一项是放行这次评测的通过记录的名字：这一组是过了准入评的。定数采样评测、资格生成和复评的组没有这一项。
+ADMITTED_BY = "qualification"
 
 
 class EvaluationRefused(Exception):
@@ -127,6 +134,21 @@ def evaluation_groups(kind: str, steps: int, group_size: int) -> list[Group]:
     return groups
 
 
+def development_groups(group_size: int) -> list[Group]:
+    """开发池前 500 个种子在两个进阶上的全部组，按评的先后。资格生成每一遍评的就是这些。"""
+    return [Group(DEVELOPMENT, ascension, index, group_size) for ascension in ASCENSIONS for index in range(DEVELOPMENT_PREFIX // group_size)]
+
+
+def first_groups(group_size: int) -> list[Group]:
+    """开发池的第一组在两个进阶上的那两组：复评重评的就是它们。"""
+    return [Group(DEVELOPMENT, ascension, 0, group_size) for ascension in ASCENSIONS]
+
+
+def run_name(identifier: int) -> str:
+    """一局的文件名（不带后缀）：对局记录、状态摘要和决策细节都用它。"""
+    return f"run-{identifier:016x}"
+
+
 def run_id(pool: str, ascension: int, seed_index: int) -> int:
     return POOL_CODES[pool] << 48 | ascension << 32 | seed_index
 
@@ -198,6 +220,19 @@ def owed_evaluations(out: Path, index: dict, group_size: int) -> list[dict]:
         if groups:
             owed.append({**entry, "owed": groups})
     return owed
+
+
+def admitted_evaluation_before(out: Path, index: dict, sequence: int) -> dict | None:
+    """这一遍里序号在 sequence 之前、最近一份过了准入评过的评测检查点的索引条目；没有时是 None。过了准入评的，它开发池
+    第一组的结果里记着放行它的通过记录。"""
+    for entry in reversed(_evaluated_automatically(index)):
+        if entry["sequence"] >= sequence:
+            continue
+        results = results_directory(out, entry["name"])
+        # 第一组的文件名和每组局数无关，都是 g0000。
+        if any((found := read_group(results, group)) is not None and found.get(ADMITTED_BY) for group in first_groups(1)):
+            return entry
+    return None
 
 
 def write_missing_summary(results: Path, kind: str, steps: int, group_size: int) -> bool:

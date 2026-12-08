@@ -3,6 +3,7 @@
 假宿主只对进程、协议和计步这一层算证据；对着真宿主和显卡的验收不在这里。
 """
 
+import hashlib
 import json
 import os
 import shutil
@@ -60,17 +61,21 @@ def train(fake_host: Path, out: Path, target: int, *extra: str, **behaviour: obj
 
 
 def run(
-    fake_host: Path, out: Path, target: int, *extra: str, stream: str = "test-stream", storage: dict | None = None, **behaviour: object
+    fake_host: Path,
+    out: Path,
+    target: int,
+    *extra: str,
+    stream: str = "test-stream",
+    storage: dict | None = None,
+    game: Path | None = None,
+    **behaviour: object,
 ) -> subprocess.CompletedProcess:
-    """跑一个训练段到它收场。out 里已经有检查点时是接着训。storage 是要设的存放位置（环境变量）。"""
-    return subprocess.run(
-        command(fake_host, out, target, *extra, stream=stream),
-        cwd=REPO_ROOT,
-        env={**environment(**behaviour), **(storage or {})},
-        timeout=600,
-        capture_output=True,
-        text=True,
-    )
+    """跑一个训练段到它收场。out 里已经有检查点时是接着训。storage 是要设的存放位置（环境变量）；game 是游戏目录
+    （正式训练要过准入，环境钥匙里有它的主程序集的哈希）。"""
+    variables = {**environment(**behaviour), **(storage or {})}
+    if game is not None:
+        variables["NEOWMIND_GAME_DIR"] = str(game)
+    return subprocess.run(command(fake_host, out, target, *extra, stream=stream), cwd=REPO_ROOT, env=variables, timeout=600, capture_output=True, text=True)
 
 
 def storage(root: Path) -> dict[str, str]:
@@ -503,15 +508,33 @@ def test_a_trial_goes_on_with_changed_settings_and_records_what_changed(stopped,
     assert result["settings_changed"] == {"fixing_list.hosts": [HOSTS, 3]}
 
 
-def test_formal_training_goes_on_when_nothing_in_the_configuration_changed(tmp_path, fake_host):
+def test_formal_training_goes_on_when_nothing_in_the_configuration_changed(tmp_path, fake_host, qualified):
     out = tmp_path / "out"
-    assert run(fake_host, out, 1_500, "--run-kind", "exploration").returncode == 0
+    # 正式训练的每个训练段都要过准入：带上测试用的资格检查点和通过记录。
+    formal = ("--run-kind", "exploration", *qualified.arguments())
+    assert run(fake_host, out, 1_500, *formal, game=qualified.game).returncode == 0
 
-    done = run(fake_host, out, 2_500, "--run-kind", "exploration")
+    done = run(fake_host, out, 2_500, *formal, game=qualified.game)
 
     assert done.returncode == 0, done.stderr
     result = record(out, 2)
     assert (result["formal"], result["run_kind"], result["simulation_steps"], result["settings_changed"]) == (True, "exploration", 2_500, {})
+    assert result["qualification"] == next(qualified.records.glob("*/*.json")).name
+
+
+def test_formal_training_keeps_to_the_qualification_checkpoint_it_started_with(tmp_path, fake_host, qualified):
+    out = tmp_path / "out"
+    formal = ("--run-kind", "exploration", *qualified.arguments())
+    assert run(fake_host, out, 1_500, *formal, game=qualified.game).returncode == 0
+    kept = json.loads((out / "qualification-round.json").read_text())
+    assert kept["qualification_checkpoint_sha256"] == hashlib.sha256(qualified.checkpoint.read_bytes()).hexdigest()
+    # 这一遍记下的是另一份资格检查点：这次的通过记录同样完好，也不放行。
+    (out / "qualification-round.json").write_text(json.dumps({**kept, "qualification_checkpoint_sha256": "0" * 64}))
+
+    done = run(fake_host, out, 2_500, *formal, game=qualified.game)
+
+    assert done.returncode == 5 and "换 commit 不换资格检查点" in done.stderr
+    assert not (out / "segment-0002").exists()
 
 
 def test_a_fork_interrupted_before_its_first_checkpoint_starts_again_from_the_source(stopped, tmp_path, fake_host):
