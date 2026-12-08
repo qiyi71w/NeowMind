@@ -718,7 +718,7 @@ def test_weights_file_round_trip_and_refuses_other_tables(tmp_path):
         load_weights(path, other_columns)
 
 
-# ADR 0004 写的主干参数个数（只算主干各层）：256×4 约 320 万，256×6 约 480 万。
+# 只算主干各层的参数个数：ADR 0004 写参照项目的 6 层、宽 256 约 480 万，同样宽的 4 层按比例约 320 万。
 @pytest.mark.parametrize("size, backbone", [("256x4", 3.2e6), ("256x6", 4.8e6)])
 def test_the_256_wide_sizes_run_forward_and_round_trip_their_weights(tmp_path, size, backbone):
     net = network(size)
