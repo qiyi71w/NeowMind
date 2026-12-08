@@ -293,10 +293,10 @@ class SamplingForward(nn.Module):
         self.fp16 = fp16
         self.register_buffer("table", self._compute_table(), persistent=False)
         if compiled:
-            self._counts = torch.compile(self._attention_counts, dynamic=False)
+            self._screen = torch.compile(self._screened_counts, dynamic=False)
             self._run = torch.compile(self._scores_and_values, dynamic=False, mode=compile_mode)
         else:
-            self._counts = self._attention_counts
+            self._screen = self._screened_counts
             self._run = self._scores_and_values
 
     @torch.no_grad()
@@ -320,12 +320,16 @@ class SamplingForward(nn.Module):
             torch.zeros(rows, self.candidate_limit, CANDIDATE_FIELD_COUNT, dtype=torch.int32, device=device),
         )
         offsets = torch.zeros(rows, self.network.width, device=device)
-        self._counts(batch)
+        self._screen(batch)
         for length in {self.common_length, self.fallback_length} - {None}:
             self._run(batch, offsets, length)
 
-    def _attention_counts(self, batch: RawBatch) -> torch.Tensor:
-        return self.network.encoder.plan(batch).attention_count
+    def _screened_counts(self, batch: RawBatch) -> torch.Tensor:
+        """(1 + 行,) long，好一次读回：第 0 个是指针没有悬空的帧里最多的过注意力条数，其后每一行 1 表示这一帧的指针悬空。"""
+        encoder = self.network.encoder
+        dangling = encoder.dangling(batch)
+        longest = torch.where(dangling, 0, encoder.plan(batch).attention_count).amax()
+        return torch.cat((longest[None], dangling.long()))
 
     def _scores_and_values(self, batch: RawBatch, offsets: torch.Tensor, length: int) -> tuple[torch.Tensor, torch.Tensor]:
         with _autocast(batch.globals.device, self.fp16):
@@ -333,13 +337,14 @@ class SamplingForward(nn.Module):
             return self.network(batch, plan, length, self.table, offsets)
 
     @torch.no_grad()
-    def forward(self, batch: RawBatch, offsets: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor, int]:
-        """分数、价值头的 8 个输出，以及这次补到的过注意力条数（等于保底档时就是走了保底档）。"""
+    def forward(self, batch: RawBatch, offsets: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor, int, list[bool]]:
+        """分数、价值头的 8 个输出、这次补到的过注意力条数（等于保底档时就是走了保底档），以及每一行的指针有没有
+        悬空（见 FrameEncoder.dangling）。悬空的行照样算出分数，但不合协议，调用方不拿它抽动作；它也不让这次前向走保底档。"""
         if batch.entities.shape[1] != self.entity_limit or batch.candidates.shape[1] != self.candidate_limit:
             raise ValueError("采样端的批要按帧的上限补齐实体记录和候选动作")
         if offsets is None:
             offsets = torch.zeros(batch.globals.shape[0], self.network.width, device=batch.globals.device)
-        longest = int(self._counts(batch).max())
+        longest, *flags = self._screen(batch).tolist()
         if self.common_length is not None and longest <= self.common_length:
             length = self.common_length
         else:
@@ -347,7 +352,7 @@ class SamplingForward(nn.Module):
         scores, values = self._run(batch, offsets, length)
         if self.compiled:
             scores, values = scores.clone(), values.clone()
-        return scores, values, length
+        return scores, values, length, [flag == 1 for flag in flags]
 
 
 class WeightsMismatch(ValueError):

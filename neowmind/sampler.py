@@ -748,7 +748,24 @@ class Sampler:
             candidate_length=hello.candidate_limit,
             rows=self.settings.hosts,
         ).to(self.device)
-        scores, values, length = self._forward(batch)
+        scores, values, length, dangling = self._forward(batch)
+        for tally in (self._window, self._totals):
+            tally.forwards += 1
+            tally.requests += len(ready)
+            tally.fallback_forwards += int(length == self._forward.fallback_length)
+        if any(dangling):
+            # 指针悬空的帧不合协议：不抽动作、不成行，这台宿主照断开处理。同一次前向里别的帧照常。
+            kept = []
+            for index, host in enumerate(ready):
+                if dangling[index]:
+                    self._lose(host, "帧里有效候选动作的指针指到补齐位或小于 -1")
+                else:
+                    kept.append(index)
+            if not kept:
+                return
+            ready = [ready[index] for index in kept]
+            picked = torch.tensor(kept, device=scores.device)
+            scores, values = scores[picked], values[picked]
         count = len(ready)
         log_probabilities = torch.log_softmax(scores[:count], dim=1)
         actions = torch.multinomial(log_probabilities.exp(), 1, generator=self._generator)
@@ -756,10 +773,6 @@ class Sampler:
         rows = torch.cat((actions.float(), chosen, values[:count]), dim=1).tolist()
         for host, row in zip(ready, rows):
             self._results.append((host, int(row[0]), row[1], tuple(row[2:])))
-        for tally in (self._window, self._totals):
-            tally.forwards += 1
-            tally.requests += count
-            tally.fallback_forwards += int(length == self._forward.fallback_length)
 
     def _drain_results(self) -> None:
         """把前向出来的结果一台一台处理掉：上一个网络决策成行，这一个留作待定，然后回动作。
