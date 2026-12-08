@@ -1,7 +1,7 @@
 """评测点、各评测点读哪些池、评测结果放在哪里，以及从评测检查点和已有的评测结果算出欠着哪些评测、最终那一遍能不能跑下一段。
 
 评测的规矩写在 docs/evaluation-protocol.md，评测结果的文件写在 docs/training-design.md 的"评测模式"一节；改这里要同时改那两处。
-这里只读文件、不起进程：评测模式的进程在 neowmind/evaluator.py，主控在 neowmind/train.py。
+这里不起进程，只写评完之后缺着的汇总：评测模式的进程在 neowmind/evaluator.py，主控在 neowmind/train.py。
 """
 
 from __future__ import annotations
@@ -13,6 +13,7 @@ from pathlib import Path
 
 from neowmind.checkpoint import KIND_EVALUATION
 from neowmind.evaluation_pools import DEVELOPMENT, EXPLORATION, POOL_SIZES, SEALED
+from neowmind.files import write_json
 
 # 运行类型：一遍训练是哪一种，写进它的每一份检查点。只有探索阶段的一遍和最终那一遍是正式训练。
 RUN_TRIAL = "trial"  # 试跑：累计模拟步每到评测间隔的倍数评开发池前 500 个种子
@@ -182,17 +183,35 @@ def group_size_problem(kind: str, hosts: int, group_size: int) -> str | None:
     return None
 
 
+def _evaluated_automatically(index: dict) -> list[dict]:
+    """训练命令自动评的评测检查点的索引条目，按检查点的先后。定数试跑写的评测检查点不自动评。"""
+    entries = sorted(index.values(), key=lambda entry: entry["sequence"])
+    return [entry for entry in entries if entry["kind"] == KIND_EVALUATION and entry["run_kind"] != RUN_FIXING]
+
+
 def owed_evaluations(out: Path, index: dict, group_size: int) -> list[dict]:
     """这一遍还欠着的评测，按检查点的先后：每项是检查点的索引条目（见 retention.index_checkpoints）加 owed（欠着的组）。
     定数试跑写的评测检查点不自动评，不算欠着。"""
     owed = []
-    for entry in sorted(index.values(), key=lambda entry: entry["sequence"]):
-        if entry["kind"] != KIND_EVALUATION or entry["run_kind"] == RUN_FIXING:
-            continue
+    for entry in _evaluated_automatically(index):
         groups = owed_groups(results_directory(out, entry["name"]), entry["run_kind"], entry["simulation_steps"], group_size)
         if groups:
             owed.append({**entry, "owed": groups})
     return owed
+
+
+def write_missing_summary(results: Path, kind: str, steps: int, group_size: int) -> bool:
+    """组都评完了却没有汇总（最后一组落盘之后、写汇总之前被杀）：从组的结果补写汇总，不重打组。补写了返回 True。"""
+    if (results / SUMMARY).exists() or not (results / GROUPS).is_dir() or owed_groups(results, kind, steps, group_size):
+        return False
+    write_json(results / SUMMARY, summarize(results, kind, steps, recorded_group_size(results) or group_size))
+    return True
+
+
+def write_missing_summaries(out: Path, index: dict, group_size: int) -> None:
+    """训练命令自动评的各份评测检查点里，评完了却没有汇总的，补写汇总。"""
+    for entry in _evaluated_automatically(index):
+        write_missing_summary(results_directory(out, entry["name"]), entry["run_kind"], entry["simulation_steps"], group_size)
 
 
 def tally(runs: list[dict]) -> dict:

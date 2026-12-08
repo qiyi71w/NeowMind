@@ -704,3 +704,21 @@ def test_a_host_that_has_not_answered_yet_is_waited_for_before_the_stop_checkpoi
     verdict = table.verdict()
     assert verdict[0] == "finished" and verdict[1]["result"] == "format_capacity"
     assert table.receive(table.learner) == ("abort", None)
+
+
+@pytest.mark.parametrize(("evaluation_point", "name"), [(True, "checkpoint-000001-evaluation.pt"), (False, "checkpoint-000001-resume.pt")])
+def test_a_stop_that_arrives_just_before_the_last_step_of_an_evaluation_point_still_leaves_its_evaluation_checkpoint(bench, evaluation_point, name):
+    # 目标 1 步：唯一的一步回了动作、还在途时收到停下的命令，随后这一步结清，累计模拟步恰到目标。
+    table = bench(hosts=1, batch=2, target=1, evaluation_point=evaluation_point)
+    (only,) = table.open(1)
+    only.decide()
+    table.master.send(("stop",))
+    table.caught_up()
+    only.book(1, 1)
+    only.ask()
+
+    kind, message = table.receive(table.learner)
+    assert kind == "stop" and message["checkpoint"]["name"] == name
+    table.learner.send(("stopped", {"checkpoint": name}))
+    record = table.verdict()[1]
+    assert (record["result"], record["simulation_steps"], record["last_checkpoint"]) == ("stopped", 1, name)

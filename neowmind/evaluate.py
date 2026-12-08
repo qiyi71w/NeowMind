@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 
 from neowmind.checkpoint import KIND_EVALUATION, CheckpointError
-from neowmind.evaluation import EvaluationRefused, group_size_problem, owed_groups, results_directory
+from neowmind.evaluation import EvaluationRefused, group_size_problem, owed_groups, results_directory, write_missing_summary
 from neowmind.evaluation_pools import PoolError
 from neowmind.retention import CHECKPOINTS_DIRECTORY, RetentionError
 from neowmind.sampler import SamplerSettings
@@ -47,8 +47,12 @@ def main(argv: list[str] | None = None) -> int:
             problem = group_size_problem(entry["run_kind"], arguments.hosts, arguments.group_size)
             if problem is not None:
                 raise EvaluationRefused(problem)
-            if not owed_groups(results_directory(out, checkpoint.name), entry["run_kind"], entry["simulation_steps"], arguments.group_size):
-                print(f"{checkpoint.name} 已经评完了", file=sys.stderr)
+            results = results_directory(out, checkpoint.name)
+            if not owed_groups(results, entry["run_kind"], entry["simulation_steps"], arguments.group_size):
+                if write_missing_summary(results, entry["run_kind"], entry["simulation_steps"], arguments.group_size):
+                    print(f"{checkpoint.name} 已经评完了，补写了缺着的汇总", file=sys.stderr)
+                else:
+                    print(f"{checkpoint.name} 已经评完了", file=sys.stderr)
                 return EXIT_OK
             with StopSignals() as signals:
                 return EvaluationSession(arguments, signals, checkpoint).run()

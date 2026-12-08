@@ -62,6 +62,7 @@ from neowmind.evaluation import (
     owed_evaluations,
     results_directory,
     run_end,
+    write_missing_summaries,
 )
 from neowmind.evaluator import RESULT_COMPLETED, EvaluationSettings
 from neowmind.evaluation_pools import PoolError
@@ -948,6 +949,8 @@ def _run_rounds(arguments: argparse.Namespace, signals: StopSignals, out: Path, 
             if code != EXIT_OK or session.status is None or session.status["result"] != RESULT_COMPLETED:
                 return code
             continue
+        # 评完了却没有汇总的（写汇总之前被杀），从组的结果补写，不重打组。
+        write_missing_summaries(out, index, arguments.group_size)
         latest = latest_checkpoint(out / CHECKPOINTS_DIRECTORY)
         steps = 0 if latest is None else index[latest.name]["simulation_steps"]
         if worked and steps >= arguments.target_steps:

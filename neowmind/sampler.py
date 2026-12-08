@@ -1010,8 +1010,9 @@ class Sampler:
             return
         # 学习端把交给它的满批都学完了：让它写下检查点和权重文件。没攒满的那一批和各台宿主待定的那一行丢掉。
         kind = None
-        if self._stopping == RESULT_TARGET and self.settings.evaluation_point:
-            # 评测点：累计模拟步恰到目标、各台宿主的账本也对得上，才写评测检查点；对不上就什么都不写，也不起评测。
+        if self.settings.evaluation_point and self.account.completed == self.account.target:
+            # 评测点：累计模拟步恰到目标、各台宿主的账本也对得上，才写评测检查点；对不上就什么都不写，也不起评测。停下的
+            # 命令恰好在最后一步结清之前到时也一样：这时已经走到评测点，写成续训检查点的话这个评测点就再也评不到。
             mismatch = self._booking_mismatch()
             if mismatch is not None:
                 self._abort(RESULT_ERROR, f"计步对不上账，不写评测检查点：{mismatch}")
