@@ -926,18 +926,11 @@ def run_command(arguments: argparse.Namespace) -> int:
     收到停下的命令、出错，或者最终那一遍有一段的放行评测没过。"""
     out = Path(arguments.out)
     fork_from = None if arguments.fork_from is None else Path(arguments.fork_from)
-    # 输出目录先建好再锁上，从一开始就不让另一条命令进来；被拒绝、什么都没写时把这个空目录删掉。
-    created = not out.exists()
+    # 输出目录先建好再锁上，从一开始就不让另一条命令进来。建了就不删：被拒绝的命令留下一个空目录，锁住的目录不会被
+    # 别的命令删掉换成另一个。
     out.mkdir(parents=True, exist_ok=True)
-    try:
-        with StopSignals() as signals, RunDirectoryLock(out):
-            return _run_rounds(arguments, signals, out, fork_from)
-    finally:
-        if created:
-            try:
-                out.rmdir()
-            except OSError:
-                pass
+    with StopSignals() as signals, RunDirectoryLock(out):
+        return _run_rounds(arguments, signals, out, fork_from)
 
 
 def _run_rounds(arguments: argparse.Namespace, signals: StopSignals, out: Path, fork_from: Path | None) -> int:

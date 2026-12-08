@@ -491,7 +491,7 @@ def test_forking_is_refused_without_a_new_stream_or_in_formal_training(stopped, 
     done = run(fake_host, out, 3_000, "--fork-from", str(latest(stopped)[0]), *extra, stream=stream)
 
     assert done.returncode == 1 and reason in done.stderr
-    assert not out.exists()
+    assert list(out.iterdir()) == []
 
 
 def test_a_trial_goes_on_with_changed_settings_and_records_what_changed(stopped, fake_host):
@@ -704,4 +704,4 @@ def test_starting_is_refused_when_the_training_disk_is_below_the_reserve(tmp_pat
     done = run(fake_host, out, 1_000, "--min-free-gb", "1e9")
 
     assert done.returncode == 1 and "留存余量" in done.stderr
-    assert not out.exists()
+    assert list(out.iterdir()) == []
