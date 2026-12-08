@@ -5,7 +5,8 @@
 - decisions：一局有几个网络决策（默认 6）。
 - autos：每个网络决策之后宿主自己走几步（默认 1）。
 - crashes：一组 {"slot", "launch", "step", "phase"}。那个位置的那一次启动，在它启动以来的第 step 个模拟步上自己退出：
-  phase 是 "in_flight" 时在登记了在途、还没记下完成的时候退出；是 "completed" 时在记下完成之后、发下一条消息之前退出。
+  phase 是 "in_flight" 时在登记了在途、还没记下完成的时候退出；是 "completed" 时在记下完成之后、发下一条消息之前退出；
+  是 "stall" 时不退出，记下完成之后就停住、什么都不再发：这一步已经落账，采样端还不知道。
 
 额度、在途标志和完成步序照真宿主的规矩记进计步账本。
 """
@@ -19,6 +20,7 @@ import re
 import socket
 import struct
 import sys
+import time
 from dataclasses import replace
 from pathlib import Path
 
@@ -154,8 +156,11 @@ class Meter:
             return
         self.state = replace(state, in_flight=False, completed=state.completed + 1, run_completed=state.run_completed + 1)
         write_ledger(self.path, self.state)
-        if self.crash_at.get(self.state.completed) == "completed":
+        phase = self.crash_at.get(self.state.completed)
+        if phase == "completed":
             os._exit(9)
+        if phase == "stall":
+            time.sleep(3600)
 
 
 def hello() -> bytes:

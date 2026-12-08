@@ -1,0 +1,356 @@
+"""留存和归档里不起训练程序就能查的几件事：曲线数字怎么从每局摘要算、往 Google Drive 放哪几份检查点、整份替换的文件
+写到一半出错时留下什么、外置硬盘和对拍记录那两份只加不删、宿主构建里有游戏文件时不存。
+
+起训练程序、真的归档到另一块盘和备份目录的在 test_train.py。往 Windows 路径（经 robocopy）写的那一条只在本机验收里走。
+"""
+
+import json
+import os
+import re
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+from pathlib import Path
+
+import pytest
+
+from neowmind import files
+from neowmind.retention import (
+    RetentionError,
+    Storage,
+    annotate,
+    archive_run,
+    backup_checkpoints,
+    backup_lockstep,
+    copy_files,
+    copy_to_external,
+    curve_rows,
+    keep_host_build,
+    read_state,
+    write_run_description,
+)
+from neowmind.sampler import RESULT_AMBIGUOUS
+
+
+def summary(steps: int, ascension: int, *, second_act: bool, act_one_elites: int = 0, end: str = "death", floor: int = 10) -> dict:
+    return {
+        "simulation_steps": steps,
+        "ascension": ascension,
+        "end_reason": end,
+        "total_floor": floor,
+        "entered_second_act": second_act,
+        "entered_third_act": False,
+        "reached_final_boss": False,
+        "elites_fought": [act_one_elites, 0, 0],
+    }
+
+
+def write_segment(out: Path, segment: int, result: str | None, summaries: list[dict]) -> None:
+    directory = out / f"segment-{segment:04d}"
+    directory.mkdir(parents=True)
+    (directory / "segment.json").write_text(json.dumps({"result": result, "segment": segment}))
+    (directory / "summaries.jsonl").write_text("".join(json.dumps(line) + "\n" for line in summaries))
+
+
+def test_curves_give_act_one_elites_of_runs_that_finished_act_one_and_drop_runs_voided_by_an_interruption(tmp_path):
+    out = tmp_path / "out"
+    # 第 1 段意外中断，回到 100 步的检查点：它在 100 步之后结束的那一局作废。
+    write_segment(
+        out,
+        1,
+        None,
+        [
+            summary(50, 10, second_act=True, act_one_elites=2),
+            summary(90, 0, second_act=True, act_one_elites=0, end="victory", floor=50),
+            summary(150, 10, second_act=True, act_one_elites=5),
+        ],
+    )
+    (out / "interruptions.jsonl").write_text(json.dumps({"segment": 1, "resumed_simulation_steps": 100}) + "\n")
+    write_segment(out, 2, "target_reached", [summary(120, 10, second_act=False), summary(130, 10, second_act=True, act_one_elites=1)])
+
+    rows = curve_rows(out, window=100)
+
+    first, second, whole = rows
+    assert (first["simulation_steps_from"], first["simulation_steps_to"], first["all"]["runs"]) == (0, 100, 2)
+    assert (second["all"]["runs"], second["ascension_10"]["act_one_finished_runs"]) == (2, 1)
+    assert whole["scope"] == "run"
+    totals = whole["all"]
+    # 走完第一幕的 3 局打过 2、0、1 场第一幕的精英；作废的那一局（5 场）不算。
+    assert (totals["runs"], totals["act_one_finished_runs"]) == (4, 3)
+    assert totals["act_one_elites_fought_mean"] == pytest.approx(1.0)
+    assert totals["act_one_no_elite_share"] == pytest.approx(1 / 3)
+    assert (totals["win_rate"], whole["ascension_0"]["win_rate"], whole["ascension_10"]["win_rate"]) == (0.25, 1.0, 0.0)
+
+
+def test_curves_leave_out_a_segment_that_ended_abnormally_until_its_interruption_is_recorded(tmp_path):
+    out = tmp_path / "out"
+    # 宿主断连、最后一步判不清：这一段会回到 100 步的检查点，但那要等下次启动记下中断才知道。
+    write_segment(out, 1, RESULT_AMBIGUOUS, [summary(50, 10, second_act=False), summary(150, 10, second_act=False)])
+
+    assert curve_rows(out, window=100) == []
+
+    (out / "interruptions.jsonl").write_text(json.dumps({"segment": 1, "resumed_simulation_steps": 100}) + "\n")
+    *_, whole = curve_rows(out, window=100)
+    assert whole["all"]["runs"] == 1
+
+
+def finished_run(out: Path, stream: str = "s") -> None:
+    """一遍正常收场的训练：第 1 段有记录、有每局摘要。"""
+    directory = out / "segment-0001"
+    directory.mkdir(parents=True)
+    (directory / "segment.json").write_text(json.dumps({"result": "target_reached", "segment": 1, "stream": stream, "started_at": 1.0}))
+    (directory / "summaries.jsonl").write_text(json.dumps(summary(50, 10, second_act=False)) + "\n")
+
+
+def packed_names(directory: Path) -> set[str]:
+    names: set[str] = set()
+    for path in directory.glob("records*.tar.zst"):
+        with tarfile.open(path) as pack:
+            names.update(pack.getnames())
+    return names
+
+
+def test_a_second_batch_of_evaluation_games_of_the_same_size_is_archived_before_it_is_cleared(tmp_path):
+    out, archive = tmp_path / "out", tmp_path / "archive"
+    finished_run(out)
+    records = out / "evaluations" / "point-1"
+    (records / "records").mkdir(parents=True)
+    for name, content in (("a.json", b"aaaa"), ("b.json", b"bbbb")):
+        (records / "records" / name).write_bytes(content)
+    archive_run(out, Storage(archive=archive))
+    assert not (records / "records").exists()
+    # 评测按组补评：同一个评测点又写下一组，个数和字节数碰巧都和上一组一样。
+    (records / "records").mkdir()
+    for name, content in (("c.json", b"cccc"), ("d.json", b"dddd")):
+        (records / "records" / name).write_bytes(content)
+
+    archive_run(out, Storage(archive=archive))
+
+    assert {"records/c.json", "records/d.json"} <= packed_names(archive / "runs" / "s" / "evaluations" / "point-1")
+
+
+def test_records_whose_pack_is_gone_from_the_archive_are_packed_again_before_they_are_cleared(tmp_path):
+    out, archive = tmp_path / "out", tmp_path / "archive"
+    finished_run(out)
+    # 第 2 段被杀：它的对局记录打进了包，但它还没收完账，训练目录里先不清。
+    killed = out / "segment-0002"
+    (killed / "records").mkdir(parents=True)
+    (killed / "segment.json").write_text(json.dumps({"result": None, "segment": 2, "stream": "s", "started_at": 2.0}))
+    (killed / "records" / "run-1.json").write_bytes(b"record")
+    archive_run(out, Storage(archive=archive))
+    pack = archive / "runs" / "s" / "segment-0002" / "records.tar.zst"
+    assert pack.is_file() and (killed / "records" / "run-1.json").is_file()
+    pack.unlink()
+    entry = {"segment": 2, "resumed_simulation_steps": 0, "lost_seconds": 1.0, "lost_simulation_steps": 0}
+    (out / "interruptions.jsonl").write_text(json.dumps(entry) + "\n")
+
+    archive_run(out, Storage(archive=archive))
+
+    assert "records/run-1.json" in packed_names(archive / "runs" / "s" / "segment-0002") or (killed / "records" / "run-1.json").is_file()
+
+
+def test_a_stream_name_that_is_not_one_directory_name_is_refused_before_archiving(tmp_path):
+    out, archive = tmp_path / "out", tmp_path / "archive"
+    finished_run(out, stream="../escape")
+    (archive / "runs").mkdir(parents=True)
+
+    with pytest.raises(RetentionError):
+        archive_run(out, Storage(archive=archive))
+
+    assert sorted(os.listdir(archive)) == ["runs"] and not os.listdir(archive / "runs")
+
+
+def test_archiving_a_run_into_itself_is_refused_and_leaves_it_alone(tmp_path):
+    archive = tmp_path / "archive"
+    out = archive / "runs" / "s"
+    finished_run(out)
+    summaries = (out / "segment-0001" / "summaries.jsonl").read_bytes()
+
+    with pytest.raises(RetentionError):
+        archive_run(out, Storage(archive=archive))
+
+    assert (out / "segment-0001" / "summaries.jsonl").read_bytes() == summaries
+
+
+def test_archived_files_and_their_directories_are_on_disk_before_the_working_copies_go(tmp_path, monkeypatch):
+    # 存档的根和它的上一层都是这次新建的：它们的目录项也要落盘。
+    out, archive = tmp_path / "out", tmp_path / "fresh" / "archive"
+    finished_run(out)
+    (out / "segment-0001" / "records").mkdir()
+    (out / "segment-0001" / "records" / "run-1.json").write_bytes(b"record")
+    synced: set[tuple[int, int]] = set()
+    fsync = os.fsync
+
+    def recording(descriptor: int) -> None:
+        status = os.fstat(descriptor)
+        synced.add((status.st_dev, status.st_ino))
+        fsync(descriptor)
+
+    monkeypatch.setattr(os, "fsync", recording)
+    archive_run(out, Storage(archive=archive))
+
+    archived = archive / "runs" / "s" / "segment-0001"
+    assert not (out / "segment-0001" / "summaries.jsonl").exists()
+    for path in (archived / "summaries.jsonl", archived / "records.tar.zst", archived, archive, tmp_path / "fresh", tmp_path):
+        status = path.stat()
+        assert (status.st_dev, status.st_ino) in synced, path
+
+
+def test_a_backup_copy_follows_a_same_size_change_made_within_two_seconds(tmp_path):
+    source, backup = tmp_path / "out", tmp_path / "backup"
+    source.mkdir()
+    (source / "run.json").write_text("aaaa")
+    os.utime(source / "run.json", (1_000.0, 1_000.0))
+    copy_files(source, str(backup), ["run.json"])
+    (source / "run.json").write_text("bbbb")
+    os.utime(source / "run.json", (1_000.5, 1_000.5))
+    assert (source / "run.json").stat().st_mtime_ns % 1_000_000_000
+
+    copy_files(source, str(backup), ["run.json"])
+
+    assert (backup / "run.json").read_text() == "bbbb"
+
+
+def test_the_run_description_leaves_out_local_paths_from_failures_and_keeps_author_text_as_written(tmp_path, monkeypatch):
+    monkeypatch.setattr(tempfile, "tempdir", "/tmp")
+    out = tmp_path / "out"
+    finished_run(out)
+    record = json.loads((out / "segment-0001" / "segment.json").read_text())
+    record["detail"] = "FileNotFoundError: /mnt/x/game/data_sts2/sts2.dll；见 D:\\data\\runs\\log.txt、\\\\wsl.localhost\\Ubuntu\\home\\someone\\log、/tmp/work/report"
+    (out / "segment-0001" / "segment.json").write_text(json.dumps(record))
+    note = "见 https://example.org/tmp/report"
+
+    annotate(out, note=note)
+
+    description = json.loads((out / "run.json").read_text())
+    assert description["segments"][0]["detail"] == "FileNotFoundError: <path>；见 <path>、<path>、<tmp>/work/report"
+    assert description["notes"][0]["text"] == note
+
+
+def test_a_local_path_in_annotations_written_by_hand_stays_out_of_the_run_description(tmp_path):
+    out = tmp_path / "out"
+    finished_run(out)
+    (out / "annotations.json").write_text(json.dumps({"purpose": "用 --out=/mnt/d/private-run/notes.json 复跑"}, ensure_ascii=False))
+
+    write_run_description(out, read_state(out))
+
+    assert json.loads((out / "run.json").read_text())["purpose"] == "用 --out=<path> 复跑"
+
+
+@pytest.mark.parametrize(
+    ("note", "path"),
+    [
+        ("见 [报告](https://example.org/report)、D:\\data\\private\\notes.txt", "D:\\data\\private\\notes.txt"),
+        ("见 \\\\wsl.localhost\\Ubuntu\\home\\someone\\notes.txt", "\\\\wsl.localhost\\Ubuntu\\home\\someone\\notes.txt"),
+        ("记录在/media/disk/notes里", "/media/disk/notes里"),
+        ("用 --out=/mnt/d/private-run/notes.json 复跑", "/mnt/d/private-run/notes.json"),
+        ("错误:/home/someone/run/log", "/home/someone/run/log"),
+        ("见 file:///home/someone/report.html", "/home/someone/report.html"),
+    ],
+)
+def test_a_note_with_a_local_path_is_refused_and_names_the_path(tmp_path, note, path):
+    out = tmp_path / "out"
+    finished_run(out)
+
+    with pytest.raises(RetentionError, match=re.escape(path)):
+        annotate(out, note=note)
+
+    assert not (out / "annotations.json").exists()
+
+
+def test_a_note_with_urls_and_relative_paths_is_kept_as_written(tmp_path):
+    out = tmp_path / "out"
+    finished_run(out)
+    note = (
+        "见 https://example.org/#/runs/report、[设计](https://example.org/a/b?x=/c/d)、https://example.org/items(42)/details/latest"
+        " 和 docs/training-design.md、记录/试跑/报告.md；对局记录压到 1/3.5"
+    )
+
+    annotate(out, note=note)
+
+    assert json.loads((out / "run.json").read_text())["notes"][0]["text"] == note
+
+
+def test_the_backup_keeps_the_first_milestone_after_every_24_hours_and_the_latest_checkpoint():
+    index = {}
+    for hour in range(1, 51):
+        name = f"checkpoint-{hour:06d}-milestone.pt"
+        index[name] = {"name": name, "kind": "milestone", "sequence": hour, "training_seconds": hour * 3600.0 + 5}
+    latest = "checkpoint-000051-resume.pt"
+    index[latest] = {"name": latest, "kind": "resume", "sequence": 51, "training_seconds": 50.5 * 3600}
+
+    assert backup_checkpoints(index) == ["checkpoint-000024-milestone.pt", "checkpoint-000048-milestone.pt", latest]
+
+
+def test_a_file_replaced_atomically_keeps_its_old_content_when_the_writer_is_killed_half_way(tmp_path):
+    path = tmp_path / "segment.json"
+    files.write_json(path, {"result": None, "started_from": {"simulation_steps": 1_500}})
+    before = path.read_bytes()
+    partial = path.with_name(path.name + files.PARTIAL_SUFFIX)
+    # 另一个进程整份替换它：新内容写了一半时停住，就在这时把那个进程杀掉。
+    script = "import sys; from pathlib import Path; from neowmind.files import write_atomically; write_atomically(Path(sys.argv[1]), sys.argv[2].encode(), pause=60)"
+    new = json.dumps({"result": "target_reached", "simulation_steps": 3_000})
+    writer = subprocess.Popen([sys.executable, "-c", script, str(path), new], cwd=Path(__file__).resolve().parents[1])
+    try:
+        deadline = time.monotonic() + 30
+        while not (partial.exists() and partial.stat().st_size):
+            assert writer.poll() is None and time.monotonic() < deadline, "没等到写了一半"
+            time.sleep(0.01)
+    finally:
+        writer.kill()
+        writer.wait()
+
+    assert 0 < partial.stat().st_size < len(new)
+    assert path.read_bytes() == before
+    assert json.loads(path.read_text())["started_from"] == {"simulation_steps": 1_500}
+
+
+def test_the_external_copy_and_the_lockstep_backup_only_add_and_update(tmp_path):
+    archive, lockstep, backup, external = (tmp_path / name for name in ("archive", "lockstep", "backup", "external"))
+    (archive / "runs" / "a").mkdir(parents=True)
+    (archive / "runs" / "a" / "run.json").write_text("first")
+    (lockstep / "trial-1").mkdir(parents=True)
+    (lockstep / "trial-1" / "events.jsonl.gz").write_bytes(b"record")
+    storage = Storage(archive=archive, backup=str(backup), lockstep=lockstep)
+    copy_to_external(storage, str(external))
+    backup_lockstep(storage)
+    # 原来那边删了一份、改了一份：外置硬盘和备份上删掉的那份还在，改了的跟着改。
+    (lockstep / "trial-1" / "events.jsonl.gz").unlink()
+    (archive / "runs" / "a" / "run.json").write_text("second, longer")
+
+    copy_to_external(storage, str(external))
+    backup_lockstep(storage)
+
+    assert (external / "runs" / "a" / "run.json").read_text() == "second, longer"
+    assert (external / "lockstep" / "trial-1" / "events.jsonl.gz").read_bytes() == b"record"
+    assert (backup / "lockstep" / "trial-1" / "events.jsonl.gz").read_bytes() == b"record"
+
+
+def test_a_host_build_with_game_files_beside_it_is_not_kept(tmp_path):
+    build = tmp_path / "build"
+    build.mkdir()
+    (build / "neowmind-host").write_bytes(b"host")
+    (build / "sts2.dll").write_bytes(b"game")
+
+    with pytest.raises(RetentionError, match="游戏文件"):
+        keep_host_build(tmp_path / "out", build / "neowmind-host")
+    assert not (tmp_path / "out").exists()
+
+
+def test_the_same_host_build_is_kept_once(tmp_path):
+    build = tmp_path / "build"
+    build.mkdir()
+    (build / "neowmind-host").write_bytes(b"host")
+    (build / "build-source.txt").write_text("commit abc\ndirty false\n")
+    out = tmp_path / "out"
+
+    first = keep_host_build(out, build / "neowmind-host")
+    again = keep_host_build(out, build / "neowmind-host")
+    (build / "neowmind-host").write_bytes(b"rebuilt host")
+    changed = keep_host_build(out, build / "neowmind-host")
+
+    assert first == again and (first["commit"], first["dirty"]) == ("abc", False)
+    assert changed["digest"] != first["digest"]
+    assert sorted(os.listdir(out / "host-builds")) == sorted({first["directory"].split("/")[1], changed["directory"].split("/")[1]})

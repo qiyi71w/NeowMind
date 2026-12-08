@@ -35,6 +35,7 @@ from neowmind.checkpoint import (
 from neowmind.host_protocol import (
     EXIT_FRAME_CAPACITY,
     FAULT_FRAME_CAPACITY,
+    FORMAT_VERSION,
     GLOBAL_STEP,
     EndReason,
     HostConnection,
@@ -694,7 +695,15 @@ class Sampler:
         self._totals.runs_finished += 1
         self._totals.runs_by_end[reason] = self._totals.runs_by_end.get(reason, 0) + 1
         fields = summary_fields(run.seed, run.ascension, run.index, outcome)
-        fields.update(stream=self.settings.stream, seed_index=run.index, segment=self.settings.segment, slot=host.slot, launch=host.launch)
+        # simulation_steps 是这一局结束、结算之后的累计模拟步：曲线数字按它分窗口。
+        fields.update(
+            stream=self.settings.stream,
+            seed_index=run.index,
+            segment=self.settings.segment,
+            slot=host.slot,
+            launch=host.launch,
+            simulation_steps=self.account.completed,
+        )
         self._summaries.write(json.dumps(fields, sort_keys=True) + "\n")
         self._summaries.flush()
         host.run = None
@@ -1091,6 +1100,7 @@ class Sampler:
             "slot_waits": totals.slot_waits,
             "learner_busy_share": totals.learner_busy / elapsed,
             "learner": _summarize_reports(totals.learner_reports),
+            "host": None if self._hello is None else host_identity(self._hello),
         }
         try:
             self._master.send(("finished", status))
@@ -1108,6 +1118,24 @@ class Sampler:
         for slot in self._slots:
             slot.close(unlink=True)
         self._control_listener.close()
+
+
+def host_identity(hello) -> dict:
+    """第一台宿主握手时报的、各遍的说明要记的那几项：游戏版本和主程序集哈希、读的哪种语言、玩家档案、协议格式版本。"""
+    return {
+        "format_version": FORMAT_VERSION,
+        "game_version": hello.game_version,
+        "steam_build_id": hello.steam_build_id,
+        "main_assembly_sha256": hello.main_assembly_sha256.hex(),
+        "language": hello.language,
+        "profile_name": hello.profile_name,
+        "profile_progress_sha256": hello.profile_progress_sha256.hex(),
+        "profile_manifest_sha256": hello.profile_manifest_sha256.hex(),
+        "vocabulary_sha256": hello.vocabulary_sha256.hex(),
+        "content_table_sha256": hello.content_table_sha256.hex(),
+        "entity_limit": hello.entity_limit,
+        "candidate_limit": hello.candidate_limit,
+    }
 
 
 def _summarize_reports(reports: dict[str, list]) -> dict[str, object]:

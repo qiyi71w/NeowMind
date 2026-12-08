@@ -37,6 +37,8 @@ def command(out: Path, target: int, *extra: str) -> list[str]:
         sys.executable, "-m", "neowmind.train",
         "--host", str(HOST_BINARY), "--out", str(out), "--stream", "real-host-test", "--target-steps", str(target),
         "--hosts", str(HOSTS), "--batch-decisions", str(BATCH),
+        # 测试写的东西不多，放在多半不大的临时目录里：不要留存余量。
+        "--min-free-gb", "0",
         *extra,
     ]  # fmt: skip
 
@@ -321,4 +323,6 @@ def test_a_real_step_left_in_flight_sends_training_back_to_the_last_checkpoint(t
     assert min(summary["seed_index"] for summary in summaries) == state["training_seed_count"]
     (entry,) = lines(out / "interruptions.jsonl")
     assert (entry["segment"], entry["result"], entry["resumed_from"]) == (1, "ambiguous_step", path.name)
-    assert entry["lost_simulation_steps"] == broken["simulation_steps"] - state["simulation_steps"]
+    # 丢掉的步数还算上中止时别的宿主已经落账、还没回报的完成步（只在账本里）。
+    booked = sum(read_ledger(path).completed for path in (out / "segment-0001" / "ledgers").iterdir())
+    assert entry["lost_simulation_steps"] == max(broken["simulation_steps"], booked) - state["simulation_steps"]

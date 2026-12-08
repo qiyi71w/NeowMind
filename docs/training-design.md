@@ -1,10 +1,10 @@
 # 训练程序的设计
 
-训练程序是 Python 和 PyTorch 写的，跑在 WSL 里，推理和学习都在本机显卡上做。本文写训练程序一侧怎么从宿主发来的帧算出网络的输入、网络长什么样、学习端怎么用一批网络决策更新权重，一条命令起的几个进程怎么并行训练、怎么按模拟步计数和停下，以及检查点里存什么、怎么接着训。帧里每个字段的含义见 [`host-design.md`](host-design.md) 的"帧"一节；用语照 `GLOSSARY.md`，几处取法的理由见 `docs/adr/` 里的 0004、0006、0008、0009、0010、0011、0012、0013、0014、0015、0016。
+训练程序是 Python 和 PyTorch 写的，跑在 WSL 里，推理和学习都在本机显卡上做。本文写训练程序一侧怎么从宿主发来的帧算出网络的输入、网络长什么样、学习端怎么用一批网络决策更新权重，一条命令起的几个进程怎么并行训练、怎么按模拟步计数和停下，检查点里存什么、怎么接着训，以及一遍训练留下什么、归档和备份到哪。帧里每个字段的含义见 [`host-design.md`](host-design.md) 的"帧"一节；用语照 `GLOSSARY.md`，几处取法的理由见 `docs/adr/` 里的 0004、0006、0008、0009、0010、0011、0012、0013、0014、0015、0016。
 
 评测随它的实现补进本文。
 
-源码：`neowmind/network_inputs.py` 是输入，`neowmind/policy_network.py` 是网络、前向和权重文件，`neowmind/advantages.py` 是奖励、优势和价值头的学习目标，`neowmind/learner.py` 是学习端的权重更新；`neowmind/train.py` 是主控，`neowmind/sampler.py` 是采样端，`neowmind/learner_process.py` 是学习端的进程，`neowmind/batch_slots.py` 是批位，`neowmind/step_account.py` 是全局训练计步，`neowmind/training_seeds.py` 是训练种子和进阶，`neowmind/checkpoint.py` 是检查点文件。测试在 `tests/` 下：`test_policy_network.py`、`test_advantages.py`、`test_learner.py`、`test_step_account.py`、`test_checkpoint.py` 在测试进程里直接调这些模块，不起训练程序的进程（`test_policy_network.py` 另有一项从真的宿主取帧）；`test_sampler.py` 只起采样端，测试自己当主控、学习端和各台宿主，一条消息一条消息地走；`test_train.py` 起整套进程、宿主用假的（`tests/fake_host.py`）；`test_real_host_step_accounting.py`、`test_real_host_training.py`、`test_action_representation.py` 对着真的宿主，要有构建好的宿主和固定版本副本。
+源码：`neowmind/network_inputs.py` 是输入，`neowmind/policy_network.py` 是网络、前向和权重文件，`neowmind/advantages.py` 是奖励、优势和价值头的学习目标，`neowmind/learner.py` 是学习端的权重更新；`neowmind/train.py` 是主控，`neowmind/sampler.py` 是采样端，`neowmind/learner_process.py` 是学习端的进程，`neowmind/batch_slots.py` 是批位，`neowmind/step_account.py` 是全局训练计步，`neowmind/training_seeds.py` 是训练种子和进阶，`neowmind/checkpoint.py` 是检查点文件，`neowmind/retention.py` 是各遍的说明、曲线数字、归档和备份，`neowmind/files.py` 是整份替换文件的写法。测试在 `tests/` 下：`test_policy_network.py`、`test_advantages.py`、`test_learner.py`、`test_step_account.py`、`test_checkpoint.py`、`test_retention.py` 在测试进程里直接调这些模块，不起训练程序的进程（`test_policy_network.py` 另有一项从真的宿主取帧）；`test_sampler.py` 只起采样端，测试自己当主控、学习端和各台宿主，一条消息一条消息地走；`test_train.py` 起整套进程、宿主用假的（`tests/fake_host.py`）；`test_real_host_step_accounting.py`、`test_real_host_training.py`、`test_action_representation.py` 对着真的宿主，要有构建好的宿主和固定版本副本。测试起的训练程序不读本机设的存放位置（见"留存和归档"），要用的测试自己给临时目录。
 
 ## 输入
 
@@ -434,7 +434,7 @@ uv run python -m neowmind.train --host <宿主的可执行文件> --out <目录>
 - 第 n 个训练种子：SHA-256(`neowmind/training-seed/v1` ‖ 换行 ‖ 流名 ‖ 换行 ‖ n 的十进制写法) 的前 12 个字节，每个字节对 34 取余，映到游戏的种子字母表 `0123456789ABCDEFGHJKLMNPQRSTUVWXYZ`（不含 `I` 和 `O`）。
 - 一个种子打哪个进阶：SHA-256(`neowmind/training-ascension/v1` ‖ 换行 ‖ 种子) 的前 8 个字节按大端读成整数，小于 2⁶⁴ 的 5% 时打进阶 0，否则打进阶 10。
 
-文本都按 UTF-8 编码；流名不能为空、不能带换行。宿主空出来就领下一个计数，计数同时是这一局的局编号。崩溃的局、停下时没打完的局用掉的计数不回收。
+文本都按 UTF-8 编码；流名不能为空、不能带换行。流名还是存档和备份里的一层目录名，训练程序只收能当一层目录名的：不是 `.`、`..`，不带 `/`、`\`、`:`、`*`、`?`、`"`、`<`、`>`、`|`，不然启动时拒绝。宿主空出来就领下一个计数，计数同时是这一局的局编号。崩溃的局、停下时没打完的局用掉的计数不回收。
 
 一遍训练里另外几处随机数的起点同样由流名定，各用一条固定串，见"检查点"的"随机数从哪起"。
 
@@ -528,15 +528,15 @@ uv run python -m neowmind.train --host <宿主的可执行文件> --out <目录>
 - 训练种子的计数回到检查点里的数，之后发过的训练种子会再发一次。作废的那一段留下的每局摘要和对局记录里，会有流名和计数都相同的局；每局摘要带训练段序号，靠它分开。
 - 单台宿主崩溃、凭账本结清了的不是意外中断：它完成的模拟步留在累计模拟步里，进之后的检查点（见"宿主退出和重启"）。
 
-中断记在 `<输出目录>/interruptions.jsonl` 里，每次一行，由下一次启动时的主控写：
+中断记在 `<输出目录>/interruptions.jsonl` 里，每个意外中断的训练段一行，由之后的一次启动补记：启动时把所有还没记过的、意外中断的训练段都记上（不只看最后一个），先记下，再建新的训练段；已经记过的训练段不再记。所以接着训的那次启动不论在哪一刻又被杀，再启动后每次中断仍然恰好一行。这个文件和训练段的记录都整份替换着写（先写临时文件、落盘、再改名），写到一半被杀不会留下半行或半份 JSON。
 
 | 键 | 内容 |
 |---|---|
 | `segment`、`result` | 中断的是哪个训练段，它怎么收的场；没有留下收场的记录时 `result` 是空的 |
-| `detected_at` | 发现它的时刻（下一次启动），UTC |
-| `resumed_from` | 回到了哪份检查点；从零起是空的 |
+| `detected_at` | 记下它的时刻（之后的那次启动），UTC |
+| `resumed_from`、`resumed_simulation_steps` | 回到了哪份检查点和它的累计模拟步；从零起是空的和 0 |
 | `lost_seconds` | 丢掉的时长，墙钟秒：从回到的那份检查点写下的时刻（它比那个训练段开始得早、或者没有检查点时，从那个训练段开始的时刻）到那个训练段的记录、每批的统计、每局摘要、计步账本和日志里最后一次改动 |
-| `lost_simulation_steps` | 随之作废的、确认完成了的模拟步：那个训练段收场时记的累计模拟步减检查点里的；没有收场的记录时按各台宿主的计步账本合计。没法认定的在途动作不算 |
+| `lost_simulation_steps` | 随之作废的、确认完成了的模拟步：那个训练段起点的累计模拟步加各台宿主计步账本里完成的步，和它收场时记的累计模拟步，取大的，再减检查点里的。取大的是因为中止时别的宿主已经落账、还没回报的完成步只在账本里。没法认定的在途动作不算 |
 
 中断次数就是这个文件的行数。
 
@@ -572,6 +572,12 @@ uv run python -m neowmind.train --host <宿主的可执行文件> --out <目录>
 | `segment-<四位序号>/` | 一个训练段的东西，见下。序号从 1 起，每次启动加 1 |
 | `checkpoints/` | 这一遍的检查点，见"检查点" |
 | `interruptions.jsonl` | 意外中断的记录，见"意外中断"；没中断过就没有这个文件 |
+| `run.json` | 这一遍的说明，见下 |
+| `curves.jsonl` | 训练局的曲线数字，见下 |
+| `annotations.json` | 作者给的几项：用途、是否作废及原因、作者的判断；没给过就没有，见"留存和归档" |
+| `host-builds/<十六位>/` | 每个训练段开始时存的宿主构建：宿主可执行文件所在的整个目录，按内容的 SHA-256 的前 16 位命名，同一份构建只存一次。构建里有游戏程序集或资源包时拒绝启动 |
+| `archive.json` | 归档的状态：检查点的索引、拷到另一块盘的文件和打的包、备份里末尾的那一份，见"留存和归档" |
+| `evaluations/` | 评测的东西，见"留存和归档"的"评测的数据" |
 
 一个训练段的目录里：
 
@@ -584,8 +590,11 @@ uv run python -m neowmind.train --host <宿主的可执行文件> --out <目录>
 | `ledgers/` | 每台宿主每次启动的计步账本 |
 | `weights.pt`、`averaged_weights.pt` | 正常停下时的原始权重和滑动平均权重 |
 | `logs/` | 各进程的标准输出和标准错误 |
+| `curve.json` | 这个训练段的曲线计数：训练段收完账、归档清走每局摘要之前算好留下，见"曲线数字" |
 
-每局摘要的字段照 [`host-design.md`](host-design.md) 的"谁写盘"，另加流名 `stream`、训练种子的计数 `seed_index`、训练段序号 `segment`，以及这一局是哪个位置的第几次启动打的（`slot`、`launch`）。
+训练段的目录连同开头的记录一起出现：主控先在 `segment-<序号>.partial` 下建好子目录、写下开头的记录，再改成正式的名字。建到一半被杀只留下临时目录，下次启动时删掉；正式名字下的训练段都有记录。
+
+每局摘要的字段照 [`host-design.md`](host-design.md) 的"谁写盘"，另加流名 `stream`、训练种子的计数 `seed_index`、训练段序号 `segment`，这一局是哪个位置的第几次启动打的（`slot`、`launch`），以及这一局结束、结算之后的累计模拟步 `simulation_steps`。
 
 `batches.jsonl` 的每一行：
 
@@ -600,13 +609,17 @@ uv run python -m neowmind.train --host <宿主的可执行文件> --out <目录>
 | `learner_seconds` | 学习端学这一批用的时间 |
 | `learner` | 学习端这一批记的量，见"学习端每批记的量" |
 
-`segment.json`。主控一建好训练段的目录就先写下开头的几项（`result` 是空的），收场时补全；没有收场的训练段留下的就是开头那一份。
+`segment.json`。训练段的目录一出现就有开头的几项（`result` 是空的），收场时补全；没有收场的训练段留下的就是开头那一份。每次都整份替换着写。
 
 | 键 | 内容 |
 |---|---|
-| `result`、`detail` | 怎么收的场：`target_reached` 走到了目标，`stopped` 收到了停下的命令，`ambiguous_step` 留下了没法认定的在途动作，`format_capacity` 有宿主报格式容量不足，`checkpoint_refused` 要接着训的检查点和这次握手的内容或配置对不上，`error` 出错；后四种带说明 |
+| `result`、`detail` | 怎么收的场：`target_reached` 走到了目标，`stopped` 收到了停下的命令或者训练目录所在的盘到了留存余量，`ambiguous_step` 留下了没法认定的在途动作，`format_capacity` 有宿主报格式容量不足，`checkpoint_refused` 要接着训的检查点和这次握手的内容或配置对不上，`error` 出错；后四种带说明 |
+| `stop_reason` | 因为训练目录所在的盘到了留存余量而停下时的说明，别的情形是空的 |
 | `stream`、`segment`、`target_steps` | 流名、训练段序号、目标 |
-| `started_at`、`formal`、`commit`、`commit_dirty` | 主控建这个训练段的时刻（Unix 秒）；是不是正式训练；启动用的 commit，工作区有没有没提交的改动 |
+| `started_at`、`ended_at`、`formal`、`commit`、`commit_dirty` | 主控建这个训练段的时刻和写下收场记录的时刻（Unix 秒）；是不是正式训练；启动用的 commit，工作区有没有没提交的改动 |
+| `software`、`hardware` | torch、triton 的版本，显卡驱动的版本；CPU 和显卡的型号名 |
+| `host_build` | 这个训练段存的宿主构建：`directory`（相对输出目录）、内容的 `digest`、构建时的 `commit` 和 `dirty` |
+| `host` | 第一台宿主握手时报的：协议格式版本、游戏版本和 Steam 构建号、主程序集的哈希、读的哪种语言、玩家档案的名字和两个哈希、词表和内容表的哈希、帧的两个上限；没有宿主握过手是空的 |
 | `started_from` | 从哪份检查点起，从零起是空的：文件名 `checkpoint`，是不是分出来的 `fork`，那份检查点的流名、序号、种类、累计模拟步、训练种子的计数、累计训练时间 |
 | `forked_from` | 这条运行是从哪份检查点分出来的；不是分出来的是空的 |
 | `settings_changed` | 试跑里，定数清单各数和取法各数和检查点里记下的不一样的那些：键到 [检查点里的, 这次的] |
@@ -625,5 +638,89 @@ uv run python -m neowmind.train --host <宿主的可执行文件> --out <目录>
 | `learner_busy_share` | 学习端在学的时间占比 |
 | `learner` | 学习端每批记的量按训练段汇总：各批的平均，`value_losses` 逐项平均；`gradient_norm_max` 取各批里最大的，`skipped_steps` 取合计；每 100 批才记一次的两项不汇总 |
 | `machine` | 主控每 10 秒读一次的机器状态，给出平均和最大：CPU 频率 `cpu_mhz`，显卡温度 `gpu_temperature_c`、功率 `gpu_power_w`、利用率 `gpu_utilization_percent`。读不到的项不出现 |
-| `settings` | 采样端和学习端这一次用的设置 |
+| `settings` | 采样端和学习端这一次用的设置；训练段一开始就写下 |
 | `hosts`、`host_launches`、`host_exit_codes` | 宿主数，各位置启动次数的合计，各位置的宿主自己退出时的退出码（按先后；收场时由主控结束的不记，没有退出过的位置不出现） |
+
+### 各遍的说明
+
+`run.json` 在每个训练段开始和收场时、每次归档和记下作者给的几项时整份重写。它从生成时就按公开文件写：程序写的部分里，本机的绝对路径换成 `<out>`、`<repo>`、`<tmp>`、`$HOME`，别的本机绝对路径换成 `<path>`；作者写的几段原样写进去，写下时就不收本机路径（见"作者给的几项"）；机器只记硬件型号。本机绝对路径指 UNC 路径、Windows 盘符路径、两层以上的 POSIX 路径；紧跟在文字后面、中间没有空格的只认 `/mnt`、`/home`、`/tmp` 这类常见根目录开头的；URL 里的不算，`file:` 开头的不当 URL。
+
+| 键 | 内容 |
+|---|---|
+| `format` | 说明的格式版本，现在是 1 |
+| `stream`、`formal`、`method`、`network_size` | 流名；是不是正式训练（第一个训练段的）；组别和网络档位（最后一个训练段的设置） |
+| `purpose`、`void`、`notes` | 作者给的用途；作废的原因和时刻，没作废是空的；作者的判断（例如中途换了代码算不算作废、为什么），各带时刻 |
+| `forked_from` | 分出来的运行是从哪份检查点分出的；不是分出来的是空的 |
+| `latest_checkpoint` | 最新的一份检查点：文件名、累计模拟步、累计训练时间 |
+| `segments` | 每个训练段一项，取自它的记录：怎么收的场和说明、停下的原因、起止时刻（UTC）、commit 和有没有没提交的改动、从哪份检查点起、累计模拟步和这一段走的、累计训练时间、下一个训练种子的计数、宿主报的那几项（含读的哪种语言和玩家档案）、宿主构建、硬件型号、软件版本、采样端和学习端的全部设置、试跑里和检查点不一样的定数 |
+| `interruptions` | 中断次数 `count`，丢掉的时长合计 `lost_seconds`，丢掉的模拟步合计 `lost_simulation_steps`，和意外中断记录的每一行 `entries` |
+| `milestone_checkpoints` | 每个里程碑检查点的文件名、累计模拟步、累计训练时间 |
+
+### 曲线数字
+
+`curves.jsonl` 写在本地，不用云服务。每 100 万累计模拟步一行（`scope` 是 `window`，`simulation_steps_from` 到 `simulation_steps_to`，左开右闭），最后一行是整遍（`scope` 是 `run`）。一局按它每局摘要里的 `simulation_steps` 归窗口，每行分 `all`、`ascension_0`、`ascension_10` 三组（这一行里没有局的组不出现），每组：
+
+| 键 | 内容 |
+|---|---|
+| `runs` | 打完的训练局数 |
+| `win_rate`、`mean_total_floor` | 通关的占比；平均到达的层数（整局的层数） |
+| `second_act_share`、`third_act_share`、`final_boss_share`、`step_limit_share` | 进第二幕、进第三幕、打到最终 Boss、触顶的占比 |
+| `act_one_finished_runs`、`act_one_elites_fought_mean`、`act_one_no_elite_share` | 走完第一幕（进了第二幕）的局数；这些局平均打了几场第一幕的精英（含事件里的精英战）；其中一场都没打的占比 |
+
+分母是 0 的项是空的。只算收完账的训练段（正常收场的，和意外中断已经记下的）：没收场的那一段还不知道要回到哪份检查点，等下次启动记下它的中断再算。意外中断的训练段里，`simulation_steps` 大于回到的那份检查点的局随那一段作废，不计：同样的计数之后会再打一遍。没有 `simulation_steps` 的旧每局摘要不计。训练段收完账后，归档先把它的计数写进 `curve.json`，之后合计时用它，不再读已经从训练目录清走的每局摘要。
+
+## 留存和归档
+
+训练写在 WSL 里。每个训练段收场后，主控把整个输出目录归档到本机另一块盘作完整存档，训练目录里只留续训和接着评要用的；小而补不回来的部分放一份到备份目录（Google Drive）；对拍记录由留存的命令另放一份；外置硬盘接上时手动整个拷过去。放在哪由本机的环境变量定，代码和仓库里都不写：
+
+| 环境变量 | 是什么 |
+|---|---|
+| `NEOWMIND_ARCHIVE_DIR` | 另一块盘上放完整存档的目录，要是 WSL 里看得到的路径 |
+| `NEOWMIND_BACKUP_DIR` | 放备份的目录。是 Windows 路径（`X:\...`，例如 Google Drive 桌面版那个盘下的一个目录）时经 Windows 一侧的 `robocopy.exe` 写，由 Google Drive 桌面版同步上去，WSL 里不存任何凭据；也可以是 WSL 里挂上的路径 |
+| `NEOWMIND_LOCKSTEP_DIR` | 对拍记录和比对结果的目录 |
+| `NEOWMIND_WORKING_DISKS` | 另外几处限制训练目录可用空间的路径，用 `:` 隔开，例如 WSL 的虚拟磁盘文件所在的那个 Windows 盘 |
+
+没设 `NEOWMIND_ARCHIVE_DIR` 时不归档，训练目录里什么都不清，只重写说明和曲线数字；没设备份目录时不放备份。
+
+### 归档
+
+每个训练段收场后主控做一次。接着训的启动先补记意外中断，再把之前没归档完的训练段归档（被杀的训练段没有收场，在这时归档）；这次归档做不成就拒绝启动。评测写完结果之后也要做一次：`uv run python -m neowmind.retention archive --out <输出目录>`。一次归档：
+
+1. 新的检查点各读一次（顺带核对校验码），记进 `archive.json` 的索引；收完账的训练段（正常收场的，和意外中断已经记下的）算好 `curve.json`；重写曲线数字和说明。
+2. 训练目录里新的和改过的文件拷到 `<另一块盘>/runs/<流名>/` 下同样的位置。一个文件一局的目录（`records/`、`states/`、`decisions/`、`ledgers/`、`logs/`）和 `host-builds/` 下的每份构建各打成一个 zstd 压缩的 tar（`records.tar.zst` 等）：往另一块盘逐个拷小文件每个要几十毫秒，对局记录压缩后约为原来的 1/3.5。`archive.json` 按文件清单（相对路径、大小、修改时刻）记下每个目录打在哪个包里；清单变了（又多了东西，或者清掉之后又写了一组），或者那个包不在另一块盘上了，就另打一个带序号的（`records.2.tar.zst`）。拷过去的每个文件和包先落盘再改成正式的名字，读回来按 SHA-256 核对，再把它们所在的目录和往上的每一层同步一次（这次才建的存档的根也落了盘）。拷之前先比这次要拷的总量和那块盘的余量（另留 1 GiB），放不下时一样都不拷、什么都不清。另一块盘上同一个流名已有别的一遍时拒绝；存档的目录和训练目录是同一处或者套在一起时拒绝。
+3. 存档里的续训检查点也只留训练目录里还有的那几份。
+4. 设了备份目录就放一份，见"备份"。没放成只在 `archive.json` 里记下，下次归档再放，不影响下一步。
+5. 清训练目录：收完账的训练段只留 `segment.json` 和 `curve.json`；除最新的一份以外的里程碑检查点；`evaluations/` 下一个文件一局的那几种目录。只清已经核对过、之后没再变过的：单个的文件比大小和修改时刻，打包的目录比文件清单，并且那个包还在另一块盘上。续训检查点、评测检查点、评测结果、宿主构建、说明和曲线数字不动。
+
+不在中途自动少留，也不把检查点降成只留权重。
+
+### 备份
+
+`<备份目录>/runs/<流名>/` 下放：`run.json`、`interruptions.jsonl`、`curves.jsonl`、`annotations.json`；每个训练段的 `segment.json`、`summaries.jsonl`、`batches.jsonl`、`curve.json`；`evaluations/` 下除了打的包以外的文件（评测结果）；累计训练时间每过 24 小时之后的第一个里程碑检查点，和最新的一份检查点（末尾）。末尾的那一份换了新的时，上一份不是每 24 小时的那种就从备份里删掉；别的只加和更新，不删。
+
+`<备份目录>/lockstep/` 下放对拍记录目录的全部内容，只加和更新，不删；由留存的命令做：`uv run python -m neowmind.retention archive --out <输出目录>` 顺带做，也可以单独执行 `uv run python -m neowmind.retention lockstep`。训练和评测程序不读对拍记录的目录：训练段收场和启动时主控做的归档不碰它。固定版本的游戏副本不放进备份。
+
+### 外置硬盘
+
+外置硬盘接上时手动执行 `uv run python -m neowmind.retention external <外置硬盘上的目录>`：另一块盘上的完整存档整个拷过去，对拍记录拷到它下面的 `lockstep/`。目录是 Windows 路径时经 `robocopy.exe` 拷。只加和更新，不删。外置硬盘不是任何启动条件。
+
+### 评测的数据
+
+评测留下的东西写在 `<输出目录>/evaluations/` 下：每局结果等小文件直接放，对局记录、房间末的状态摘要、每一步的决策细节放在名为 `records/`、`states/`、`decisions/` 的子目录里。归档照上面的规矩处理：小文件拷到另一块盘、放进备份；这几种子目录打包拷到另一块盘，核对后从训练目录清掉。
+
+### 留存余量和盘占用的估算
+
+训练目录所在的盘和 `NEOWMIND_WORKING_DISKS` 列的几处里，剩得最少的那个不到留存余量（`--min-free-gb`，默认 10 GiB）时拒绝启动；训练当中到了（主控每 10 秒看一次）就照常停下，训练段的记录里写明 `stop_reason`，由作者决定减什么。
+
+`uv run python -m neowmind.retention estimate --rate <模拟步/秒> --network <档位> --target-steps <目标>` 估这一遍要占多少盘：`archive_bytes` 是另一块盘上的完整存档，`backup_bytes` 是备份，`working_bytes` 是训练目录里同时要有的（一个训练段最长跑 `--segment-hours` 小时，默认 8）。设了的几处余量不够时列在 `shortfalls` 里，退出码 1。备份目录的真实配额从这里看不到，不比。估算用的数：
+
+| 量 | 取值 | 来源 |
+|---|---|---|
+| 对局记录、房间末的状态摘要、每局摘要 | 每模拟步 134、9、16 字节；存档里前两样打成 zstd 包后小到 1/3.5 和 1/2.6 | 实测：128×4、刚初始化的权重在真宿主上打的 15.6 万模拟步。对局记录是每局约 800 字节加每步约 116 字节，局变长摊到每步的降不了多少；每局摘要摊到每步会少很多，偏大 |
+| 一份检查点 | 128×4 是 24.2 MB，192×4 是 49.2 MB | 128×4 实测；192×4 按参数个数（每个参数 16 字节）推算 |
+| 评测局 | 每局 1,000 步；每步另有决策细节 1,056 字节（按候选动作的上限算） | 推算，偏大；评测模式实测后改 |
+| 评测点 | 累计模拟步每 5,000 万一个，加终点；每个 1,000 局；另读的池按 `--end-pool-seeds` 的两倍计，它是这一段里另读的池的种子数合计（最终那一遍 5 亿到 10 亿这一段要连 7.5 亿步那次一起算：8,000） | 评测点的规矩 |
+
+### 作者给的几项
+
+`uv run python -m neowmind.retention annotate --out <输出目录> [--purpose <用途>] [--void <原因>] [--note <判断>]` 写进 `annotations.json`，并重写训练目录里的说明。这几段原样进公开的说明，不改写：里面有本机绝对路径（见"各遍的说明"）时拒绝，什么都不写，列出是哪几段，改成相对路径或 `$HOME`、`<repo>` 这类占位符再写。存档和备份里的那份下次归档时跟着更新；要马上更新（例如标了作废的一遍已经不会再训），接着执行 `uv run python -m neowmind.retention archive --out <输出目录>`。

@@ -7,19 +7,18 @@ docs/training-design.md 的"检查点"一节；改这里要同时改那里。
 from __future__ import annotations
 
 import io
-import os
 import re
-import time
 import zipfile
 from pathlib import Path
 
 import torch
 
+from neowmind.files import PARTIAL_SUFFIX, write_atomically
+
 CHECKPOINT_FORMAT = 1
 KIND_RESUME = "resume"  # 续训检查点：只留最近 RESUME_KEPT 份
 KIND_MILESTONE = "milestone"  # 里程碑检查点：不删
 RESUME_KEPT = 3
-_PARTIAL_SUFFIX = ".tmp"
 _NAME = re.compile(r"checkpoint-(\d{6})-([a-z]+)\.pt")
 
 
@@ -43,23 +42,7 @@ def write_checkpoint(directory: Path, name: str, payload: dict, *, pause: float 
     """
     buffer = io.BytesIO()
     torch.save({"format": CHECKPOINT_FORMAT, **payload}, buffer)
-    data = buffer.getbuffer()
-    partial = directory / (name + _PARTIAL_SUFFIX)
-    with open(partial, "wb") as file:
-        half = len(data) // 2
-        file.write(data[:half])
-        file.flush()
-        if pause:
-            time.sleep(pause)
-        file.write(data[half:])
-        file.flush()
-        os.fsync(file.fileno())
-    os.replace(partial, directory / name)
-    handle = os.open(directory, os.O_RDONLY)
-    try:
-        os.fsync(handle)
-    finally:
-        os.close(handle)
+    write_atomically(directory / name, buffer.getbuffer(), pause=pause)
 
 
 def read_checkpoint(path: Path) -> dict:
@@ -100,7 +83,7 @@ def clear_partial(directory: Path) -> None:
     """去掉上一次写到一半留下的临时文件。只认检查点名字加临时后缀的，目录里别的文件不动。"""
     if directory.is_dir():
         for path in directory.iterdir():
-            if path.name.endswith(_PARTIAL_SUFFIX) and _NAME.fullmatch(path.name.removesuffix(_PARTIAL_SUFFIX)):
+            if path.name.endswith(PARTIAL_SUFFIX) and _NAME.fullmatch(path.name.removesuffix(PARTIAL_SUFFIX)):
                 path.unlink()
 
 
