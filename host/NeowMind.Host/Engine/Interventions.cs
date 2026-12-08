@@ -35,10 +35,13 @@ internal static class Interventions
 
     public static IReadOnlyList<string> Applied => AppliedList;
 
-    /// <summary>游戏自己记的错误条数。大于 0 说明有异常被游戏吞掉了，宿主据此停下。</summary>
+    /// <summary>游戏自己记的错误条数。大于 0 说明有异常被游戏吞掉了，宿主据此停下。认作无害的那一种不算在里面。</summary>
     public static int GameErrors { get; private set; }
 
     public static string? FirstGameError { get; private set; }
+
+    /// <summary>游戏记的、宿主认作无害的错误日志条数，见 <see cref="IsUnpoppedChoiceModel" />。</summary>
+    public static int ToleratedGameErrors { get; private set; }
 
     /// <summary>把游戏的普通日志也写到标准错误。</summary>
     public static bool Verbose { get; set; }
@@ -203,14 +206,31 @@ internal static class Interventions
     {
         if (logLevel >= LogLevel.Error)
         {
-            GameErrors++;
-            FirstGameError ??= text;
+            if (IsUnpoppedChoiceModel(text))
+            {
+                ToleratedGameErrors++;
+            }
+            else
+            {
+                GameErrors++;
+                FirstGameError ??= text;
+            }
         }
         if (Verbose || logLevel >= LogLevel.Warn)
         {
             Console.Error.WriteLine($"[game {logLevel}] {text}");
         }
         return false;
+    }
+
+    /// <summary>
+    /// <c>PlayerChoiceContext.PopModel</c> 记的那一条：要弹的模型不在栈顶。<c>CardModel.OnPlayWrapper</c> 进来把牌压栈，
+    /// 牌的主人死了或战斗没了就提前返回、不弹；这张牌要是钩子里自动打出的（Hellraiser 抽到打击），钩子回来弹自己时就记这一条。
+    /// 这个栈只供联机界面显示别的玩家因哪个模型在做选择，规则不读它；记这一条时没有异常被吞掉。
+    /// </summary>
+    private static bool IsUnpoppedChoiceModel(string text)
+    {
+        return text.StartsWith("Tried to pop model ", StringComparison.Ordinal) && text.Contains(" from stack of player choice context ", StringComparison.Ordinal);
     }
 
     private static bool ListPackFiles(string __0, ref IEnumerable<string> __result)

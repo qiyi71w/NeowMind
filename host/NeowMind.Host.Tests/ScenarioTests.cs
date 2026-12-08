@@ -105,6 +105,22 @@ public class ScenarioTests
     }
 
     [Fact]
+    public void 钩子里自动打出的牌打到一半玩家死了_游戏为没弹的选择栈记的那条错误不算故障_这一局以死亡结束()
+    {
+        JsonObject facts = Check("autoplay-owner-dies");
+
+        foreach ((string label, string chosen) in ((string, string)[])[("turn_start", "end_turn"), ("card_draw", "play CARD.BATTLE_TRANCE")])
+        {
+            JsonObject run = facts[label]!.AsObject();
+            Assert.StartsWith(chosen, run["chosen"]!.GetValue<string>());
+            Assert.Equal(1, Int(run["tolerated_errors_logged"]));
+            Assert.Equal(0, Int(run["errors_logged"]));
+            Assert.Equal("death", run["end_reason"]!.GetValue<string>());
+            Assert.Equal(0, Int(run["hp"]));
+        }
+    }
+
+    [Fact]
     public void 宝箱先开箱再拿一件遗物或者跳过_之后去地图_额度用完时箱子不开()
     {
         JsonObject facts = Check("treasure");
