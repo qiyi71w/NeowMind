@@ -748,6 +748,8 @@ uv run python -m neowmind.evaluate --host <宿主的可执行文件> --checkpoin
 
 没设 `NEOWMIND_ARCHIVE_DIR` 时不归档，训练目录里什么都不清，只重写说明和曲线数字；没设备份目录时不放备份。
 
+正式训练在 Colab 的运行时上跑时，存档的目录设在运行时上，由一台常开的服务器拉走、转存到 Google Drive：Drive 上放的就是完整存档，不另放备份。见 [`colab-runs.md`](colab-runs.md)。
+
 ### 归档
 
 每个训练段收场后主控做一次。接着训的启动先补记意外中断，再把之前没归档完的训练段归档（被杀的训练段没有收场，在这时归档）；这次归档做不成就拒绝启动。评测写完结果之后也要做一次：`uv run python -m neowmind.retention archive --out <输出目录>`。一次归档：
