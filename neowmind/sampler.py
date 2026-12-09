@@ -306,7 +306,7 @@ class _Totals:
     pairs_tied: int = 0
     pairs_voided: int = 0
     pairs_without_preference: int = 0
-    # 预查：实际带的 τ（0 是不带）→ [打完的局数, 到达层数合计, 打完的镜像对数, 其中整局回报相等的]。
+    # 预查：实际带的 τ（0 是不带）→ [打完的局数, 到达层数合计, 交给学习端的镜像对数, 其中整局回报相等的]。
     tiers: dict[float, list[int]] = field(default_factory=dict)
 
 
@@ -928,21 +928,14 @@ class Sampler:
         pair.returns[0 if run.positive else 1] = run.returns
         if None in pair.returns or pair.voided:
             return
-        totals = self._totals
         if pair.direction is None:
-            totals.pairs_without_preference += 1
+            self._totals.pairs_without_preference += 1
             return
         positive, negative = pair.returns
         outcome = (positive.units > negative.units) - (positive.units < negative.units)
         self._extras[self._filling].pairs.append(
             FinishedPair(pair.key, pair.seed_index, pair.perturbation, tuple(pair.direction.tolist()), outcome, (positive.value, negative.value))
         )
-        totals.pairs_finished += 1
-        totals.pairs_tied += outcome == 0
-        if self.candidate.probe == PROBE_PRE_CHECK:
-            tier = totals.tiers.setdefault(pair.perturbation, [0, 0, 0, 0])
-            tier[2] += 1
-            tier[3] += outcome == 0
 
     # ---- 前向和批位 ----
 
@@ -1087,11 +1080,18 @@ class Sampler:
             "slot_wait_share": window.slot_wait / elapsed,
         }
         if self.settings.method != METHOD_CONTROL:
-            # 偏好表和打完的镜像对随交批的消息走，不进批位。
+            # 偏好表和打完的镜像对随交批的消息走，不进批位。训练段汇总的镜像对数只算交出去的批里的。
+            tied = sum(pair.outcome == 0 for pair in extras.pairs)
             batch.update(preferences=extras.table(), pairs=tuple(extras.pairs))
-            self._seal_windows[self._sealed].update(
-                rows=slot.count, pairs=len(extras.pairs), tied_pairs=sum(pair.outcome == 0 for pair in extras.pairs)
-            )
+            self._seal_windows[self._sealed].update(rows=slot.count, pairs=len(extras.pairs), tied_pairs=tied)
+            totals = self._totals
+            totals.pairs_finished += len(extras.pairs)
+            totals.pairs_tied += tied
+            if self.candidate.probe == PROBE_PRE_CHECK:
+                for pair in extras.pairs:
+                    tier = totals.tiers.setdefault(pair.perturbation, [0, 0, 0, 0])
+                    tier[2] += 1
+                    tier[3] += pair.outcome == 0
         self._sealed_window = window
         self._window = _Window(now)
         self._sealed += 1
@@ -1434,8 +1434,9 @@ class Sampler:
         raise _Finished(status)
 
     def _candidate_status(self) -> dict:
-        """候选做法按训练段汇总的量：打完的镜像对数、其中整局回报相等的、作废的、第一局开局时还没有折算量的，收场时的
-        r；预查另有各档实际带的 τ 上打完的局数、平均到达层数、打完的镜像对数和整局回报相等的对占比（0 是不带偏好的局）。"""
+        """候选做法按训练段汇总的量：交给学习端的镜像对数、其中整局回报相等的、作废的、第一局开局时还没有折算量的，
+        收场时的 r；预查另有各档实际带的 τ 上打完的局数、平均到达层数、交给学习端的镜像对数和整局回报相等的对占比
+        （0 是不带偏好的局）。"""
         totals = self._totals
         status: dict[str, object] = {
             "probe": self.candidate.probe,

@@ -812,6 +812,12 @@ def test_a_preferred_run_plays_mirror_pairs_takes_the_pair_step_voids_a_crashed_
     assert stepped and all(report["preference_length"] > 0 and report["pair_step_ratio"] > 0 for report in stepped)
     weights = [report["pair_weight"] for report in reports]
     assert weights[0] == 0.002 and len(set(weights)) == 2 and weights[-1] != 0.002
+    # 训练段汇总的镜像对数只算交给学习端的批里的：停下时丢掉的那一批里落下的对不算。
+    batches = lines(out / "segment-0001" / "batches.jsonl")
+    assert (candidate["pairs_finished"], candidate["pairs_tied"]) == (
+        sum(batch["pairs"] for batch in batches),
+        sum(batch["tied_pairs"] for batch in batches),
+    )
 
     path, saved = latest(out)
     state = saved["state"]
