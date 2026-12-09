@@ -507,6 +507,15 @@ def test_a_point_with_only_some_groups_done_is_checked_like_a_finished_one(tmp_p
     assert message in capsys.readouterr().err
 
 
+def test_game_counts_are_missing_not_zero_while_no_pool_and_ascension_of_the_reported_points_is_finished(tmp_path, capsys):
+    # 5,000 万步的开发池点评完了（第 2 项有比值），第一个封存池点只评完 1 组。
+    run = write_run(tmp_path, "final-1", "final", "control", {50_000_000: {}, FIVE: sealed(1200)}, options={FIVE: {"groups_done": 1, "overflow": 3}})
+    code, result, _ = generate(tmp_path, [run])
+    assert (code, result) == (1, None)
+    err = capsys.readouterr().err
+    assert "第 6 项" in err and "第 7 项" in err
+
+
 @pytest.mark.parametrize(
     ("case", "item"),
     [

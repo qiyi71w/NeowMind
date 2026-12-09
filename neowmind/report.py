@@ -893,21 +893,23 @@ def notes(runs: list[Run], lockstep_records: list[Path], missing: list[str]) -> 
 
     need(5, "不给敌人当前招式的内部编号、下下招的概率、试走一步的后果", "")
 
+    # 第 6、7 项只数评完了的池和进阶的局；用到的点上还没有评完的池和进阶时是缺读数，不写成 0。
+    counted = [tally for _, point in points for tally in point.tallies.values()]
+    no_counted = "报告用到的评测点上还没有评完的池和进阶"
     total = Tally()
-    for _, point in points:
-        for tally in point.tallies.values():
-            total.add(tally)
+    for tally in counted:
+        total.add(tally)
     crashed = "" if not total.host_crashes else f"；宿主崩溃的 {total.host_crashes:,} 局没有结局消息，不计在内"
-    crystal = None if not points or total.crystal_sphere_encounters is None else f"报告用到的评测局里遇到 Crystal Sphere {total.crystal_sphere_encounters:,} 次{crashed}"
-    need(6, crystal, no_points if not points else "评测局的结局里缺 crystal_sphere_encounters")
+    crystal = None if not counted or total.crystal_sphere_encounters is None else f"报告用到的评测局里遇到 Crystal Sphere {total.crystal_sphere_encounters:,} 次{crashed}"
+    need(6, crystal, no_counted if not counted else "评测局的结局里缺 crystal_sphere_encounters")
     overflow = (
         None
-        if not points or total.overflow_frames is None
+        if not counted or total.overflow_frames is None
         else f"报告用到的评测局共 {total.runs:,} 局：宿主崩溃 {total.host_crashes:,} 局，触到单局步数上限 {total.step_limit_runs:,} 局，都计为输；"
         f"其余 {total.runs - total.host_crashes:,} 局里实体记录或候选动作溢出的帧 {total.overflow_frames:,} 帧（在 {total.overflow_runs:,} 局里）"
         + ("；宿主崩溃的局没有结局消息，溢出帧数不计它" if total.host_crashes else "")
     )
-    need(7, overflow, no_points if not points else "评测局的结局里缺 overflow_frames")
+    need(7, overflow, no_counted if not counted else "评测局的结局里缺 overflow_frames")
 
     lockstep, why = _lockstep_reading(lockstep_records, runs)
     need(8, lockstep, why)
