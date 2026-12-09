@@ -152,7 +152,7 @@ def test_a_publication_killed_before_the_rename_counts_as_no_record(qualified, c
     process = subprocess.Popen(arguments, cwd=REPO_ROOT, env=qualified.environment(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         deadline = time.monotonic() + 300
-        # 临时文件写完、落了盘（最后一个字节是换行）才杀：停在发布之前。
+        # 临时文件写完（最后一个字节是换行；之后停在发布之前）才杀。
         while not any(path.read_bytes().endswith(b"\n") for path in records.glob("*/*.tmp")):
             assert process.poll() is None and time.monotonic() < deadline, "没等到临时文件写完"
             time.sleep(0.05)
