@@ -446,6 +446,36 @@ def test_a_lost_session_is_replaced_and_training_continues_from_the_last_pulled_
     assert world.colab()["sessions"] == []
 
 
+def test_three_sessions_lost_in_a_row_without_a_newer_checkpoint_stop_the_controller(world):
+    config = world.config(train_arguments=("--target-steps", "4000"))
+    controller = colab_control.Controller(config)
+    done = threading.Event()
+
+    def kill_every_session_the_controller_took():
+        while not done.is_set():
+            try:
+                session = control_state(config)["session"]
+            except (OSError, ValueError):
+                session = None
+            if session and session["name"] in world.colab()["sessions"]:
+                os.system(f"{world.colab_binary} stop -s {session['name']}")
+            time.sleep(0.05)
+
+    watcher = threading.Thread(target=kill_every_session_the_controller_took, daemon=True)
+    watcher.start()
+    try:
+        assert controller.run() == 0
+    finally:
+        done.set()
+        watcher.join(5)
+
+    state = control_state(config)
+    assert [entry["outcome"] for entry in state["sessions"]] == ["lost", "lost", "lost"]
+    assert "连续丢了 3 个会话" in state["halted"]["reason"]
+    assert state["completed"] is None and state["session"] is None
+    assert world.colab()["sessions"] == []
+
+
 def test_a_segment_that_ends_in_error_stops_the_controller_until_the_author_resumes_it(world):
     (world.root / "fail-trainer").touch()
     config = world.config()
