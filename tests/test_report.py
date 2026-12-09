@@ -475,8 +475,36 @@ def test_a_restarted_exploration_phase_says_the_exploration_pool_was_read_again(
     runs.append(exploration_run(tmp_path, "control-2", "control", 210))
     code, result, text = generate(tmp_path, runs, report.TRIAL_PREFERRED)
     assert code == 0
-    assert result["exploration"]["exploration_pool_reads"] == {"runs": 2, "voided": 1}
-    assert "探索池被 2 遍训练读过，其中 1 遍已作废，探索池被重读过" in text
+    assert result["exploration"]["exploration_pool_reads"] == {"runs": 2, "voided": 1, "reread": True}
+    assert "探索池被 2 遍训练读过，其中 1 遍已作废；作废的遍读过的探索池，没作废的遍也读过，探索池被重读过" in text
+
+
+def test_a_voided_run_whose_replacement_has_not_read_the_exploration_pool_is_not_called_a_reread(tmp_path):
+    runs = [exploration_run(tmp_path, "control-1", "control", 200, void="两组共用的代码有缺陷")]
+    code, result, text = generate(tmp_path, runs, report.TRIAL_PREFERRED)
+    assert code == 0
+    assert result["exploration"]["exploration_pool_reads"] == {"runs": 1, "voided": 1, "reread": False}
+    assert "探索池被 1 遍训练读过，其中 1 遍已作废" in text and "重读" not in text
+
+
+def test_an_endpoint_whose_ascension_0_is_owed_still_shows_its_ascension_10_reading(tmp_path):
+    # 探索池进阶 10 的 4 组评完了，进阶 0 和开发池还欠着。
+    run = write_run(tmp_path, "control-1", "exploration", "control", {EXPLORATION_END: explored(200)}, options={EXPLORATION_END: {"groups_done": 4}})
+    code, result, text = generate(tmp_path, [run], report.TRIAL_ALTERNATIVE_UNTRIED)
+    assert code == 0
+    row = result["results_table"][0]
+    assert (row["evaluated"], row["point_complete"], row["ascensions"]["ascension_10"]["victories"], row["ascensions"]["ascension_0"]) == (True, False, 200, None)
+    assert "| 探索池（这一点还有组没评完） | 4.3 亿 |" in text
+
+
+@pytest.mark.parametrize(("option", "message"), [({"unadmitted": True}, "第 10 项（可复现的范围）"), ({"drop": "end_reason"}, "sealed-a10-g0000.json")],
+                         ids=["unadmitted", "no-end-reason"])
+def test_a_point_with_only_some_groups_done_is_checked_like_a_finished_one(tmp_path, capsys, option, message):
+    run = write_run(tmp_path, "final-1", "final", "control", {FIVE: sealed(1200), FINAL_REPORT_POINT: sealed(2400)},
+                    options={FINAL_REPORT_POINT: {"groups_done": 1, **option}})
+    code, result, _ = generate(tmp_path, [run])
+    assert (code, result) == (1, None)
+    assert message in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(
@@ -487,6 +515,7 @@ def test_a_restarted_exploration_phase_says_the_exploration_pool_was_read_again(
         ("no-commit", "第 8 项（实机对拍的覆盖面）"),
         ("no-floor", "第 8 项（实机对拍的覆盖面）"),
         ("other-host", "第 8 项（实机对拍的覆盖面）"),
+        ("null-record", "第 8 项（实机对拍的覆盖面）"),
     ],
 )
 def test_a_reading_missing_at_one_point_or_record_is_not_covered_by_another(tmp_path, capsys, case, item):
@@ -498,6 +527,8 @@ def test_a_reading_missing_at_one_point_or_record_is_not_covered_by_another(tmp_
         records = [lockstep_record(tmp_path, source_commit=None)]
     if case == "no-floor":
         records = [lockstep_record(tmp_path, hard_floor={"conditions": []})]
+    if case == "null-record":
+        records = [lockstep_record(tmp_path, records=[None])]
     code, result, _ = generate(tmp_path, [first, second], records=records)
     assert (code, result) == (1, None)
     assert item in capsys.readouterr().err

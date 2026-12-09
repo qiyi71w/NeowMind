@@ -300,21 +300,22 @@ def _read_point(directory: Path, run_kind: str, entry: dict) -> Point | None:
             present = [(member, group) for member in members if (group := read_group(results, member)) is not None]
             groups += len(members)
             done += len(present)
-            found_groups += [group for _, group in present]
+            # 评完的组每一组都要读得出：这一对池和进阶还没评完，它的组也照样核对。
+            tally = Tally()
+            for member, group in present:
+                try:
+                    for run in group["runs"]:
+                        tally.add_run(run)
+                    evaluation_steps += group["evaluation_steps"]
+                except (KeyError, TypeError) as error:
+                    raise ReportError(f"{entry['name']} 的评测组结果 {member.name}.json 读不出每局的结局或评测走的模拟步：缺 {error}") from error
+                found_groups.append(group)
             if len(present) == len(members):
-                tally = Tally()
-                for member, group in present:
-                    try:
-                        for run in group["runs"]:
-                            tally.add_run(run)
-                    except (KeyError, TypeError) as error:
-                        raise ReportError(f"{entry['name']} 的评测组结果 {member.name}.json 读不出每局的结局：缺 {error}") from error
                 tallies[(pool, ascension)] = tally
     try:
-        evaluation_steps = sum(group["evaluation_steps"] for group in found_groups)
         seconds = wall_seconds(found_groups)
     except (KeyError, TypeError) as error:
-        raise ReportError(f"{entry['name']} 的评测组结果读不出评测走的模拟步和墙钟：缺 {error}") from error
+        raise ReportError(f"{entry['name']} 的评测组结果读不出评测用的墙钟：缺 {error}") from error
     return Point(
         steps=entry["simulation_steps"],
         checkpoint=entry["name"],
@@ -579,10 +580,10 @@ def sealed_rows(final_runs: list[Run], missing: list[str]) -> list[dict]:
 
 def _table_point(run: Run) -> tuple[Point | None, str]:
     """成绩表里这一遍取哪个评测点、哪个池：探索阶段的一遍取终点的探索池；最终那一遍取放行读数评完了的最后一段终点的
-    封存池。这个池两个进阶都评完了才算有读数。"""
+    封存池。这个池进阶 10 评完了就有读数；进阶 0 还欠着时那一格空着。"""
     pool = SEALED if run.group == GROUP_FINAL else EXPLORATION
     ends = FINAL_STAGE_ENDS if run.group == GROUP_FINAL else (EXPLORATION_END,)
-    done = [run.points[end] for end in ends if end in run.points and all(run.points[end].has(pool, ascension) for ascension in ASCENSIONS)]
+    done = [run.points[end] for end in ends if end in run.points and run.points[end].has(pool, PRIMARY_ASCENSION)]
     return (done[-1] if done else None), pool
 
 
@@ -601,11 +602,14 @@ def results_table(runs: list[Run], missing: list[str]) -> list[dict]:
             row.update(
                 {
                     "evaluated": True,
+                    "point_complete": point.complete,
                     "checkpoint": point.checkpoint,
                     "simulation_steps": point.steps,
                     "network_decision_position": None if ratio is None else round(point.steps / ratio),
                     "training_seconds": point.training_seconds,
-                    "ascensions": {f"ascension_{ascension}": point.reading(pool, ascension).quantities() for ascension in ASCENSIONS},
+                    "ascensions": {
+                        f"ascension_{ascension}": point.reading(pool, ascension).quantities() if point.has(pool, ascension) else None for ascension in ASCENSIONS
+                    },
                     "evaluation_steps": point.evaluation_steps,
                     "evaluation_seconds": point.evaluation_seconds,
                 }
@@ -715,8 +719,12 @@ def exploration(runs: list[Run], trial: str | None) -> dict | None:
             for run in control + candidate
             if run.void
         ],
-        # 读过探索池的遍（终点开过评的）和其中作废的：探索阶段有遍作废重跑时，探索池被重读过。
-        "exploration_pool_reads": {"runs": len(readers), "voided": sum(bool(run.void) for run in readers)},
+        # 读过探索池的遍（终点开过评的）和其中作废的：作废的遍读过、没作废的遍也读过时，探索池被重读过。
+        "exploration_pool_reads": {
+            "runs": len(readers),
+            "voided": sum(bool(run.void) for run in readers),
+            "reread": any(run.void for run in readers) and not all(run.void for run in readers),
+        },
         "control_line": control_line(control),
     }
     if trial in TRIAL_NOT_ADOPTED:
@@ -775,11 +783,11 @@ NOTE_TITLES = {
 
 
 def _reported_points(runs: list[Run]) -> list[tuple[Run, Point]]:
-    """成绩用到的评测点（有评完了的池和进阶的）：探索阶段各遍的终点，最终那一遍各个读封存池的点。"""
+    """成绩用到的评测点（有评完了的组的）：探索阶段各遍的终点，最终那一遍各个读封存池的点。"""
     chosen = []
     for run in runs:
         steps = SEALED_POINTS if run.group == GROUP_FINAL else (EXPLORATION_END,)
-        chosen += [(run, run.points[step]) for step in steps if step in run.points and run.points[step].tallies]
+        chosen += [(run, run.points[step]) for step in steps if step in run.points and run.points[step].groups_done]
     return chosen
 
 
@@ -794,8 +802,8 @@ def _lockstep_record(path: Path) -> dict:
         raise ValueError("缺 source_commit")
     if not isinstance(passed.get("hard_floor"), dict) or not isinstance(passed["hard_floor"].get("met"), bool):
         raise ValueError("缺 hard_floor.met")
-    if not isinstance(passed.get("records"), list):
-        raise ValueError("缺 records")
+    if not isinstance(passed.get("records"), list) or not all(isinstance(record, dict) and isinstance(record.get("role"), str) for record in passed["records"]):
+        raise ValueError("缺 records 或其中的 role")
     for key in ("rooms", "decisions", "situations"):
         if not isinstance(coverage, dict) or not isinstance(coverage.get(key), dict):
             raise ValueError(f"缺 coverage.{key}")
@@ -997,7 +1005,11 @@ def build(manifest_path: Path) -> dict:
     return report
 
 
-def _quantity_cells(quantities: dict) -> list[str]:
+def _quantity_cells(quantities: dict | None) -> list[str]:
+    """一个进阶的五个量；这个进阶还没评完时五格都是"—"。"""
+    if quantities is None:
+        return ["—"] * 5
+
     def share(key: str) -> str:
         return _percent(quantities[key])
 
@@ -1031,7 +1043,7 @@ def markdown(report: dict) -> str:
         head = [GROUP_NAMES[row["group"]], f"第 {row['order']} 遍", row["stream"], _void_cell(row["void"])]
         steps = "—" if row["simulation_steps"] is None else _steps(row["simulation_steps"])
         if row["evaluated"]:
-            pool = {EXPLORATION: "探索池", SEALED: "封存池"}[row["pool"]]
+            pool = {EXPLORATION: "探索池", SEALED: "封存池"}[row["pool"]] + ("" if row["point_complete"] else "（这一点还有组没评完）")
             position = "—" if row["network_decision_position"] is None else f"约 {_steps(row['network_decision_position'])}"
             cells = [pool, steps, position, _hours(row["training_seconds"])]
             for ascension in ASCENSIONS:
@@ -1077,8 +1089,9 @@ def markdown(report: dict) -> str:
             )
         reads = section["exploration_pool_reads"]
         if reads["runs"]:
-            again = f"，其中 {reads['voided']} 遍已作废，探索池被重读过" if reads["voided"] else ""
-            lines.append(f"- 探索池被 {reads['runs']} 遍训练读过{again}")
+            voided = f"，其中 {reads['voided']} 遍已作废" if reads["voided"] else ""
+            again = "；作废的遍读过的探索池，没作废的遍也读过，探索池被重读过" if reads["reread"] else ""
+            lines.append(f"- 探索池被 {reads['runs']} 遍训练读过{voided}{again}")
         if section["control_line"] is not None:
             lines.append(f"- 对照组的 8% 线：{section['control_line']['statement']}")
         parts.append("\n".join(lines))
