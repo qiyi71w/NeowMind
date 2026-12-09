@@ -175,6 +175,14 @@ def backup_runs_into_the_archive(published: Published, qualified: Qualified):
     return published, [], published.environment()
 
 
+def archive_runs_into_the_backup(published: Published, qualified: Qualified):
+    # 反过来：存档的 runs/ 链到备份的 runs/，两个根照样不同。
+    (published.backup / "runs").mkdir(parents=True)
+    published.archive.mkdir(parents=True)
+    (published.archive / "runs").symlink_to(published.backup / "runs")
+    return published, [], published.environment()
+
+
 def archive_disk_too_small(published: Published, qualified: Qualified):
     # 训练目录放得下，另一块盘（在 procfs 上，可用空间是 0）放不下存档。
     return published, [], {**published.environment(), ARCHIVE_VARIABLE: "/proc/neowmind-archive"}
@@ -208,6 +216,7 @@ def archive_disk_too_small(published: Published, qualified: Qualified):
         (backup_on_a_relative_path, {8}, 1, "绝对路径"),
         (backup_runs_unusable, {8}, 1, "往备份目录试写没成"),
         (backup_runs_into_the_archive, {8}, 1, "另一块盘上的存档"),
+        (archive_runs_into_the_backup, {8}, 1, "另一块盘上的存档"),
     ],
 )
 def test_formal_training_is_refused_naming_the_condition_that_does_not_hold(published, qualified, tmp_path, case, conditions, code, reason):

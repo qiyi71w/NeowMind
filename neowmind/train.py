@@ -1227,13 +1227,12 @@ def candidate_problem(arguments: argparse.Namespace) -> str | None:
 
 def host_executable(value: str) -> str:
     """宿主换成起进程时实际用的那个文件的绝对路径：带目录的按当前目录，只给文件名的照起进程的规矩在 PATH 上找。核对的、
-    存下的和起的都是它，不会一处按当前目录找、一处按 PATH 找。"""
+    存下的和起的都是它，不会一处按当前目录找、一处按 PATH 找。PATH 上找不到时原样留下：用不着起宿主的（比如只补写
+    汇总）照常走，要起宿主时起不来就报错。"""
     if os.sep in value or (os.altsep is not None and os.altsep in value):
         return os.path.abspath(value)
     found = shutil.which(value)
-    if found is None:
-        raise argparse.ArgumentTypeError(f"PATH 上找不到宿主 {value}")
-    return os.path.abspath(found)
+    return value if found is None else os.path.abspath(found)
 
 
 def add_process_arguments(parser: argparse.ArgumentParser, defaults: SamplerSettings) -> None:

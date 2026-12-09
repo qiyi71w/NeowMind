@@ -354,7 +354,7 @@ def test_a_host_crash_or_the_step_limit_in_an_evaluation_game_counts_as_a_loss(c
     assert session["result"] == "completed" and 9 in sum(session["host_exit_codes"].values(), [])
 
 
-@pytest.mark.parametrize("entry", ["evaluate", "train"])
+@pytest.mark.parametrize("entry", ["evaluate", "evaluate-host-not-on-path", "train"])
 def test_a_summary_missing_after_the_last_group_is_written_again_from_the_groups(copied, fake_host, entry):
     # 最后一组落盘之后、写汇总之前被杀：组都在，汇总没有。
     directory = results(copied, "checkpoint-000001-evaluation.pt")
@@ -362,10 +362,12 @@ def test_a_summary_missing_after_the_last_group_is_written_again_from_the_groups
     (directory / "summary.json").unlink()
     before = {path.name: path.read_bytes() for path in (directory / "groups").iterdir()}
 
-    if entry == "evaluate":
-        done = evaluate(fake_host, copied / "checkpoints" / "checkpoint-000001-evaluation.pt")
-    else:
+    if entry == "train":
         done = train(fake_host, copied, 2 * INTERVAL)
+    else:
+        # 只补写汇总用不着起宿主：宿主只给一个 PATH 上没有的文件名也照常走。
+        host = fake_host if entry == "evaluate" else Path("neowmind-host-not-on-path")
+        done = evaluate(host, copied / "checkpoints" / "checkpoint-000001-evaluation.pt")
 
     assert done.returncode == 0, done.stderr
     assert (directory / "summary.json").read_bytes() == summary

@@ -996,30 +996,17 @@ def backup_lockstep(storage: Storage) -> None:
     copy_tree(storage.lockstep, _join(storage.backup, "lockstep"))
 
 
-def _seen_from_wsl(value: str) -> Path:
-    """一个备份路径在 WSL 里看到的位置：带盘符的 Windows 路径是 /mnt/<盘符>/…，别的原样。"""
-    if not is_windows_path(value):
-        return Path(value)
-    return Path("/mnt", value[0].lower(), *value[3:].replace("\\", "/").split("/"))
-
-
 def probe_backup(storage: Storage, stream: str) -> None:
-    """这一遍的备份配通了没有：备份目录是绝对路径（Windows 路径带盘符）；备份目录和这一遍备份真正写的 runs/<流名>/ 顺着
-    链接走到底，都和另一块盘上的存档不是同一处、也不套在一起（带盘符的不分大小写）；往 runs/<流名>/ 下试写一个小文件，
-    走和备份同一条路（Windows 路径经 robocopy），确认写下了，再删掉。有一样不成抛 BackupError。"""
+    """这一遍的备份配通了没有：备份目录是绝对路径（Windows 路径带盘符）；往这一遍备份真正写检查点的
+    runs/<流名>/checkpoints/（轮换时删旧检查点的地方）下试写一个小文件，走和备份同一条路（Windows 路径经 robocopy），
+    确认写下了；它不能在另一块盘上存档的 runs/<流名>/checkpoints/ 下冒出来，冒出来就是两处其实是同一个目录（不管经
+    哪个方向的链接、挂载还是目录联接），轮换备份会删掉存档里的检查点。最后删掉。有一样不成抛 BackupError。"""
     backup = storage.backup
     if backup is None or storage.archive is None:
         raise BackupError(f"要设 {ARCHIVE_VARIABLE} 和 {BACKUP_VARIABLE}")
-    windows = is_windows_path(backup)
-    if not windows and not Path(backup).is_absolute():
+    if not is_windows_path(backup) and not Path(backup).is_absolute():
         raise BackupError(f"备份目录要是 WSL 里的绝对路径或者带盘符的 Windows 路径：{backup}")
-    target = _join(backup, f"runs/{stream}")
-    archive = storage.archive.resolve()
-    for place in (backup, target):
-        seen = _seen_from_wsl(place).resolve()
-        first, second = (PurePosixPath(str(seen).casefold()), PurePosixPath(str(archive).casefold())) if windows else (seen, archive)
-        if first == second or first.is_relative_to(second) or second.is_relative_to(first):
-            raise BackupError(f"备份要写的 {place} 和另一块盘上的存档 {storage.archive} 是同一处或者套在一起：备份要是另一份")
+    target = _join(backup, f"runs/{stream}/{CHECKPOINTS_DIRECTORY}")
     name = f".neowmind-probe-{secrets.token_hex(8)}"
     with tempfile.TemporaryDirectory(prefix="neowmind-probe-") as scratch:
         (Path(scratch) / name).write_bytes(b"probe\n")
@@ -1027,10 +1014,13 @@ def probe_backup(storage: Storage, stream: str) -> None:
             copy_files(Path(scratch), target, [name])
         except OSError as error:
             raise BackupError(f"往 {target} 写不进：{error}") from error
+    shared = (storage.archive / "runs" / stream / CHECKPOINTS_DIRECTORY / name).exists()
     try:
         _remove(_join(target, name), required=True)
     except OSError as error:
         raise BackupError(f"删不掉试写的 {_join(target, name)}：{error}") from error
+    if shared:
+        raise BackupError(f"往 {target} 试写的文件在另一块盘上的存档里冒出来了：两处是同一个目录，备份要是另一份")
 
 
 def copy_to_external(storage: Storage, destination: str) -> None:
