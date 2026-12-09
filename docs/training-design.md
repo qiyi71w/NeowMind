@@ -594,7 +594,7 @@ uv run python -m neowmind.train --host <宿主的可执行文件> --out <目录>
 
 规矩见 [`evaluation-protocol.md`](evaluation-protocol.md) 的"评测资格"；这里写主控怎么做。
 
-- 正式训练的每个训练段：主控定下从哪份检查点起、核对完配置之后，读出环境钥匙找通过记录，没过就不建训练段、不写任何东西；过了把记录的名字记进训练段的记录 `qualification`，采样端握手时核对宿主报的那几项。一遍第一次过准入时把这一轮资格（资格检查点和开发池种子文件的 SHA-256）记进输出目录的 `qualification-round.json`，之后的训练段和评测放行的记录要是同一轮的。
+- 正式训练的每个训练段：主控定下从哪份检查点起、核对完配置之后，读出环境钥匙找通过记录，没过就不建训练段、不写任何东西；过了把记录的名字记进训练段的记录 `qualification`，采样端握手时核对宿主报的那几项。开训的第一个训练段（从零起或分出来）把这一轮资格（资格检查点和开发池种子文件的 SHA-256）记进输出目录的 `qualification-round.json`；之后的训练段和评测放行的记录要是同一轮的，已经开训过却没有这份文件（例如从备份恢复时没放回）也以退出码 5 停下。
 - 每次评测模式启动（定数试跑写的评测检查点除外）：主控先核对正式训练的评测检查点只照它的定数清单评，再读出环境钥匙找通过记录；过了做复评：起一次只评开发池第一组（两个进阶）的评测模式，结果写在这个评测点的 `rechecks/recheck-<四位序号>/` 下，评完逐位比。比的是这一遍里序号在它之前、最近一份过了准入评过的评测检查点存下的 `first-group/`，没有时是资格检查点上重评、和通过记录里的第一组比。都过了才起这次评测，各组的结果记下放行它的通过记录。复评那一次评测模式收场时不归档（它自己的每局文件评完就要拿来比）；之后训练命令的整遍归档照常收它，一个文件一局的那几种同样打包后从训练目录清掉。
 - 没有通过记录：命令以退出码 1 拒绝启动。记录坏了、复评不同或要比的分数缺了：命令以退出码 5 停下，什么都不覆盖、不重做。
 - 训练、单独评测两条命令都用 `--qualification-records`、`--qualification-checkpoint` 指记录目录和资格检查点；资格生成另有命令 `neowmind.qualify`，见评测协议。
@@ -775,7 +775,7 @@ uv run python -m neowmind.evaluate --host <宿主的可执行文件> --checkpoin
 
 ### 备份
 
-`<备份目录>/runs/<流名>/` 下放：`run.json`、`interruptions.jsonl`、`curves.jsonl`、`annotations.json`；每个训练段的 `segment.json`、`summaries.jsonl`、`batches.jsonl`、`curve.json`；`evaluations/` 下除了打的包以外的文件（评测结果）；累计训练时间每过 24 小时之后的第一个里程碑检查点，和最新的一份检查点（末尾）。末尾的那一份换了新的时，上一份不是每 24 小时的那种就从备份里删掉；别的只加和更新，不删。
+`<备份目录>/runs/<流名>/` 下放：`run.json`、`interruptions.jsonl`、`curves.jsonl`、`annotations.json`、`qualification-round.json`；每个训练段的 `segment.json`、`summaries.jsonl`、`batches.jsonl`、`curve.json`；`evaluations/` 下除了打的包以外的文件（评测结果）；累计训练时间每过 24 小时之后的第一个里程碑检查点，和最新的一份检查点（末尾）。末尾的那一份换了新的时，上一份不是每 24 小时的那种就从备份里删掉；别的只加和更新，不删。
 
 `<备份目录>/lockstep/` 下放对拍记录目录的全部内容，只加和更新，不删；由留存的命令做：`uv run python -m neowmind.retention archive --out <输出目录>` 顺带做，也可以单独执行 `uv run python -m neowmind.retention lockstep`。训练和评测程序不读对拍记录的目录：训练段收场和启动时主控做的归档不碰它。固定版本的游戏副本不放进备份。
 

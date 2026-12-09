@@ -771,7 +771,7 @@ class TrainingSegment(_Processes):
             # 正式训练的每个训练段都要过准入：没有与当前环境钥匙对应、完好的通过记录就不启动。一遍只用一份资格检查点。
             key = current_key(arguments, self.environment, settings.network_size)
             path, record = admit(arguments.qualification_records, arguments.qualification_checkpoint, key)
-            keep_round(out, record)
+            keep_round(out, record, first=start.checkpoint is None or start.fork)
             self.qualification, self.expected_host = path.name, expected_host(key)
         # 意外中断记在检查点之外：存在检查点里，回退时会跟着一起退回去。先记下再建新的训练段，中间被杀时下次启动照样补记，
         # 已经记过的训练段不重记。
@@ -1007,7 +1007,7 @@ def evaluate_checkpoint(arguments: argparse.Namespace, signals: StopSignals, out
     check_formal_evaluation(entry["run_kind"], identity, key)
     path, record = admit(arguments.qualification_records, arguments.qualification_checkpoint, key)
     if is_formal(entry["run_kind"]):
-        keep_round(out, record)
+        keep_round(out, record, first=False)
     host = expected_host(key)
     stopped = recheck(arguments, signals, out, index, entry, record, host)
     if stopped is not None:

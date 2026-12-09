@@ -351,10 +351,15 @@ def compare_passes(first: Path, second: Path, groups: list[Group]) -> str | None
 
 
 def _run_difference(first: Path, second: Path, run: dict, other: dict) -> str | None:
-    """同一局两遍的第一处不同：对局记录和网络决策里先出现的那一处。"""
+    """同一局两遍的第一处不同：对局记录和网络决策里先出现的那一处。走过步却没有对局记录（走了几步后宿主崩溃）时，宿主
+    走的动作比不了，抛 Different；开局前就崩溃、一步没走的局没有记录，照常比。"""
+    records = run_record(first, run["run_id"]), run_record(second, other["run_id"])
+    for record, found in zip(records, (run, other)):
+        if record is None and found.get("steps"):
+            raise Different(f"{_where(run)}：走了 {found['steps']} 步却没有对局记录，宿主走的动作比不了")
     a, b = read_trace(first, run["run_id"]), read_trace(second, other["run_id"])
     index = first_difference(a, b)
-    recorded = record_difference(run_record(first, run["run_id"]), run_record(second, other["run_id"]))
+    recorded = record_difference(*records)
     traced = a.steps[index] if index is not None and a is not None and index < len(a.steps) else None
     if recorded is not None and recorded[0] is not None and (index is None or traced is None or recorded[0] < traced):
         return f"{_where(run)}、模拟步序 {recorded[0]}：{recorded[1]}（选的动作或帧不同）"
@@ -554,13 +559,16 @@ def compare_recheck(rechecked: Path, groups: list[Group], reference: dict[int, T
         raise Different(f"复评：{source}里有 {left} 局这次没有重评（每组局数和存下时不同），比不全")
 
 
-def keep_round(out: Path, record: dict) -> None:
-    """正式训练的一遍只用一份资格检查点（和开发池的种子文件）：第一次过准入时把它们的哈希记在输出目录里；之后换 commit、
-    换环境，也要在这一份上按新钥匙重做资格。这次放行的通过记录是另一轮资格的就抛 QualificationError（停下找作者）。
-    换资格检查点只有整套定数重做，那是新的一遍。"""
+def keep_round(out: Path, record: dict, *, first: bool) -> None:
+    """正式训练的一遍只用一份资格检查点（和开发池的种子文件）：开训的第一个训练段（从零起或分出来）把它们的哈希记在
+    输出目录里；之后换 commit、换环境，也要在这一份上按新钥匙重做资格。这次放行的通过记录是另一轮资格的，或者已经
+    开训过却没有这份记录（例如从备份恢复时没放回），抛 QualificationError（停下找作者）。换资格检查点只有整套定数
+    重做，那是新的一遍。"""
     current = {"qualification_checkpoint_sha256": record["qualification_checkpoint"]["sha256"], "development_seeds_sha256": record["development_seeds_sha256"]}
     path = out / ROUND_FILE
     if not path.exists():
+        if not first:
+            raise QualificationError(f"这一遍已经开训过，却没有记下用的是哪一轮资格（{path}）：从备份或存档放回这份文件再接着训")
         write_json(path, current)
         return
     try:

@@ -537,6 +537,19 @@ def test_formal_training_keeps_to_the_qualification_checkpoint_it_started_with(t
     assert not (out / "segment-0002").exists()
 
 
+def test_formal_training_that_lost_its_qualification_round_does_not_go_on(tmp_path, fake_host, qualified):
+    out = tmp_path / "out"
+    formal = ("--run-kind", "exploration", *qualified.arguments())
+    assert run(fake_host, out, 1_500, *formal, game=qualified.game).returncode == 0
+    # 像是从备份恢复时没放回这一份：续训不能把这次给的资格当成第一次记下。
+    (out / "qualification-round.json").unlink()
+
+    done = run(fake_host, out, 2_500, *formal, game=qualified.game)
+
+    assert done.returncode == 5 and "qualification-round.json" in done.stderr
+    assert not (out / "segment-0002").exists() and not (out / "qualification-round.json").exists()
+
+
 def test_a_fork_interrupted_before_its_first_checkpoint_starts_again_from_the_source(stopped, tmp_path, fake_host):
     source, saved = latest(stopped)
     out = tmp_path / "fork"
