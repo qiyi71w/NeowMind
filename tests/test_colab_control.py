@@ -414,9 +414,13 @@ def test_a_run_changes_session_at_the_time_limit_and_ends_with_the_whole_archive
     assert not (config.mirror / "interruptions.jsonl").exists()
     # Drive 上是完整存档：每个训练段的记录和打的包，宿主构建只打了一次；续训检查点只留训练目录里还有的那几份。
     files = drive_files(world, config)
-    for path in segments:
-        for name in ("segment.json", "records.tar.zst", "ledgers.tar.zst", "logs.tar.zst"):
+    reached = 0
+    for path, record in zip(segments, records):
+        # 停下正好撞在目标上时，下一台会开一个零步段来收尾：它只有记录，没有对局可打包。
+        packed = ("records.tar.zst", "ledgers.tar.zst", "logs.tar.zst") if record["simulation_steps"] > reached else ()
+        for name in ("segment.json", *packed):
             assert f"{path.name}/{name}" in files
+        reached = record["simulation_steps"]
     assert [name for name in files if name.startswith("host-builds/")] == ["host-builds/0123456789abcdef.tar.zst"]
     # 训练目录的 archive.json（检查点的索引、打过的包）跟着存档到了 Drive。
     assert json.loads((world.drive / "runs" / config.stream / "archive.json").read_text())["checkpoints"]
