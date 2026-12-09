@@ -5,6 +5,8 @@
 
 输出目录里已经有检查点时，先把欠着的评测补完，再从最新的一份接着训；没有时从零起。--fork-from 从另一条运行的检查点
 分出这一次运行。--method 选组别（对照组、候选做法的首选或备选）；--probe 在分出的冻结权重上打候选做法的试跑。
+正式训练（--run-kind exploration 或 final）的每个训练段起进程之前逐条核对八条启动条件（neowmind/start_conditions.py），
+任一条不满足就拒绝启动；试跑不查。
 
 主控只管进程：定这个训练段从哪里起，起、停、认定宿主退出、在采样端或评测端结清之后重启那一台。计步、批位和权重都
 不经过它。进程结构、停下的顺序、检查点和评测模式写在 docs/training-design.md 的"训练程序的进程""停下""检查点"
@@ -52,7 +54,6 @@ from neowmind.checkpoint import (
     list_checkpoints,
     prune_resume_checkpoints,
     read_checkpoint,
-    settings_changes,
 )
 from neowmind.evaluation import (
     DEFAULT_GROUP_SIZE,
@@ -83,6 +84,8 @@ from neowmind.evaluation_pools import PoolError
 from neowmind.files import sync_directory, write_json
 from neowmind.learner import LearnerSettings
 from neowmind.qualification import (
+    HOST_CANDIDATE_LIMIT,
+    HOST_ENTITY_LIMIT,
     QualificationError,
     admit,
     check_round_kept,
@@ -124,12 +127,14 @@ from neowmind.sampler import (
     ledger_name,
     method_settings,
 )
+from neowmind.start_conditions import Launch, StartRefused, check_start_conditions
 from neowmind.step_account import LedgerError, read_ledger
 
 REPOSITORY = Path(__file__).resolve().parents[1]
 # 退出码：正常停下（走到目标或收到停下的命令）是 0；留下没法认定的在途动作是 3，这个训练段不产生新的训练状态；最终那一遍
 # 有一段的放行评测没过（或者没评完、评不出来）是 4，不跑下一段；评测资格这一关要停下找作者（通过记录坏了、复评不同、
-# 资格生成两遍不同或重走不同、同名的通过记录已在）是 5。没有通过记录是拒绝启动，和别的拒绝一样是 1。
+# 资格生成两遍不同或重走不同、同名的通过记录已在）是 5，正式训练的启动条件里第 5 条这样不满足的也是。没有通过记录、
+# 别的启动条件不满足是拒绝启动，和别的拒绝一样是 1。
 EXIT_OK = 0
 EXIT_ERROR = 1
 EXIT_AMBIGUOUS = 3
@@ -230,7 +235,7 @@ def read_machine_state(gpu: bool) -> dict[str, float]:
 def read_environment(gpu: bool) -> dict:
     """写进检查点和训练段记录的环境各项：启动用的 commit、工作区有没有没提交的改动、torch 和 triton 的版本、显卡驱动的版本。
     读不到的项是 None。"""
-    dirty = _output("git", "-C", str(REPOSITORY), "status", "--porcelain")
+    dirty = _output("git", "-C", str(REPOSITORY), "status", "--porcelain", "--untracked-files=normal")
     try:
         triton = importlib.metadata.version("triton")
     except importlib.metadata.PackageNotFoundError:
@@ -276,12 +281,14 @@ class _Start:
     training_seconds: float = 0.0
     started_from: dict | None = None  # 进训练段记录的那几项
     interruptions: tuple[dict, ...] = ()  # 之前的训练段里意外中断了、还没记下的：要补记的那几笔
+    # 要接着训的检查点身份项里"写入时的取法和环境"一组。正式训练里定数清单各数、取法各数和它比由启动条件第 6 条判，
+    # 试跑照跑（采样端把差别记进训练段的记录）。
+    written: dict | None = None
 
 
-def plan_start(
-    out: Path, settings: SamplerSettings, learner_settings: LearnerSettings, candidate: CandidateSettings, fork_from: Path | None
-) -> _Start:
-    """看输出目录里有什么，定这个训练段从哪里起。检查点和当前的配置对不上时抛 CheckpointRefused；这里什么都不写。"""
+def plan_start(out: Path, settings: SamplerSettings, fork_from: Path | None) -> _Start:
+    """看输出目录里有什么，定这个训练段从哪里起。检查点和当前的配置对不上时抛 CheckpointRefused（正式训练里定数清单
+    各数和取法各数一不一样留给启动条件判）；这里什么都不写。"""
     checkpoints = out / CHECKPOINTS_DIRECTORY
     segments = segment_numbers(out)
     segment = segments[-1] + 1 if segments else 1
@@ -317,11 +324,6 @@ def plan_start(
         check_run_kind(checkpoint_run_kind(saved["identity"]), settings.run_kind)
     if state["simulation_steps"] >= settings.target_steps:
         raise CheckpointRefused(f"检查点的累计模拟步已经是 {state['simulation_steps']}，不小于目标 {settings.target_steps}")
-    current = {"fixing_list": fixing_list(settings), "method_settings": method_settings(settings, learner_settings, candidate)}
-    changes = settings_changes(saved["identity"]["written"], current, partial=True)
-    if changes and settings.formal:
-        changed = "；".join(f"{key} 从 {before!r} 变成 {now!r}" for key, (before, now) in changes.items())
-        raise CheckpointRefused(f"正式训练里定数清单各数和取法各数要和检查点里记下的一样：{changed}")
     started_from = {
         "checkpoint": source.name,
         "fork": fork,
@@ -342,6 +344,7 @@ def plan_start(
         state["training_seconds"],
         started_from,
         interruptions,
+        saved["identity"]["written"],
     )
 
 
@@ -739,8 +742,8 @@ class TrainingSegment(_Processes):
     命令时停下。"""
 
     def __init__(self, arguments: argparse.Namespace, signals: StopSignals, fork_from: Path | None) -> None:
-        """定下这个训练段从哪里起、走到哪里，建它的目录。检查点和当前的配置对不上时抛 CheckpointRefused，正式训练没过准入
-        时抛 QualificationError，这时什么都还没建；之前的训练段归档不成、或者训练目录所在的盘不够留存余量时抛
+        """定下这个训练段从哪里起、走到哪里，建它的目录。检查点和当前的配置对不上时抛 CheckpointRefused，正式训练的启动
+        条件不满足时抛 StartRefused，这时什么都还没建；之前的训练段归档不成、或者训练目录所在的盘不够留存余量时抛
         RetentionError，这时只补记了意外中断。"""
         super().__init__(arguments, signals)
         out = self.out
@@ -768,7 +771,7 @@ class TrainingSegment(_Processes):
         )
         self.learner_settings = LearnerSettings(batch_decisions=arguments.batch_decisions)
         self.candidate = candidate_settings(arguments)
-        self.start = start = plan_start(out, settings, self.learner_settings, self.candidate, fork_from)
+        self.start = start = plan_start(out, settings, fork_from)
         # 以最近的评测点或命令给的目标为这个训练段的目标：到评测点时停下，留评测检查点。冻结权重的试跑不评，走到命令给的
         # 目标或者打完排下的局为止。
         if self.candidate.probe is None:
@@ -787,14 +790,17 @@ class TrainingSegment(_Processes):
         self.environment = read_environment(self.gpu)
         self.qualification: str | None = None
         self.expected_host: dict | None = None
+        self.start_conditions: list[dict] | None = None
         if settings.formal:
-            # 正式训练的每个训练段都要过准入：没有与当前环境钥匙对应、完好的通过记录就不启动。一遍只用一份资格检查点：
-            # 已经有训练段却没有记下那一轮资格，在准入之前就停下。
-            check_round_kept(out, first=start.segment == 1)
-            key = current_key(arguments, self.environment, settings.network_size)
-            path, record = admit(arguments.qualification_records, arguments.qualification_checkpoint, key)
+            # 正式训练的每个训练段都要满足八条启动条件，逐条核对，任一条不满足就不启动、什么都不写。第 5 条是准入：一遍
+            # 只用一份资格检查点，第一个训练段建之前把那一轮资格记进输出目录。
+            checked = check_start_conditions(self._formal_launch(start, settings))
+            if checked.unmet:
+                raise StartRefused(checked)
+            path, record, key = checked.admitted
             keep_round(out, record)
             self.qualification, self.expected_host = path.name, expected_host(key)
+            self.start_conditions = checked.recorded()
         # 意外中断记在检查点之外：存在检查点里，回退时会跟着一起退回去。先记下再建新的训练段，中间被杀时下次启动照样补记，
         # 已经记过的训练段不重记。
         append_interruptions(out, list(start.interruptions))
@@ -829,10 +835,42 @@ class TrainingSegment(_Processes):
             "hardware": read_hardware(self.gpu),
             "host_build": host_build,
             "qualification": self.qualification,
+            "start_conditions": self.start_conditions,
             "settings": {"sampler": asdict(self.sampler_settings), "learner": asdict(self.learner_settings), "candidate": self.candidate.as_dict()},
         }
         self._create_segment()
         write_run_description(out, read_state(out))
+
+    def _formal_launch(self, start: _Start, settings: SamplerSettings) -> Launch:
+        """启动条件要核对的东西。帧的两个上限命令行上不给时是宿主的默认值。"""
+        arguments = self.arguments
+        return Launch(
+            repository=REPOSITORY,
+            out=self.out,
+            host=Path(arguments.host),
+            environment=self.environment,
+            key=lambda: current_key(arguments, self.environment, settings.network_size),
+            first_segment=start.segment == 1,
+            lockstep_pass=arguments.lockstep_pass,
+            permutation_pass=arguments.permutation_pass,
+            qualification_records=arguments.qualification_records,
+            qualification_checkpoint=arguments.qualification_checkpoint,
+            run_kind=settings.run_kind,
+            method=settings.method,
+            fixing_list={
+                **fixing_list(settings),
+                "network_size": settings.network_size,
+                "entity_limit": HOST_ENTITY_LIMIT if arguments.entity_limit is None else arguments.entity_limit,
+                "candidate_limit": HOST_CANDIDATE_LIMIT if arguments.candidate_limit is None else arguments.candidate_limit,
+            },
+            method_settings=method_settings(settings, self.learner_settings, self.candidate),
+            checkpoint=None if start.checkpoint is None else start.checkpoint.name,
+            checkpoint_written=start.written,
+            stream=settings.stream,
+            start_steps=start.simulation_steps,
+            target_steps=arguments.target_steps,
+            storage=self.storage,
+        )
 
     def _create_segment(self) -> None:
         """训练段的目录连同开头的记录一起出现：先在临时名字下建好、写下记录，再改成正式的名字。建到一半被杀只留下临时
@@ -1187,9 +1225,19 @@ def candidate_problem(arguments: argparse.Namespace) -> str | None:
     return None
 
 
+def host_executable(value: str) -> str:
+    """宿主换成起进程时实际用的那个文件的绝对路径：带目录的按当前目录，只给文件名的照起进程的规矩在 PATH 上找。核对的、
+    存下的和起的都是它，不会一处按当前目录找、一处按 PATH 找。PATH 上找不到时原样留下：用不着起宿主的（比如只补写
+    汇总）照常走，要起宿主时起不来就报错。"""
+    if os.sep in value or (os.altsep is not None and os.altsep in value):
+        return os.path.abspath(value)
+    found = shutil.which(value)
+    return value if found is None else os.path.abspath(found)
+
+
 def add_process_arguments(parser: argparse.ArgumentParser, defaults: SamplerSettings) -> None:
     """训练和评测共用的几项：宿主、宿主数、单局步数上限、帧的上限、每组局数、设备、fp16、留存余量。"""
-    parser.add_argument("--host", required=True, help="宿主的可执行文件")
+    parser.add_argument("--host", required=True, type=host_executable, help="宿主的可执行文件")
     parser.add_argument("--hosts", type=int, default=defaults.hosts)
     parser.add_argument("--step-limit", type=int, default=defaults.step_limit, help="单局步数上限，训练局和评测局都用它")
     parser.add_argument("--entity-limit", type=int, help="帧的实体记录条数上限，交给宿主；不给用宿主的默认值")
@@ -1211,8 +1259,9 @@ def add_process_arguments(parser: argparse.ArgumentParser, defaults: SamplerSett
     parser.add_argument("--qualification-checkpoint", type=Path, help="资格检查点：资格生成评的、复评在没有上一个评测检查点时重评的那一份")
 
 
-def report_qualification(error: QualificationError) -> int:
-    """评测资格没过：要停下找作者的报出来、退出码 5；没有通过记录是拒绝启动，退出码 1。"""
+def report_qualification(error: QualificationError | StartRefused) -> int:
+    """评测资格没过、或者正式训练的启动条件不满足：其中有要停下找作者的报出来、退出码 5；别的（含没有通过记录）是拒绝
+    启动，退出码 1。"""
     print(f"{'停下找作者' if error.stop else '拒绝启动'}：{error}", file=sys.stderr)
     return EXIT_QUALIFICATION if error.stop else EXIT_ERROR
 
@@ -1274,6 +1323,12 @@ def main(argv: list[str] | None = None) -> int:
         default=EVALUATION_INTERVAL,
         help="只给验收和测试的试跑：累计模拟步每到它的倍数是一个评测点；正式训练不能改",
     )
+    parser.add_argument(
+        "--lockstep-pass",
+        type=Path,
+        help="正式训练：对拍重比的通过记录（neowmind.lockstep_all 写的），要在启动用的 commit 上重比、覆盖面达到硬下限",
+    )
+    parser.add_argument("--permutation-pass", type=Path, help="正式训练：置换测试的通过记录（宿主的 check-permutation 写的），要在启动用的 commit 上做")
     arguments = parser.parse_args(argv)
     if arguments.target_steps < 1 or arguments.hosts < 1 or arguments.group_size < 1 or arguments.evaluation_interval_steps < 1:
         parser.error("--target-steps、--hosts、--group-size 和 --evaluation-interval-steps 都要是正数")
@@ -1296,7 +1351,7 @@ def main(argv: list[str] | None = None) -> int:
     except (CheckpointRefused, CheckpointError, RetentionError, EvaluationRefused, PoolError, DirectoryInUse) as error:
         print(f"拒绝启动：{error}", file=sys.stderr)
         return EXIT_ERROR
-    except QualificationError as error:
+    except (QualificationError, StartRefused) as error:
         return report_qualification(error)
 
 

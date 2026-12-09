@@ -20,6 +20,7 @@ import torch
 from fake_host import make_fake_host
 from neowmind.checkpoint import list_checkpoints, read_checkpoint, write_checkpoint
 from neowmind.retention import ARCHIVE_VARIABLE, BACKUP_VARIABLE, LOCKSTEP_VARIABLE
+from neowmind.qualification import keep_round
 from neowmind.learner import learning_rate
 from neowmind.step_account import read_ledger
 from neowmind.training_seeds import training_ascension, training_seed
@@ -458,19 +459,31 @@ def test_a_trial_forked_from_a_checkpoint_gets_a_new_stream_and_its_own_director
     [
         ((), "another-stream", "流名"),
         (("--network", "192x4"), "test-stream", "网络档位"),
-        (("--run-kind", "exploration", "--hosts", "3"), "test-stream", "fixing_list.hosts"),
-        (("--run-kind", "exploration", "--batch-decisions", "128"), "test-stream", "method_settings.batch_decisions"),
-        (("--run-kind", "exploration", "--group-size", "5"), "test-stream", "fixing_list.group_size"),
     ],
 )
 def test_resuming_is_refused_when_the_configuration_differs_from_the_checkpoint(stopped, fake_host, extra, stream, reason):
-    if "exploration" in extra:
-        # 当作探索阶段的一遍写的检查点：正式训练里定数清单和取法各数要和它一样。
-        doctor(latest(stopped)[0], lambda checkpoint: checkpoint["identity"]["structure"].update(run_kind="exploration"))
-
     done = run(fake_host, stopped, 3_000, *extra, stream=stream)
 
     assert done.returncode == 1 and "拒绝启动" in done.stderr and reason in done.stderr
+    assert not (stopped / "segment-0002").exists()
+
+
+@pytest.mark.parametrize(
+    "extra, reason",
+    [
+        (("--hosts", "3"), "fixing_list.hosts"),
+        (("--batch-decisions", "128"), "method_settings.batch_decisions"),
+        (("--group-size", "5"), "fixing_list.group_size"),
+    ],
+)
+def test_formal_training_is_refused_when_the_configuration_differs_from_the_checkpoint(stopped, published, extra, reason):
+    # 当作探索阶段的一遍写的检查点（开训时记下了那一轮资格）：正式训练里定数清单和取法各数要和它一样，是启动条件第 6 条。
+    doctor(latest(stopped)[0], lambda checkpoint: checkpoint["identity"]["structure"].update(run_kind="exploration"))
+    keep_round(stopped, json.loads(next(published.records.glob("*/*.json")).read_bytes()))
+
+    done = published.train(stopped, 3_000, *extra, stream="test-stream")
+
+    assert done.returncode == 1 and "第 6 条" in done.stderr and f"{reason} 从" in done.stderr, done.stderr
     assert not (stopped / "segment-0002").exists()
 
 
@@ -512,56 +525,51 @@ def test_a_trial_goes_on_with_changed_settings_and_records_what_changed(stopped,
     assert result["settings_changed"] == {"fixing_list.hosts": [HOSTS, 3]}
 
 
-def test_formal_training_goes_on_when_nothing_in_the_configuration_changed(tmp_path, fake_host, qualified):
+def test_formal_training_goes_on_when_nothing_in_the_configuration_changed(tmp_path, published):
     out = tmp_path / "out"
-    # 正式训练的每个训练段都要过准入：带上测试用的资格检查点和通过记录。
-    formal = ("--run-kind", "exploration", *qualified.arguments())
-    assert run(fake_host, out, 1_500, *formal, game=qualified.game).returncode == 0
+    # 正式训练的每个训练段都要满足启动条件：在"已公开的"检出里、带上它的通过记录和测试用的资格检查点跑。
+    assert published.train(out, 1_500).returncode == 0
 
-    done = run(fake_host, out, 2_500, *formal, game=qualified.game)
+    done = published.train(out, 2_500)
 
     assert done.returncode == 0, done.stderr
     result = record(out, 2)
     assert (result["formal"], result["run_kind"], result["simulation_steps"], result["settings_changed"]) == (True, "exploration", 2_500, {})
-    assert result["qualification"] == next(qualified.records.glob("*/*.json")).name
+    assert result["qualification"] == next(published.records.glob("*/*.json")).name
 
 
-def test_formal_training_keeps_to_the_qualification_checkpoint_it_started_with(tmp_path, fake_host, qualified):
+def test_formal_training_keeps_to_the_qualification_checkpoint_it_started_with(tmp_path, published):
     out = tmp_path / "out"
-    formal = ("--run-kind", "exploration", *qualified.arguments())
-    assert run(fake_host, out, 1_500, *formal, game=qualified.game).returncode == 0
+    assert published.train(out, 1_500).returncode == 0
     kept = json.loads((out / "qualification-round.json").read_text())
-    assert kept["qualification_checkpoint_sha256"] == hashlib.sha256(qualified.checkpoint.read_bytes()).hexdigest()
+    assert kept["qualification_checkpoint_sha256"] == hashlib.sha256(published.checkpoint.read_bytes()).hexdigest()
     # 这一遍记下的是另一份资格检查点：这次的通过记录同样完好，也不放行。
     (out / "qualification-round.json").write_text(json.dumps({**kept, "qualification_checkpoint_sha256": "0" * 64}))
 
-    done = run(fake_host, out, 2_500, *formal, game=qualified.game)
+    done = published.train(out, 2_500)
 
     assert done.returncode == 5 and "换 commit 不换资格检查点" in done.stderr
     assert not (out / "segment-0002").exists()
 
 
-def test_formal_training_that_lost_its_qualification_round_does_not_go_on(tmp_path, fake_host, qualified, monkeypatch):
+def test_formal_training_that_lost_its_qualification_round_does_not_go_on(tmp_path, published, monkeypatch):
     monkeypatch.delenv("COLAB_RELEASE_TAG", raising=False)
     out = tmp_path / "out"
-    formal = ("--run-kind", "exploration", *qualified.arguments())
-    assert run(fake_host, out, 1_500, *formal, game=qualified.game).returncode == 0
+    assert published.train(out, 1_500).returncode == 0
     # 像是从备份恢复时没放回这一份，新会话又换了镜像、新钥匙还没有通过记录：报的仍是丢了这份文件，不是没有通过记录。
     (out / "qualification-round.json").unlink()
     monkeypatch.setenv("COLAB_RELEASE_TAG", "release-colab_next")
 
-    done = run(fake_host, out, 2_500, *formal, game=qualified.game)
+    done = published.train(out, 2_500)
 
     assert done.returncode == 5 and "qualification-round.json" in done.stderr
     assert not (out / "segment-0002").exists() and not (out / "qualification-round.json").exists()
 
 
-def test_formal_training_interrupted_before_its_first_checkpoint_does_not_go_on_without_its_qualification_round(tmp_path, fake_host, qualified):
+def test_formal_training_interrupted_before_its_first_checkpoint_does_not_go_on_without_its_qualification_round(tmp_path, published):
     out = tmp_path / "out"
-    formal = ("--run-kind", "exploration", *qualified.arguments())
     slow = ("--checkpoint-interval-seconds", "0.01", "--checkpoint-write-pause-seconds", "600")
-    variables = {**environment(), "NEOWMIND_GAME_DIR": str(qualified.game)}
-    process = subprocess.Popen(command(fake_host, out, 430_000_000, *formal, *slow), cwd=REPO_ROOT, env=variables)
+    process = subprocess.Popen(published.command(out, 1_000_000, *slow), cwd=published.checkout, env=published.environment())
     try:
         deadline = time.monotonic() + 300
         while not (out / "checkpoints").is_dir() or not any(path.stat().st_size for path in (out / "checkpoints").glob("*.tmp")):
@@ -574,7 +582,7 @@ def test_formal_training_interrupted_before_its_first_checkpoint_does_not_go_on_
     # 第一个训练段已经在、还没有检查点，那一轮资格的记录又没了：不能当成第一次记下。
     (out / "qualification-round.json").unlink()
 
-    done = run(fake_host, out, 2_500, *formal, game=qualified.game)
+    done = published.train(out, 2_500)
 
     assert done.returncode == 5 and "qualification-round.json" in done.stderr
     assert not (out / "segment-0002").exists() and not (out / "qualification-round.json").exists()

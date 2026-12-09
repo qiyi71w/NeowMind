@@ -567,22 +567,33 @@ def check_round_kept(out: Path, *, first: bool) -> None:
         raise QualificationError(f"这一遍已经开训过，却没有记下用的是哪一轮资格（{path}）：从备份或存档放回这份文件再接着训")
 
 
-def keep_round(out: Path, record: dict) -> None:
-    """正式训练的一遍只用一份资格检查点（和开发池的种子文件）：第一个训练段（输出目录里还没有训练段时）建之前把它们的
-    哈希记在输出目录里，所以有训练段就一定有这份记录（准入之前由 check_round_kept 查）；之后换 commit、换环境，也要
-    在这一份上按新钥匙重做资格。这次放行的通过记录是另一轮资格的，抛 QualificationError（停下找作者）。换资格检查点
-    只有整套定数重做，那是新的一遍。"""
-    current = {"qualification_checkpoint_sha256": record["qualification_checkpoint"]["sha256"], "development_seeds_sha256": record["development_seeds_sha256"]}
+def check_kept_round(out: Path, record: dict) -> None:
+    """这一遍已经记下了用哪一轮资格时，这次放行的通过记录要是同一轮的；不是抛 QualificationError（停下找作者）。还没记下
+    时什么都不查。只读，不写。换资格检查点只有整套定数重做，那是新的一遍。"""
     path = out / ROUND_FILE
     if not path.exists():
-        write_json(path, current)
         return
     try:
         kept = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as error:
         raise QualificationError(f"这一遍记下的资格 {path} 读不出：{error}") from error
+    current = _round_of(record)
     if kept != current:
         raise QualificationError(
             f"这一遍用的资格检查点（SHA-256 {kept.get('qualification_checkpoint_sha256')}）和这次放行的通过记录里的"
             f"（{current['qualification_checkpoint_sha256']}）不同：换 commit 不换资格检查点，在原来那一份上按新钥匙重做资格生成"
         )
+
+
+def keep_round(out: Path, record: dict) -> None:
+    """正式训练的一遍只用一份资格检查点（和开发池的种子文件）：第一个训练段（输出目录里还没有训练段时）建之前把它们的
+    哈希记在输出目录里，所以有训练段就一定有这份记录（准入之前由 check_round_kept 查）；之后换 commit、换环境，也要
+    在这一份上按新钥匙重做资格。这次放行的通过记录是另一轮资格的，抛 QualificationError（见 check_kept_round）。"""
+    check_kept_round(out, record)
+    path = out / ROUND_FILE
+    if not path.exists():
+        write_json(path, _round_of(record))
+
+
+def _round_of(record: dict) -> dict:
+    return {"qualification_checkpoint_sha256": record["qualification_checkpoint"]["sha256"], "development_seeds_sha256": record["development_seeds_sha256"]}
