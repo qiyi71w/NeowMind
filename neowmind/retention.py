@@ -1029,11 +1029,10 @@ def probe_backup(storage: Storage, stream: str) -> None:
                 except OSError as error:
                     raise BackupError(f"往 {target} 写不进：{error}") from error
                 written.append(target)
-        shared = list(storage.archive.glob(f"runs/*/{CHECKPOINTS_DIRECTORY}/{name}"))
-        # glob 把查不了的当成没有；这一条流自己的那一处另外查，查不了就抛。
-        same = storage.archive / "runs" / stream / CHECKPOINTS_DIRECTORY / name
-        if same not in shared and _present(same):
-            shared.append(same)
+        # 存档里每条流都查，查不了就抛（不像 glob 那样当成没有）。
+        runs = storage.archive / "runs"
+        streams = [entry.name for entry in os.scandir(runs)] if _present(runs) else []
+        shared = [path for each in streams if _present(path := runs / each / CHECKPOINTS_DIRECTORY / name)]
     finally:
         for target in written:
             try:

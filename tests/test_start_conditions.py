@@ -199,6 +199,14 @@ def backup_run_directory_read_only(published: Published, qualified: Qualified):
     return published, [], published.environment()
 
 
+def another_archived_stream_unreadable(published: Published, qualified: Qualified):
+    # 存档里另一条流的目录查不了：说不准备份是不是链到了它，不算过。
+    older = published.archive / "runs" / "older-stream"
+    (older / "checkpoints").mkdir(parents=True)
+    older.chmod(0o000)
+    return published, [], published.environment()
+
+
 def archive_disk_too_small(published: Published, qualified: Qualified):
     # 训练目录放得下，另一块盘（在 procfs 上，可用空间是 0）放不下存档。
     return published, [], {**published.environment(), ARCHIVE_VARIABLE: "/proc/neowmind-archive"}
@@ -235,6 +243,7 @@ def archive_disk_too_small(published: Published, qualified: Qualified):
         (archive_runs_into_the_backup, {8}, 1, "另一块盘上的存档"),
         (backup_checkpoints_into_another_stream, {8}, 1, "另一块盘上的存档"),
         (backup_run_directory_read_only, {8}, 1, "往备份目录试写没成"),
+        (another_archived_stream_unreadable, {8}, 1, "往备份目录试写没成"),
     ],
 )
 def test_formal_training_is_refused_naming_the_condition_that_does_not_hold(published, qualified, tmp_path, case, conditions, code, reason):
