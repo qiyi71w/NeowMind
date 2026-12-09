@@ -74,7 +74,7 @@ if command == "new":
 if command == "sessions":
     def change(state):
         state["listed"] = state.get("listed", 0) + 1
-        if state.get("auth"):
+        if state.get("auth") or state.get("sessions_auth"):
             return "auth"
         if state.get("sessions_fail", 0) > 0:
             state["sessions_fail"] -= 1
@@ -147,7 +147,7 @@ if "-O" in options:
 if options.get("ControlMaster") == "yes":
     proxy = options["ProxyCommand"].split()
     name = proxy[proxy.index("-s") + 1]
-    if not alive(name):
+    if not alive(name) or (root / "ssh-down").exists():
         sys.exit(255)
     control.write_text(name)
     def end(*_):
@@ -260,6 +260,11 @@ def finish(result, code):
     # 留存没做成时训练程序只打印一句，退出码照旧（neowmind/train.py 的 _retain）。
     if not (runtime.parent.parent / "no-archive").exists():
         archive_and_prune()
+    unreadable = runtime.parent.parent / "unreadable-records"
+    if unreadable.exists():
+        # 收场后这一段的对局记录目录一时读不了：记下是哪个目录，测试稍后改回来。
+        unreadable.write_text(str(segment / "records"))
+        (segment / "records").chmod(0)
     sys.exit(code)
 
 while True:
@@ -282,10 +287,19 @@ while True:
         old.unlink()
 '''
 
-# rclone 前面套一层：带着 drive-down 标记时像授权过期那样失败。
+# rclone 前面套一层：带着 drive-down 标记时像授权过期那样失败；带着 drive-hang 时一直不回（测试把超时调短）；带着
+# drive-cat-fail-once 时下一次读文件失败一次。
 FAKE_RCLONE = r'''#!/bin/sh
 if [ -e "$FAKE_COLAB_DIR/drive-down" ]; then
   echo "Failed to create file system: couldn't fetch token: invalid_grant" >&2
+  exit 1
+fi
+if [ -e "$FAKE_COLAB_DIR/drive-hang" ]; then
+  exec sleep 30
+fi
+if [ "$1" = cat ] && [ -e "$FAKE_COLAB_DIR/drive-cat-fail-once" ]; then
+  rm -f "$FAKE_COLAB_DIR/drive-cat-fail-once"
+  echo "Failed to cat: googleapi: Error 503: backendError" >&2
   exit 1
 fi
 exec rclone "$@"
@@ -470,9 +484,9 @@ def test_an_authorization_error_while_grabbing_halts_without_retrying(world):
     assert colab_control.Controller(config).run() == 0
 
     assert "授权" in control_state(config)["halted"]["reason"]
-    # 已经在路上的请求不算；授权出错之后哪一路都没再发新的，列会话也只列了一次。
+    # 已经在路上的请求不算；授权出错之后哪一路都没再发新的，也没再列会话。
     assert all(name.endswith("-1") for name in world.colab()["attempts"])
-    assert world.colab()["listed"] <= 1
+    assert world.colab().get("listed", 0) == 0
 
 
 def test_a_file_pulled_again_while_it_was_uploading_stays_on_the_server_for_the_next_upload(world):
@@ -838,6 +852,7 @@ def test_a_session_that_does_not_stop_stays_recorded_and_no_other_is_grabbed(wor
 
 
 def test_a_restart_right_after_a_grab_takes_over_the_allocated_runtime(world, monkeypatch):
+    monkeypatch.setattr(colab_control.Colab, "request_seconds", 1.5)
     config = world.config()
     balance = colab_control.Colab.balance
     calls = []
@@ -972,3 +987,275 @@ def test_ssh_to_the_runtime_forwards_nothing_and_never_falls_back_to_a_direct_co
     options = dict(line.split(" ", 1) for line in shown.splitlines() if " " in line)
     assert options["forwardagent"] == "no" and options["forwardx11"] == "no"
     assert "evil-proxy" not in options.get("proxycommand", "")
+
+
+def crash_after_launch(monkeypatch, config):
+    """控制端起了训练之后自己没了；之后的 run() 是重启后的那一个。"""
+    launch = colab_control.Controller.launch
+
+    class Crash(Exception):
+        pass
+
+    def launch_then_crash(self, connection, session):
+        launch(self, connection, session)
+        raise Crash
+
+    monkeypatch.setattr(colab_control.Controller, "launch", launch_then_crash)
+    with pytest.raises(Crash):
+        colab_control.Controller(config).run()
+    monkeypatch.setattr(colab_control.Controller, "launch", launch)
+
+
+def when(condition, then, *, timeout=60.0):
+    """后台等 condition 成立后做 then。"""
+
+    def holds():
+        try:
+            return condition()
+        except ValueError:  # 假的 colab 正在改状态文件，读到了半份
+            return False
+
+    def wait():
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline and not holds():
+            time.sleep(0.02)
+        then()
+
+    thread = threading.Thread(target=wait, daemon=True)
+    thread.start()
+    return thread
+
+
+def test_drive_that_does_not_answer_at_the_start_holds_back_uploads_but_not_training(world, monkeypatch):
+    run = colab_control.Drive._run
+    monkeypatch.setattr(colab_control.Drive, "_run", lambda self, *arguments, timeout=0: run(self, *arguments, timeout=1))
+    (world.root / "drive-hang").touch()
+    config = world.config()
+    when(lambda: (config.mirror / "segment-0001" / "segment.json").exists(), (world.root / "drive-hang").unlink)
+
+    assert colab_control.Controller(config).run() == 0
+
+    state = control_state(config)
+    assert state["completed"] and not state["halted"] and len(world.colab()["attempts"]) == 1
+    assert "segment-0001/segment.json" in drive_files(world, config)
+
+
+def test_a_drive_record_that_cannot_be_read_for_a_moment_is_not_taken_for_another_runs(world):
+    config = world.config()
+    record = json.dumps({"stream": config.stream, "segment": 1, "started_at": 12345.0})
+    for base in (config.mirror, world.drive / "runs" / config.stream):
+        (base / "segment-0001").mkdir(parents=True)
+        (base / "segment-0001" / "segment.json").write_text(record)
+    (world.root / "drive-cat-fail-once").touch()
+    controller = colab_control.Controller(config)
+
+    assert controller.upload() is False
+    assert controller.upload() is True
+
+    assert not any("不是这一遍的" in alert for alert in controller.notifier.alerts)
+
+
+def test_an_upload_that_failed_partway_the_first_time_is_continued_after_a_restart(world):
+    config = world.config()
+    record = json.dumps({"stream": config.stream, "segment": 1, "started_at": 12345.0})
+    (config.mirror / "segment-0001").mkdir(parents=True)
+    (config.mirror / "segment-0001" / "segment.json").write_text(record)
+    (config.stage / "segment-0001").mkdir(parents=True)
+    (config.stage / "segment-0001" / "segment.json").write_text(record)
+    (config.stage / "checkpoints.tar.zst").write_text("packed")
+    first = colab_control.Controller(config)
+    first._save_transfers({"pulled": {"checkpoints.tar.zst": "6 1", "segment-0001/segment.json": "70 1"}, "uploaded": {}})
+
+    class FailsAfterTheFirstFile(colab_control.Drive):
+        def upload(self, source, relatives):
+            super().upload(source, relatives[:1])
+            raise colab_control.RemoteError("rclone copy 失败（1）：connection reset")
+
+    first.drive = FailsAfterTheFirstFile(config.rclone, config.drive_run)
+    assert first.upload() is False
+    assert drive_files(world, config) == ["checkpoints.tar.zst"]
+
+    restarted = colab_control.Controller(config)
+
+    assert restarted.upload() is True
+    assert drive_files(world, config) == ["checkpoints.tar.zst", "segment-0001/segment.json"]
+    assert restarted.drive_conflict is None
+
+
+def test_a_session_listing_that_fails_while_reconnecting_gives_the_full_reconnect_time_once_it_recovers(world, monkeypatch):
+    config = world.config(train_arguments=("--target-steps", "3000"), reconnect_seconds=8)
+    crash_after_launch(monkeypatch, config)
+    # 重启后第一次连没连上；随后列会话出错，出错的那一阵比重连时限还长；列会话恢复之后连接才回来。
+    (world.root / "ssh-down").touch()
+    listed = world.colab().get("listed", 0)
+    when(lambda: world.colab().get("listed", 0) > listed, lambda: world.set_colab(sessions_fail=1))
+
+    def ssh_comes_back():
+        time.sleep(0.5)
+        (world.root / "ssh-down").unlink()
+
+    when(lambda: world.colab().get("listed", 0) >= listed + 3, ssh_comes_back)
+
+    assert colab_control.Controller(config).run() == 0
+
+    assert len(world.colab()["attempts"]) == 1
+    assert [entry["outcome"] for entry in control_state(config)["sessions"]] == ["complete"]
+
+
+def test_a_restart_while_grabbing_waits_for_late_allocations_and_keeps_only_one_runtime(world, monkeypatch):
+    monkeypatch.setattr(colab_control.Colab, "request_seconds", 1.5)
+    world.set_colab(sessions=["neowmind-0ld000-1-1"])
+    (world.root / "runtimes" / "neowmind-0ld000-1-1").mkdir()
+    controller = colab_control.Controller(world.config())
+    # 上一个控制端被停时一台已经分配到了，另一路的请求还在路上、过一会儿才分配。
+    controller.state.data["grabbing"] = "neowmind-0ld000"
+
+    def allocate_the_second():
+        time.sleep(0.2)
+        (world.root / "runtimes" / "neowmind-0ld000-2-1").mkdir()
+        world.set_colab(sessions=[*world.colab()["sessions"], "neowmind-0ld000-2-1"])
+
+    late = threading.Thread(target=allocate_the_second)
+    late.start()
+
+    name = controller.grab()
+
+    late.join()
+    assert name == "neowmind-0ld000-1-1"
+    assert world.colab()["sessions"] == [name] and world.colab()["stopped"] == ["neowmind-0ld000-2-1"]
+    assert world.colab()["attempts"] == []
+
+
+def test_an_authorization_error_when_checking_the_prefix_after_412_lists_no_more_sessions(world):
+    world.set_colab(quota=True, sessions=["someone-else"], sessions_auth=True)
+    config = world.config()
+
+    assert colab_control.Controller(config).run() == 0
+
+    state = control_state(config)
+    assert "授权" in state["halted"]["reason"]
+    assert world.colab()["listed"] == 1 and len(world.colab()["attempts"]) == 1
+    # 这次的前缀留在状态里：resume 之后先认回它下面可能已经分配到的。
+    assert state["grabbing"] is not None
+
+
+def test_an_authorization_error_while_reconnecting_neither_stops_the_session_nor_lists_again(world):
+    config = world.config(train_arguments=("--target-steps", "100000"))
+    listed = []
+
+    def lose_authorization_and_the_connection():
+        listed.append(world.colab()["listed"])
+        world.set_colab(sessions_auth=True)
+        for socket in (config.home / "ssh").glob("*.sock"):
+            socket.unlink()
+
+    when(lambda: (config.mirror / "segment-0001" / "segment.json").exists(), lose_authorization_and_the_connection)
+    try:
+        assert colab_control.Controller(config).run() == 0
+
+        state = control_state(config)
+        assert "授权" in state["halted"]["reason"]
+        assert world.colab()["stopped"] == [] and state["session"]["name"] == world.colab()["sessions"][0]
+        assert world.colab()["listed"] == listed[0] + 1
+    finally:
+        for runtime in (world.root / "runtimes").iterdir():
+            (runtime / ".stopped").touch()
+
+
+def test_records_that_cannot_be_counted_for_a_moment_are_not_taken_for_an_empty_directory(world):
+    (world.root / "no-archive").touch()
+    marker = world.root / "unreadable-records"
+    marker.touch()
+    config = world.config()
+
+    def readable_again():
+        time.sleep(1)
+        Path(marker.read_text()).chmod(0o755)
+
+    restore = when(lambda: marker.read_text() != "", readable_again)
+    try:
+        assert colab_control.Controller(config).run() == 0
+    finally:
+        restore.join()
+
+    # 数不出来的那一阵不算归档了：收场后照样补做归档，还不成就原样拉到服务器上，之后才停会话。
+    assert "没归档" in control_state(config)["halted"]["reason"]
+    assert list((config.run_directory / "unarchived" / "segment-0001" / "records").iterdir())
+    assert world.colab()["sessions"] == []
+
+
+def test_a_restart_before_anything_was_uploaded_checks_the_drive_directory_again(world):
+    config = world.config()
+    config.run_directory.mkdir(parents=True)
+    # 第一个控制端看到 Drive 上还是空的，还没传任何东西就停了。
+    assert colab_control.Controller(config).upload() is True
+    theirs = world.drive / "runs" / config.stream / "segment-0001" / "segment.json"
+    theirs.parent.mkdir(parents=True)
+    theirs.write_text(json.dumps({"stream": config.stream, "segment": 1, "started_at": 12345.0}))
+
+    restarted = colab_control.Controller(config)
+
+    assert restarted.upload() is False
+    assert restarted.drive_conflict is not None
+    assert json.loads(theirs.read_text())["started_at"] == 12345.0
+
+
+def test_drive_that_does_not_answer_when_the_controller_restarts_does_not_delay_taking_over_the_session(world, monkeypatch):
+    run = colab_control.Drive._run
+    monkeypatch.setattr(colab_control.Drive, "_run", lambda self, *arguments, timeout=0: run(self, *arguments, timeout=10))
+    # 第一个控制端起了训练就没了，Drive 一直没传成；重启时 Drive 不回话。
+    (world.root / "drive-down").touch()
+    config = world.config(train_arguments=("--target-steps", "3000"))
+    crash_after_launch(monkeypatch, config)
+    (world.root / "drive-down").unlink()
+    (world.root / "drive-hang").touch()
+    started = time.monotonic()
+    pulled = []
+
+    def drive_comes_back():
+        pulled.append(time.monotonic() - started)
+        (world.root / "drive-hang").unlink()
+
+    when(lambda: (config.mirror / "segment-0001" / "segment.json").exists(), drive_comes_back)
+
+    assert colab_control.Controller(config).run() == 0
+
+    # 等 Drive 超时（10 秒）之前就认回了会话、拉过一次。
+    assert pulled[0] < 7
+    assert len(world.colab()["attempts"]) == 1
+    assert control_state(config)["completed"]
+
+
+def test_an_authorization_error_on_one_lane_stops_the_other_lanes_from_listing_sessions(world):
+    # 每个分配请求约 1 秒才回 412；第一路查前缀时授权出错，第二路的请求随后才回。
+    world.set_colab(quota=True, sessions=["someone-else"], sessions_auth=True, delay=1.0)
+    config = world.config(lanes=2, grab_period_seconds=1.0)
+
+    assert colab_control.Controller(config).run() == 0
+
+    assert "授权" in control_state(config)["halted"]["reason"]
+    assert len(world.colab()["attempts"]) == 2
+    assert world.colab()["listed"] == 1
+
+
+def test_a_restart_while_grabbing_takes_the_late_runtime_when_the_first_one_vanished_meanwhile(world, monkeypatch):
+    monkeypatch.setattr(colab_control.Colab, "request_seconds", 1.5)
+    world.set_colab(sessions=["neowmind-0ld000-1-1"])
+    controller = colab_control.Controller(world.config())
+    controller.state.data["grabbing"] = "neowmind-0ld000"
+
+    def first_reclaimed_second_allocated():
+        # 等待那一阵里，先认到的那台被收回，另一路的请求晚到。
+        time.sleep(0.2)
+        (world.root / "runtimes" / "neowmind-0ld000-2-1").mkdir(parents=True)
+        world.set_colab(sessions=["neowmind-0ld000-2-1"])
+
+    late = threading.Thread(target=first_reclaimed_second_allocated)
+    late.start()
+
+    name = controller.grab()
+
+    late.join()
+    assert name == "neowmind-0ld000-2-1"
+    assert world.colab()["sessions"] == [name] and world.colab()["stopped"] == []
+    assert world.colab()["attempts"] == []
