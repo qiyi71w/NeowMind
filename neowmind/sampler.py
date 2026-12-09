@@ -609,10 +609,19 @@ class Sampler:
             self._resume()
 
     def _send_batch(self, batch: dict) -> None:
-        """把满的批位交给学习端，连同这一刻的累计模拟步：学习率按它算。"""
+        """把满的批位交给学习端，连同这一刻的累计模拟步：学习率按它算。训练段汇总的镜像对数在这里累计：一批只在这里
+        交一次，排着的批被撤回重填、停下时丢掉的批都不算。"""
         batch["simulation_steps"] = self._seal_windows[batch["batch"]]["simulation_steps"] = self.account.completed
         self._learning = batch["slot"]
         self._learner.send(("learn", batch))
+        totals = self._totals
+        for pair in batch.get("pairs", ()):
+            totals.pairs_finished += 1
+            totals.pairs_tied += pair.outcome == 0
+            if self.candidate.probe == PROBE_PRE_CHECK:
+                tier = totals.tiers.setdefault(pair.perturbation, [0, 0, 0, 0])
+                tier[2] += 1
+                tier[3] += pair.outcome == 0
 
     def _resume(self) -> None:
         """有批位可填了：压着没回的动作现在回，没开局的宿主开局，等额度的宿主发额度。为写检查点暂停着时不做。"""
@@ -1080,18 +1089,11 @@ class Sampler:
             "slot_wait_share": window.slot_wait / elapsed,
         }
         if self.settings.method != METHOD_CONTROL:
-            # 偏好表和打完的镜像对随交批的消息走，不进批位。训练段汇总的镜像对数只算交出去的批里的。
-            tied = sum(pair.outcome == 0 for pair in extras.pairs)
+            # 偏好表和打完的镜像对随交批的消息走，不进批位。
             batch.update(preferences=extras.table(), pairs=tuple(extras.pairs))
-            self._seal_windows[self._sealed].update(rows=slot.count, pairs=len(extras.pairs), tied_pairs=tied)
-            totals = self._totals
-            totals.pairs_finished += len(extras.pairs)
-            totals.pairs_tied += tied
-            if self.candidate.probe == PROBE_PRE_CHECK:
-                for pair in extras.pairs:
-                    tier = totals.tiers.setdefault(pair.perturbation, [0, 0, 0, 0])
-                    tier[2] += 1
-                    tier[3] += pair.outcome == 0
+            self._seal_windows[self._sealed].update(
+                rows=slot.count, pairs=len(extras.pairs), tied_pairs=sum(pair.outcome == 0 for pair in extras.pairs)
+            )
         self._sealed_window = window
         self._window = _Window(now)
         self._sealed += 1

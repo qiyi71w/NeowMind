@@ -877,6 +877,36 @@ def test_a_crash_voids_the_pair_while_the_other_run_still_reaches_the_learner(be
     assert (status["candidate"]["pairs_voided"], status["candidate"]["pairs_finished"]) == (1, 0)
 
 
+def test_a_pair_in_a_full_batch_reopened_after_a_crash_is_counted_once_when_that_batch_is_handed_over(bench):
+    table = bench(hosts=3, batch=3, method="preferred", candidate=PREFERRED)
+    first, second, crashing = table.open(3, scale=SCALE)
+    for _ in range(4):
+        crashing.decide()
+    learning = table.handed_over()
+    # 第二个批位：crashing 那一局没打完的一行，加上第 0 个种子那一对两局的最后一行。满了，学习端还在学上一批，排着没交。
+    crashing.decide()
+    first.decide()
+    first.end()
+    second.decide()
+    second.end()
+    table.caught_up()
+    # crashing 崩溃：排着的那一批去掉它的行、重新接着填，first 补上一行之后再满一次。
+    table.exited(crashing)
+    assert table.verdict() == ("settled", crashing.slot, 1)
+    first.started()
+    first.decide()
+    # 这一帧让 first 待定的那一行进批位：批位又满了，两个批位都满，这一帧的动作压着不回。
+    first.ask()
+    table.caught_up()
+    table.learned(learning, scale=SCALE)
+    handed = table.handed_over()
+    assert len(handed["pairs"]) == 1
+    table.learned(handed, scale=SCALE)
+    status = table.stop()
+    # 训练段汇总只算交给学习端的批里的对：这一对随这一批交了一次，就算一次。
+    assert (status["candidate"]["pairs_finished"], status["candidate"]["pairs_tied"]) == (1, 1)
+
+
 def test_pairs_opened_before_the_first_r_carry_no_preference_and_never_reach_the_pair_step(bench):
     table = bench(hosts=2, batch=2, method="preferred", candidate=PREFERRED)
     first, second = table.open(2)
