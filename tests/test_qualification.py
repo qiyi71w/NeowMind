@@ -211,7 +211,7 @@ def drop_a_run(work: Path) -> None:
 
 
 def drop_both_records(work: Path) -> None:
-    """两遍里这一局都没有对局记录（像是走了几步后宿主崩溃），网络决策和分数都在。"""
+    """两遍里这一局都没有对局记录，网络决策和分数都在。"""
     for number in (1, 2):
         (work / f"pass-{number}" / "records" / f"{run_name(CHANGED)}.record").unlink()
 
@@ -228,7 +228,7 @@ def truncate_decisions(work: Path) -> None:
         (flip_a_score, f"种子 {SEEDS[7]}（开发池第 7 个）、进阶 0、第 3 个网络决策"),
         (change_a_host_action, f"种子 {SEEDS[7]}（开发池第 7 个）、进阶 0、模拟步序 3：对局记录第 8 行不同"),
         (drop_a_run, f"第二遍的 development-a00-g0001 里逐局的结果和这一组的 {GROUP} 局对不上"),
-        (drop_both_records, f"种子 {SEEDS[7]}（开发池第 7 个）、进阶 0：走了 12 步却没有对局记录"),
+        (drop_both_records, f"种子 {SEEDS[7]}（开发池第 7 个）、进阶 0：第 1 遍没有对局记录"),
         (truncate_decisions, "决策细节读不出"),
     ],
 )
@@ -452,6 +452,16 @@ def test_a_game_that_replays_differently_in_a_new_process_fails_the_qualificatio
     done = qualified.qualify(records, tmp_path / "work", replay_differs=[run_id(DEVELOPMENT, 0, 250)])
 
     assert done.returncode == 5 and f"重走核对：种子 {SEEDS[250]}（开发池第 250 个）、进阶 0" in done.stderr
+    assert not records.exists()
+
+
+def test_a_host_crash_in_both_passes_fails_the_qualification(qualified, tmp_path):
+    # 两遍里同一局都在第一个网络决策之后、下一帧之前宿主崩溃：步序还记着 0，宿主没写出对局记录，动作比不全。
+    records = tmp_path / "records"
+
+    done = qualified.qualify(records, tmp_path / "work", crash_runs=[CHANGED])
+
+    assert done.returncode == 5 and f"种子 {SEEDS[7]}（开发池第 7 个）、进阶 0：第 1 遍宿主崩溃" in done.stderr, done.stderr
     assert not records.exists()
 
 

@@ -550,6 +550,30 @@ def test_formal_training_that_lost_its_qualification_round_does_not_go_on(tmp_pa
     assert not (out / "segment-0002").exists() and not (out / "qualification-round.json").exists()
 
 
+def test_formal_training_interrupted_before_its_first_checkpoint_does_not_go_on_without_its_qualification_round(tmp_path, fake_host, qualified):
+    out = tmp_path / "out"
+    formal = ("--run-kind", "exploration", *qualified.arguments())
+    slow = ("--checkpoint-interval-seconds", "0.01", "--checkpoint-write-pause-seconds", "600")
+    variables = {**environment(), "NEOWMIND_GAME_DIR": str(qualified.game)}
+    process = subprocess.Popen(command(fake_host, out, 430_000_000, *formal, *slow), cwd=REPO_ROOT, env=variables)
+    try:
+        deadline = time.monotonic() + 300
+        while not (out / "checkpoints").is_dir() or not any(path.stat().st_size for path in (out / "checkpoints").glob("*.tmp")):
+            assert process.poll() is None and time.monotonic() < deadline, "没等到写了一半的检查点"
+            time.sleep(0.05)
+    finally:
+        process.kill()
+        process.wait()
+    assert (out / "segment-0001").is_dir() and not checkpoints(out)
+    # 第一个训练段已经在、还没有检查点，那一轮资格的记录又没了：不能当成第一次记下。
+    (out / "qualification-round.json").unlink()
+
+    done = run(fake_host, out, 2_500, *formal, game=qualified.game)
+
+    assert done.returncode == 5 and "qualification-round.json" in done.stderr
+    assert not (out / "segment-0002").exists() and not (out / "qualification-round.json").exists()
+
+
 def test_a_fork_interrupted_before_its_first_checkpoint_starts_again_from_the_source(stopped, tmp_path, fake_host):
     source, saved = latest(stopped)
     out = tmp_path / "fork"

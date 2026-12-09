@@ -31,6 +31,7 @@ from neowmind.evaluation import (
     ASCENSIONS,
     DECISIONS,
     DEVELOPMENT_PREFIX,
+    END_HOST_CRASH,
     FIRST_GROUP,
     RECORDS,
     Group,
@@ -50,6 +51,7 @@ MAIN_ASSEMBLY = Path("data_sts2_windows_x86_64") / "sts2.dll"
 IMAGE_VARIABLE = "COLAB_RELEASE_TAG"
 # 正式训练的一遍记下自己用的是哪一轮资格（资格检查点和开发池种子文件的哈希）：在输出目录里。
 ROUND_FILE = "qualification-round.json"
+PASS_NUMBERS = (1, 2)  # 资格生成的两遍
 # 命令行上不给帧的上限时宿主用的值，和 host/NeowMind.Protocol/Wire.cs 里的一样。评测端和采样端握手时拿宿主报的核对。
 HOST_ENTITY_LIMIT = 192
 HOST_CANDIDATE_LIMIT = 128
@@ -242,26 +244,22 @@ def read_trace(results: Path, identifier: int) -> Trace | None:
 
 
 def run_record(results: Path, identifier: int) -> bytes | None:
-    """宿主写的一局的对局记录：每一步选的动作（宿主自己走的、Crystal Sphere 代打的也在）和帧的哈希，还有结局。这一局
-    没有记录（开局前宿主就崩了）时是 None。"""
+    """宿主写的一局的对局记录：每一步选的动作（宿主自己走的、Crystal Sphere 代打的也在）和帧的哈希，还有结局。宿主
+    崩溃的局没有记录，是 None。"""
     try:
         return (results / RECORDS / f"{run_name(identifier)}.record").read_bytes()
     except FileNotFoundError:
         return None
 
 
-def record_actions(record: bytes | None) -> list[int]:
+def record_actions(record: bytes) -> list[int]:
     """对局记录里的动作序列：每一步选的是截断前候选动作里的第几个（"step 步序 方式 候选个数 选的 帧哈希 描述"）。"""
-    if record is None:
-        return []
     return [int(line.split(b" ")[4]) for line in record.split(b"\n") if line.startswith(b"step ")]
 
 
-def record_difference(a: bytes | None, b: bytes | None) -> tuple[int | None, str] | None:
+def record_difference(a: bytes, b: bytes) -> tuple[int | None, str] | None:
     """两遍同一局的对局记录第一处不同：（那一行记的模拟步序，说明）；不同的不是记一步的那一行时步序是 None。逐字节相同
     时是 None。"""
-    if a is None or b is None:
-        return None if a is b else (None, "有一遍没有对局记录")
     left, right = a.split(b"\n"), b.split(b"\n")
     for number, (x, y) in enumerate(zip(left, right), 1):
         if x != y:
@@ -351,12 +349,14 @@ def compare_passes(first: Path, second: Path, groups: list[Group]) -> str | None
 
 
 def _run_difference(first: Path, second: Path, run: dict, other: dict) -> str | None:
-    """同一局两遍的第一处不同：对局记录和网络决策里先出现的那一处。走过步却没有对局记录（走了几步后宿主崩溃）时，宿主
-    走的动作比不了，抛 Different；开局前就崩溃、一步没走的局没有记录，照常比。"""
+    """同一局两遍的第一处不同：对局记录和网络决策里先出现的那一处。宿主崩溃的局没有完整的对局记录，宿主走的动作比不全：
+    哪一遍有这样的局都抛 Different，有宿主崩溃的资格生成不算过。"""
     records = run_record(first, run["run_id"]), run_record(second, other["run_id"])
-    for record, found in zip(records, (run, other)):
-        if record is None and found.get("steps"):
-            raise Different(f"{_where(run)}：走了 {found['steps']} 步却没有对局记录，宿主走的动作比不了")
+    for number, record, found in zip(PASS_NUMBERS, records, (run, other)):
+        if found.get("end_reason") == END_HOST_CRASH:
+            raise Different(f"{_where(run)}：第 {number} 遍宿主崩溃，这一局的动作比不全")
+        if record is None:
+            raise Different(f"{_where(run)}：第 {number} 遍没有对局记录，宿主走的动作比不了")
     a, b = read_trace(first, run["run_id"]), read_trace(second, other["run_id"])
     index = first_difference(a, b)
     recorded = record_difference(*records)
@@ -403,13 +403,13 @@ def build_record(*, key: dict, current: Round, checkpoint_name: str, first: Path
                 {
                     **{name: run.get(name) for name in ("run_id", "seed", "seed_index", "ascension", "end_reason", "total_floor", "steps", "overflow_frames")},
                     "actions": record_actions(record),
-                    "record_sha256": None if record is None else hashlib.sha256(record).hexdigest(),
+                    "record_sha256": hashlib.sha256(record).hexdigest(),
                 }
             )
             tally = counts[str(run["ascension"])]
             tally["runs"] += 1
             tally["step_limit_runs"] += run["end_reason"] == "step_limit"
-            tally["host_crashes"] += run["end_reason"] == "host_crash"
+            tally["host_crashes"] += run["end_reason"] == END_HOST_CRASH  # 过了两遍互比的都是 0
             tally["overflow_frames"] += run.get("overflow_frames") or 0
             if group.index == 0:
                 first_group.append({name: run[name] for name in ("run_id", "seed", "seed_index", "ascension")} | {"trace": encode_trace(trace)})
@@ -560,10 +560,10 @@ def compare_recheck(rechecked: Path, groups: list[Group], reference: dict[int, T
 
 
 def keep_round(out: Path, record: dict, *, first: bool) -> None:
-    """正式训练的一遍只用一份资格检查点（和开发池的种子文件）：开训的第一个训练段（从零起或分出来）把它们的哈希记在
-    输出目录里；之后换 commit、换环境，也要在这一份上按新钥匙重做资格。这次放行的通过记录是另一轮资格的，或者已经
-    开训过却没有这份记录（例如从备份恢复时没放回），抛 QualificationError（停下找作者）。换资格检查点只有整套定数
-    重做，那是新的一遍。"""
+    """正式训练的一遍只用一份资格检查点（和开发池的种子文件）：第一个训练段（输出目录里还没有训练段时）建之前把它们的
+    哈希记在输出目录里，所以有训练段就一定有这份记录；之后换 commit、换环境，也要在这一份上按新钥匙重做资格。这次
+    放行的通过记录是另一轮资格的，或者已经有训练段却没有这份记录（例如从备份恢复时没放回），抛 QualificationError
+    （停下找作者）。换资格检查点只有整套定数重做，那是新的一遍。"""
     current = {"qualification_checkpoint_sha256": record["qualification_checkpoint"]["sha256"], "development_seeds_sha256": record["development_seeds_sha256"]}
     path = out / ROUND_FILE
     if not path.exists():
