@@ -140,7 +140,7 @@ newest=$(ls -d "$out"/segment-*/segment.json 2>/dev/null | tail -1)
 """
 
 # 运行时上：训练目录里还在的一局一个文件的那几种目录（records、states、decisions，它们不进镜像），各自的文件数和字节数，
-# NUL 分隔：<相对路径>\0<文件数> <字节数>\0。
+# NUL 分隔：<相对路径>\0<文件数> <字节数>\0。数不出来（find 出错）时整个脚本失败，不当成空目录。
 UNARCHIVED_SCRIPT = r"""
 set -o pipefail
 out=$1
@@ -148,7 +148,7 @@ out=$1
 cd "$out"
 find . -type d \( -name records -o -name states -o -name decisions \) -prune -print0 |
 while IFS= read -r -d '' directory; do
-  counts=$(find "$directory" -type f -printf '%s\n' | awk '{n++; s+=$1} END {printf "%d %d", n, s}')
+  counts=$(find "$directory" -type f -printf '%s\n' | awk '{n++; s+=$1} END {printf "%d %d", n, s}') || exit 1
   printf '%s\0%s\0' "${directory#./}" "$counts"
 done
 """
@@ -172,6 +172,10 @@ class ControlError(Exception):
 
 class RemoteError(Exception):
     """在运行时上执行的命令失败了，或者连接断了。"""
+
+
+class AuthError(ControlError):
+    """Colab 授权出错：不再列会话、不再发请求、不停会话（停了也确认不了），停下等作者。"""
 
 
 def check_stream_name(stream: str) -> str:
@@ -457,7 +461,7 @@ class Colab:
         return "busy", output
 
     def sessions(self) -> list[str] | None:
-        """账号现有的会话；没列出来（超时、出错）返回 None，不当成一个都没有。授权出错抛 ControlError。"""
+        """账号现有的会话；没列出来（超时、出错）返回 None，不当成一个都没有。授权出错抛 AuthError。"""
         try:
             done = self._run("sessions")
         except subprocess.TimeoutExpired:
@@ -465,7 +469,7 @@ class Colab:
         if done.returncode != 0:
             output = (done.stderr + done.stdout).strip()[-300:]
             if AUTH_ERROR.search(output):
-                raise ControlError(f"Colab 授权出错：{output}")
+                raise AuthError(f"Colab 授权出错：{output}")
             log(f"列会话失败（{done.returncode}）：{output}")
             return None
         return SESSION_LINE.findall(done.stdout)
@@ -625,8 +629,12 @@ class Drive:
         self.target = target
 
     def _run(self, *arguments: str, timeout: float = 12 * 3600) -> subprocess.CompletedProcess:
+        """超时抛 RemoteError：Drive 不回话和出错一样，只是这一次查不了、传不了。"""
         command = [self.binary, *arguments[:1], *RCLONE_FLAGS, *arguments[1:]]
-        return subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
+        try:
+            return subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired as error:
+            raise RemoteError(f"rclone {arguments[0]} 超时（{timeout:g} 秒）") from error
 
     def upload(self, source: Path, relatives: list[str]) -> None:
         """把 source 下的这几个文件传到目标下同样的位置，再按哈希核对；失败抛 RemoteError。"""
@@ -651,9 +659,13 @@ class Drive:
         return done.stdout.split()
 
     def read(self, relative: str) -> str | None:
-        """目标下一个文件的内容；没有或读不了是 None。"""
+        """目标下一个文件的内容；没有是 None，读不了抛 RemoteError。"""
         done = self._run("cat", f"{self.target}/{relative}", timeout=600)
-        return done.stdout if done.returncode == 0 else None
+        if done.returncode in (3, 4):  # rclone：目录不存在、文件不存在
+            return None
+        if done.returncode != 0:
+            raise RemoteError(f"rclone cat {relative} 失败（{done.returncode}）：{done.stderr.strip()[-300:]}")
+        return done.stdout
 
     def names(self, relative: str) -> list[str]:
         done = self._run("lsf", "--files-only", f"{self.target}/{relative}", timeout=600)
@@ -704,6 +716,8 @@ class Controller:
         self.colab = Colab(config.colab)
         self.drive = Drive(config.rclone, config.drive_run)
         self.stop_flag = config.run_directory / "stop-requested"
+        # 认定过 Drive 上的 runs/<流名>/ 是这一遍的就记下：第一次上传传到一半失败、重启之后也照样认得。
+        self.drive_owned_flag = config.run_directory / "drive-owned"
         self.transfers_path = config.run_directory / "transfers.json"
         self.upload_failed = False
         self.backlog_alerted = False
@@ -744,9 +758,11 @@ class Controller:
             return 0
         self.config.mirror.mkdir(parents=True, exist_ok=True)
         self.config.stage.mkdir(parents=True, exist_ok=True)
-        self._drive_owned()
-        if self.drive_conflict:
-            return self._halt(self.drive_conflict, upload=False)
+        # 要抢卡时先查 Drive：那里是别的一遍时一台都不抢。有会话要认回时先认回，Drive 卡着也不耽误重连，交给传 Drive 的线程去查。
+        if state["session"] is None:
+            self._drive_owned()
+            if self.drive_conflict:
+                return self._halt(self.drive_conflict, upload=False)
         self.notifier.start()
         uploader = threading.Thread(target=self._upload_in_background, daemon=True)
         uploader.start()
@@ -761,28 +777,28 @@ class Controller:
             uploader.join()
 
     def _drive_owned(self) -> bool:
-        """这一遍能不能往 Drive 上的 runs/<流名>/ 写。那里只放这一遍：这台服务器还没往那里传过东西时，那里要么没有东西，
+        """这一遍能不能往 Drive 上的 runs/<流名>/ 写。那里只放这一遍：还没认定过那里是这一遍的时候，那里要么没有东西，
         要么第一个训练段的开始时刻和这一遍的对得上，不然记下冲突（drive_conflict），不写，同一个流名在别处起过的另一遍
-        不会被覆盖。查不了时这一次不写，下次再查；拉取和管运行时照常。"""
-        if self.drive_owner_checked:
+        不会被覆盖。查过之后这个进程里不再查；开始往那里传之后记在 drive-owned 里，第一次上传传到一半失败、重启之后也照样
+        认得。查不了（出错、超时、一时读不了记录）时这一次不写，下次再查；拉取和管运行时照常。"""
+        if self.drive_owner_checked or self.drive_owned_flag.exists() or self._transfers()["uploaded"]:
             return True
-        if not self._transfers()["uploaded"]:
-            try:
-                found = self.drive.entries()
-                theirs = self.drive.read("segment-0001/segment.json") if found else None
-            except RemoteError as error:
-                self._report_drive_error(error)
-                return False
-            ours = self.config.mirror / "segment-0001" / "segment.json"
-            try:
-                same = theirs is not None and ours.exists() and json.loads(theirs)["started_at"] == json.loads(ours.read_text(encoding="utf-8"))["started_at"]
-            except (ValueError, KeyError, TypeError):
-                same = False
-            if found and not same:
-                if self.drive_conflict is None:
-                    self.drive_conflict = f"Drive 上 {self.config.drive_run} 已经有东西（{'、'.join(found[:3])}），不是这一遍的：一个流名只给一遍用，换个流名，或者把那里的东西挪走再 resume"
-                    self.notifier.alert(self.drive_conflict)
-                return False
+        try:
+            found = self.drive.entries()
+            theirs = self.drive.read("segment-0001/segment.json") if found else None
+        except RemoteError as error:
+            self._report_drive_error(error)
+            return False
+        ours = self.config.mirror / "segment-0001" / "segment.json"
+        try:
+            same = theirs is not None and ours.exists() and json.loads(theirs)["started_at"] == json.loads(ours.read_text(encoding="utf-8"))["started_at"]
+        except (ValueError, KeyError, TypeError):
+            same = False
+        if found and not same:
+            if self.drive_conflict is None:
+                self.drive_conflict = f"Drive 上 {self.config.drive_run} 已经有东西（{'、'.join(found[:3])}），不是这一遍的：一个流名只给一遍用，换个流名，或者把那里的东西挪走再 resume"
+                self.notifier.alert(self.drive_conflict)
+            return False
         self.drive_owner_checked = True
         return True
 
@@ -915,15 +931,14 @@ class Controller:
     def grab(self) -> str | None:
         """单账号多路错开重试：服务器把一个分配请求留约 30 秒才回 503，各路起步错开，任何时刻都有请求在等。先抢到的留下，
         多抢到的当场停掉。这次的会话名前缀抢之前就记进状态：控制端抢到一半被停了，重启后先认回那个前缀下已经分配到的。
-        授权出错、列不出会话、多抢到的停不掉时抛 ControlError；作者要求停下时返回 None。"""
+        授权出错、列不出会话、多抢到的停不掉时抛 ControlError（授权出错是 AuthError）；作者要求停下时返回 None。"""
         config = self.config
         stale = self.state.data.get("grabbing")
         if stale:
             kept = self._settle(stale, take=True)
-            if kept is None:
-                # 上一个控制端停下时可能还有请求在路上，服务器稍后才分配：等过那一阵再认一次。
-                time.sleep(self.colab.request_seconds / 3)
-                kept = self._settle(stale, take=True)
+            # 上一个控制端停下时可能还有请求在路上，服务器稍后才分配：已经认到一台也等过那一阵，再清一遍，只留一台。
+            time.sleep(self.colab.request_seconds / 3)
+            kept = self._settle(stale, take=True, keep=kept)
             if kept is not None:
                 log(f"认回上次抢到的 {kept}")
                 return kept
@@ -964,11 +979,14 @@ class Controller:
                     auth.append(output.strip()[-300:])
                     finished.set()
                     return
+                # 别的路已经抢到、授权出错，或者作者要求停下：不再查前缀。超时的这一次上面已经记下，收尾时照样再清一遍。
+                if finished.is_set():
+                    return
                 # 超时的请求可能其实分配到了；到了同时持有的上限也可能是自己这次占着：先看这次的前缀下有没有。
                 if result == "too_many" or output == "timeout":
                     try:
                         mine = ours_exists()
-                    except ControlError as error:
+                    except AuthError as error:
                         auth.append(str(error))
                         finished.set()
                         return
@@ -998,14 +1016,8 @@ class Controller:
             self.notifier.status = f"抢 {config.gpu}：已失败 {len(failures)} 次"
             time.sleep(1)
         if auth:
-            # 授权出错：这次的前缀下分配到的能停的停掉（列会话多半也一样出错），不重试。
-            try:
-                self._settle(base)
-                self.state.data["grabbing"] = None
-                self.state.save()
-            except ControlError as error:
-                log(f"授权出错后没能按前缀 {base} 清一遍：{error}")
-            raise ControlError(f"Colab 授权出错，没再重试：{auth[0]}")
+            # 授权出错：不再列会话、不再发请求。这次的前缀留在状态里，resume 之后先认回它下面分配到的，多的停掉。
+            raise AuthError(f"Colab 授权出错，没再重试：{auth[0]}")
         # 各路都返回了，按这次的前缀列一遍，只留一台。超时被杀掉的请求可能稍后才分配成功：过一会儿再清一遍。
         keep = self._settle(base, take=won.is_set() and not self.stop_requested())
         if timeouts.is_set():
@@ -1021,12 +1033,13 @@ class Controller:
         return keep
 
     def _settle(self, base: str, *, take: bool = False, keep: str | None = None) -> str | None:
-        """这个前缀下的会话只留一台（take 时留列出来的第一台，否则只留 keep），其余停掉；返回留下的那台。"""
+        """这个前缀下的会话只留一台（take 时留 keep，keep 没给或已经不在了就留列出来的第一台；否则只留 keep），其余停掉；
+        返回留下的那台。"""
         listed = self._sessions()
         if listed is None:
             raise ControlError(f"列不出会话，前缀 {base} 下抢到的运行时可能还在计费：去 Colab 看一眼再 resume")
         ours = [name for name in listed if name.startswith(f"{base}-")]
-        if take and keep is None and ours:
+        if take and keep not in ours and ours:
             keep = ours[0]
         for name in ours:
             if name != keep:
@@ -1040,13 +1053,15 @@ class Controller:
     def _connect(self, connection: Connection) -> bool:
         """连上运行时；确认会话在之后 reconnect_seconds 内一直连不上算失败。每次连之前先确认会话还在：colab CLI 列会话
         时会删掉本地记录里服务器上已经没有的会话，之后再按这个名字连，它会当成新会话另开一台。列不出会话时既不连也不算丢
-        （算丢会把还在跑的那台停掉），一直列不出时通知一次，接着试。授权出错抛 ControlError。"""
+        （算丢会把还在跑的那台停掉），一直列不出时通知一次，接着试；列会话恢复后重新给满 reconnect_seconds。授权出错抛
+        AuthError。"""
         began = time.monotonic()
         deadline: float | None = None
         alerted = False
         while True:
             listed = self.colab.sessions()
             if listed is None:
+                deadline = None
                 if not alerted and time.monotonic() - began >= self.config.reconnect_seconds:
                     alerted = True
                     self.notifier.alert(f"一直列不出会话，连不上 {connection.session}，接着试")
@@ -1070,6 +1085,9 @@ class Controller:
             return "lost", "连不上运行时，或者会话已经没了"
         try:
             return self._drive(connection, session, adopted, directory)
+        except AuthError:
+            # 授权出错：不停会话，会话记在状态里，resume 之后认回来。
+            raise
         except ControlError as error:
             return "halt", str(error)
         finally:
@@ -1395,9 +1413,10 @@ class Controller:
                 size = sum((config.stage / relative).stat().st_size for relative in pending)
                 self._check_backlog(size)
                 began = time.monotonic()
+                self.drive_owned_flag.touch()
                 try:
                     self.drive.upload(config.stage, sorted(pending))
-                except (RemoteError, OSError, subprocess.TimeoutExpired) as error:
+                except (RemoteError, OSError) as error:
                     self._report_drive_error(error)
                     return False
                 with self.transfers_lock:
@@ -1432,7 +1451,12 @@ class Controller:
         kept = [sequence for sequence, kind, _ in checkpoints(os.listdir(directory)) if kind == "resume"] if directory.is_dir() else []
         if not kept:
             return
-        for sequence, kind, name in checkpoints(self.drive.names("checkpoints")):
+        try:
+            listed = self.drive.names("checkpoints")
+        except RemoteError as error:
+            log(str(error))
+            return
+        for sequence, kind, name in checkpoints(listed):
             if kind == "resume" and sequence < min(kept):
                 try:
                     self.drive.delete(f"checkpoints/{name}")
