@@ -116,6 +116,13 @@ WantedBy=multi-user.target
 
 控制端停下等作者、或者这一遍走完时以退出码 0 结束，服务不会再起；它自己出错退出时，systemd 一分钟后重起，重起后认回还在的会话。
 
+Ubuntu 的自动安全更新升级 libc 这类库之后，needrestart 会重启用到旧库的服务，控制端也在其中；训练途中这样重启会断开运行时上的连接。让 needrestart 跳过它，由作者择机手动重启：
+
+```perl
+# /etc/needrestart/conf.d/neowmind-colab.conf
+$nrconf{override_rc}{qr(^neowmind-colab@.+\.service$)} = 0;
+```
+
 ## 命令
 
 ```sh
