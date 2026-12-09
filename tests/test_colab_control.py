@@ -5,6 +5,7 @@
 rclone 写的一个本地目录。
 """
 
+import fcntl
 import json
 import os
 import shutil
@@ -72,11 +73,17 @@ if command == "new":
     sys.exit(1)
 if command == "sessions":
     def change(state):
+        state["listed"] = state.get("listed", 0) + 1
+        if state.get("auth"):
+            return "auth"
         if state.get("sessions_fail", 0) > 0:
             state["sessions_fail"] -= 1
             return None
         return list(state["sessions"])
     listed = update(change)
+    if listed == "auth":
+        print("[colab] HTTP 401 Enter the authorization code")
+        sys.exit(1)
     if listed is None:
         print("[colab] request failed: connection reset", file=sys.stderr)
         sys.exit(1)
@@ -166,6 +173,9 @@ FAKE_TRAINER = r'''#!/usr/bin/env python3
 import json, os, shutil, signal, sys, tarfile, time
 from pathlib import Path
 
+if sys.argv[1:3] == ["-m", "neowmind.retention"]:
+    # 控制端补做归档。训练程序收场时已经归档过，补做只在带着 no-archive 标记时（归档一直做不成）才有区别。
+    sys.exit(1 if (Path(os.environ["FAKE_COLAB_DIR"]) / "no-archive").exists() else 0)
 arguments = sys.argv[3:]
 def option(name):
     return arguments[arguments.index(name) + 1]
@@ -212,8 +222,9 @@ stop = []
 signal.signal(signal.SIGTERM, lambda *_: stop.append(True))
 
 def archive_and_prune():
-    # 像留存那样在训练目录的 archive.json 里记下检查点的索引和打过的包：包还在存档里就不再打，不在了就另打一个带
-    # 序号的；做完把 archive.json 也拷进存档。
+    # 像留存那样在训练目录的 archive.json 里记下检查点的索引和打过的包（文件数、字节数、包名）：内容没变、包还在存档
+    # 里就不再打，不然另打一个带序号的；空目录不打。之后只清收完账的训练段（正常收场的、记了意外中断的）里的那几种目录，
+    # 最后把 archive.json 也拷进存档。
     state_path = out / "archive.json"
     state = read(state_path) if state_path.exists() else {"checkpoints": {}, "packed": {}}
     for path in checkpoints.glob("checkpoint-*.pt"):
@@ -221,22 +232,27 @@ def archive_and_prune():
     for path in sorted(out.rglob("*")):
         relative = path.relative_to(out)
         if path.is_dir() and (path.name in BULK or relative.parent.name == "host-builds"):
-            tars = state["packed"].get(str(relative), [])
-            if tars and (archive / tars[-1]).exists():
+            members = [member for member in path.rglob("*") if member.is_file()]
+            files, size = len(members), sum(member.stat().st_size for member in members)
+            packed = state["packed"].get(str(relative))
+            if not files or (packed and packed["files"] == files and packed["bytes"] == size and (archive / packed["tar"]).exists()):
                 continue
+            tars = packed["tars"] if packed else []
             name = f"{relative}.tar.zst" if not tars else f"{relative}.{len(tars) + 1}.tar.zst"
             (archive / name).parent.mkdir(parents=True, exist_ok=True)
             with tarfile.open(archive / name, "w") as file:
                 file.add(path, arcname=path.name)
-            state["packed"][str(relative)] = [*tars, name]
+            state["packed"][str(relative)] = {"files": files, "bytes": size, "tar": name, "tars": [*tars, name]}
         elif path.is_file() and not set(relative.parts) & {*BULK, "host-builds"} and path != state_path:
             target = archive / relative
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(path, target)
     write(state_path, state)
+    interrupted = {json.loads(line)["segment"] for line in interruptions.read_text().splitlines()} if interruptions.exists() else set()
     for directory in sorted(out.glob("segment-*")):
-        for name in BULK:
-            shutil.rmtree(directory / name, ignore_errors=True)
+        if read(directory / "segment.json")["result"] in ("stopped", "target_reached") or int(directory.name[8:]) in interrupted:
+            for name in BULK:
+                shutil.rmtree(directory / name, ignore_errors=True)
     shutil.copy2(state_path, archive / "archive.json")
 
 def finish(result, code):
@@ -266,6 +282,15 @@ while True:
         old.unlink()
 '''
 
+# rclone 前面套一层：带着 drive-down 标记时像授权过期那样失败。
+FAKE_RCLONE = r'''#!/bin/sh
+if [ -e "$FAKE_COLAB_DIR/drive-down" ]; then
+  echo "Failed to create file system: couldn't fetch token: invalid_grant" >&2
+  exit 1
+fi
+exec rclone "$@"
+'''
+
 
 @pytest.fixture
 def world(tmp_path, monkeypatch):
@@ -277,7 +302,7 @@ def world(tmp_path, monkeypatch):
     (fake / "colab.json").write_text(json.dumps({"attempts": [], "sessions": [], "stopped": []}))
     tools = tmp_path / "bin"
     tools.mkdir()
-    for name, body in (("colab", FAKE_COLAB), ("ssh", FAKE_SSH), ("trainer", FAKE_TRAINER)):
+    for name, body in (("colab", FAKE_COLAB), ("ssh", FAKE_SSH), ("trainer", FAKE_TRAINER), ("rclone", FAKE_RCLONE)):
         (tools / name).write_text(body)
         (tools / name).chmod(0o755)
     monkeypatch.setenv("FAKE_COLAB_DIR", str(fake))
@@ -318,6 +343,7 @@ def world(tmp_path, monkeypatch):
                 remote_root=REMOTE_ROOT,
                 colab=str(tools / "colab"),
                 ssh=str(tools / "ssh"),
+                rclone=str(tools / "rclone"),
             )
             values.update(changes)
             return colab_control.Config(**values)
@@ -326,9 +352,12 @@ def world(tmp_path, monkeypatch):
             return json.loads((fake / "colab.json").read_text())
 
         def set_colab(self, **changes):
-            state = self.colab()
-            state.update(changes)
-            (fake / "colab.json").write_text(json.dumps(state))
+            # 和假的 colab 用同一把锁：它在改状态时不会把这次的改动盖掉。
+            with open(fake / "lock", "w") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                state = self.colab()
+                state.update(changes)
+                (fake / "colab.json").write_text(json.dumps(state))
 
     return World()
 
@@ -441,8 +470,9 @@ def test_an_authorization_error_while_grabbing_halts_without_retrying(world):
     assert colab_control.Controller(config).run() == 0
 
     assert "授权" in control_state(config)["halted"]["reason"]
-    # 已经在路上的请求不算；授权出错之后哪一路都没再发新的。
+    # 已经在路上的请求不算；授权出错之后哪一路都没再发新的，列会话也只列了一次。
     assert all(name.endswith("-1") for name in world.colab()["attempts"])
+    assert world.colab()["listed"] <= 1
 
 
 def test_a_file_pulled_again_while_it_was_uploading_stays_on_the_server_for_the_next_upload(world):
@@ -463,6 +493,12 @@ def test_a_file_pulled_again_while_it_was_uploading_stays_on_the_server_for_the_
                 transfers = controller._transfers()
                 transfers["pulled"]["run.json"] = "5 2"
                 controller._save_transfers(transfers)
+
+        def entries(self):
+            return []
+
+        def read(self, relative):
+            return None
 
         def names(self, relative):
             return []
@@ -561,16 +597,16 @@ def test_steps_reached_come_from_the_checkpoint_index_of_the_training_directory(
     assert colab_control.reached_steps(tmp_path) == 900
 
 
-def test_records_left_unarchived_after_the_training_command_exits_keep_the_session_and_wait_for_the_author(world):
+def test_records_the_training_program_could_not_archive_are_copied_to_the_server_before_the_session_is_stopped(world):
     (world.root / "no-archive").touch()
     config = world.config()
 
     assert colab_control.Controller(config).run() == 0
 
-    state = control_state(config)
-    assert "没归档" in state["halted"]["reason"]
-    # 对局记录只在运行时上：会话留着，等作者处理，不停。
-    assert world.colab()["sessions"] == [state["session"]["name"]]
+    assert "没归档" in control_state(config)["halted"]["reason"]
+    # 补做归档也没成：对局记录原样拉到了服务器上，之后才停会话。
+    assert list((config.run_directory / "unarchived" / "segment-0001" / "records").iterdir())
+    assert world.colab()["sessions"] == []
 
 
 def open_runtime(world, config, name="neowmind-test-1"):
@@ -640,6 +676,56 @@ def test_files_transferred_before_an_archive_pull_failed_are_kept_for_upload(wor
     assert controller.upload() and "segment-0001/records.tar.zst" in drive_files(world, config)
 
 
+def test_an_archive_listing_that_fails_partway_keeps_the_files_the_mirror_dropped(world):
+    config = world.config()
+    controller = colab_control.Controller(config)
+    config.stage.mkdir(parents=True)
+    ledger = config.mirror / "segment-0001" / "ledgers" / "host-01"
+    ledger.parent.mkdir(parents=True)
+    ledger.write_text("pulled before")
+    connection, runtime = open_runtime(world, config)
+    (runtime / "out" / config.stream / "segment-0001").mkdir(parents=True)
+    (runtime / "out" / config.stream / "segment-0001" / "segment.json").write_text("{}")
+    unreadable = runtime / "archive" / "runs" / config.stream / "segment-0001" / "ledgers.tar.zst.d"
+    unreadable.mkdir(parents=True)
+    unreadable.chmod(0)
+    try:
+        with pytest.raises(colab_control.RemoteError):
+            controller.pull(connection, config.run_directory / "sessions" / "x")
+    finally:
+        unreadable.chmod(0o755)
+        connection.close()
+    assert (config.dropped / "segment-0001" / "ledgers" / "host-01").read_text() == "pulled before"
+
+
+def test_a_newer_revision_that_failed_to_transfer_is_not_mistaken_for_the_older_copy_of_the_same_size(world):
+    config = world.config()
+    controller = colab_control.Controller(config)
+    relative = "segment-0001/curve.json"
+    older = 1_700_000_000_200_000_000
+    staged = config.stage / relative
+    staged.parent.mkdir(parents=True)
+    staged.write_text("older")
+    os.utime(staged, ns=(older, older))
+    controller._save_transfers({"pulled": {relative: f"5 {older}"}, "uploaded": {}})
+    connection, runtime = open_runtime(world, config)
+    newer = runtime / "archive" / "runs" / config.stream / relative
+    newer.parent.mkdir(parents=True)
+    newer.write_text("newer")
+    os.utime(newer, ns=(older + 500_000_000, older + 500_000_000))
+    try:
+        newer.chmod(0)
+        with pytest.raises(colab_control.RemoteError):
+            controller._pull_archive(connection)
+        newer.chmod(0o644)
+        controller._pull_archive(connection)
+    finally:
+        newer.chmod(0o644)
+        connection.close()
+    assert controller.upload()
+    assert (world.drive / "runs" / config.stream / relative).read_text() == "newer"
+
+
 def test_a_session_lost_before_the_first_periodic_pull_still_counts_as_one_interruption(world):
     config = world.config(train_arguments=("--target-steps", "6000"), sync_minutes=10)
     controller = colab_control.Controller(config)
@@ -679,6 +765,63 @@ def test_a_failed_session_listing_after_a_grab_does_not_lose_the_allocated_runti
     name = colab_control.Controller(config).grab()
 
     assert name is not None and world.colab()["sessions"] == [name]
+
+
+def test_a_session_listing_that_keeps_failing_while_adopting_does_not_give_up_the_running_session(world, monkeypatch):
+    config = world.config(train_arguments=("--target-steps", "3000"))
+    launch = colab_control.Controller.launch
+
+    class Crash(Exception):
+        pass
+
+    def launch_then_crash(self, connection, session):
+        launch(self, connection, session)
+        raise Crash
+
+    monkeypatch.setattr(colab_control.Controller, "launch", launch_then_crash)
+    with pytest.raises(Crash):
+        colab_control.Controller(config).run()
+    monkeypatch.setattr(colab_control.Controller, "launch", launch)
+    # 重启后列会话连着失败，比重连的时限还久。
+    world.set_colab(sessions_fail=2)
+
+    assert colab_control.Controller(config).run() == 0
+
+    assert len(world.colab()["attempts"]) == 1 and world.colab()["stopped"] == world.colab()["attempts"]
+    assert [entry["outcome"] for entry in control_state(config)["sessions"]] == ["complete"]
+
+
+def test_a_restart_while_a_request_was_still_pending_takes_the_runtime_it_got_later(world, monkeypatch):
+    monkeypatch.setattr(colab_control.Colab, "request_seconds", 1.5)
+    controller = colab_control.Controller(world.config())
+    # 上一个控制端记下了前缀，被停时还有一个请求在路上，服务器过一会儿才分配。
+    controller.state.data["grabbing"] = "neowmind-0ld000"
+    late = threading.Timer(0.2, lambda: world.set_colab(sessions=["neowmind-0ld000-2-1"]))
+    late.start()
+
+    name = controller.grab()
+
+    late.join()
+    assert name == "neowmind-0ld000-2-1" and world.colab()["attempts"] == []
+
+
+def test_drive_being_unreachable_at_the_start_holds_back_uploads_but_not_training(world):
+    (world.root / "drive-down").touch()
+    config = world.config()
+
+    def drive_comes_back_once_training_was_pulled():
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline and not (config.mirror / "segment-0001" / "segment.json").exists():
+            time.sleep(0.05)
+        (world.root / "drive-down").unlink()
+
+    watcher = threading.Thread(target=drive_comes_back_once_training_was_pulled, daemon=True)
+    watcher.start()
+    assert colab_control.Controller(config).run() == 0
+
+    state = control_state(config)
+    assert state["completed"] and not state["halted"] and len(world.colab()["attempts"]) == 1
+    assert "segment-0001/segment.json" in drive_files(world, config)
 
 
 def test_a_session_that_does_not_stop_stays_recorded_and_no_other_is_grabbed(world):

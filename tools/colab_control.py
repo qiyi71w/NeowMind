@@ -139,11 +139,26 @@ newest=$(ls -d "$out"/segment-*/segment.json 2>/dev/null | tail -1)
 [ -n "$newest" ] && basename "$(dirname "$newest")" || echo
 """
 
-# 运行时上：训练目录里还没归档的一局一个文件的目录（训练程序归档成功后会清掉），一行一个。
+# 运行时上：训练目录里还在的一局一个文件的那几种目录（records、states、decisions，它们不进镜像），各自的文件数和字节数，
+# NUL 分隔：<相对路径>\0<文件数> <字节数>\0。
 UNARCHIVED_SCRIPT = r"""
+set -o pipefail
 out=$1
 [ -d "$out" ] || exit 0
-find "$out" -type d \( -name records -o -name states -o -name decisions \) -printf '%P\n' | head -5
+cd "$out"
+find . -type d \( -name records -o -name states -o -name decisions \) -prune -print0 |
+while IFS= read -r -d '' directory; do
+  counts=$(find "$directory" -type f -printf '%s\n' | awk '{n++; s+=$1} END {printf "%d %d", n, s}')
+  printf '%s\0%s\0' "${directory#./}" "$counts"
+done
+"""
+
+# 运行时上：补做训练程序收场时没做成的归档。
+ARCHIVE_SCRIPT = r"""
+set -euo pipefail
+root=$1 out=$2
+cd "$root/src"
+NEOWMIND_ARCHIVE_DIR="$root/archive" .venv/bin/python -m neowmind.retention archive --out "$out" >/dev/null
 """
 
 
@@ -442,13 +457,16 @@ class Colab:
         return "busy", output
 
     def sessions(self) -> list[str] | None:
-        """账号现有的会话；没列出来（超时、出错）返回 None，不当成一个都没有。"""
+        """账号现有的会话；没列出来（超时、出错）返回 None，不当成一个都没有。授权出错抛 ControlError。"""
         try:
             done = self._run("sessions")
         except subprocess.TimeoutExpired:
             return None
         if done.returncode != 0:
-            log(f"列会话失败（{done.returncode}）：{(done.stderr or done.stdout).strip()[-300:]}")
+            output = (done.stderr + done.stdout).strip()[-300:]
+            if AUTH_ERROR.search(output):
+                raise ControlError(f"Colab 授权出错：{output}")
+            log(f"列会话失败（{done.returncode}）：{output}")
             return None
         return SESSION_LINE.findall(done.stdout)
 
@@ -572,7 +590,8 @@ class Connection:
 
     def rsync(self, *arguments: str, timeout: float = 3600) -> None:
         # --timeout：连接卡住 5 分钟没动静就算失败，下一轮再拉，不一直挂着。
-        command = [self.config.rsync, "-a", "--timeout=300", "-e", self.rsh(), *arguments]
+        # --modify-window=-1：修改时刻比到纳秒。默认只比到秒，大小一样、同一秒里改过的文件会被当成没变。
+        command = [self.config.rsync, "-a", "--modify-window=-1", "--timeout=300", "-e", self.rsh(), *arguments]
         try:
             done = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
         except subprocess.TimeoutExpired as error:
@@ -688,6 +707,9 @@ class Controller:
         self.transfers_path = config.run_directory / "transfers.json"
         self.upload_failed = False
         self.backlog_alerted = False
+        # Drive 上的 runs/<流名>/ 查过是这一遍的；查出是别的一遍时记下说明，不写。
+        self.drive_owner_checked = False
+        self.drive_conflict: str | None = None
         # 拉取在管运行时的循环里，传 Drive 在后台线程里：Drive 慢下来不耽误查状态、按时换会话和发现断线。
         self.transfers_lock = threading.Lock()
         self.upload_lock = threading.Lock()
@@ -722,10 +744,9 @@ class Controller:
             return 0
         self.config.mirror.mkdir(parents=True, exist_ok=True)
         self.config.stage.mkdir(parents=True, exist_ok=True)
-        try:
-            self._check_drive_owner()
-        except ControlError as error:
-            return self._halt(str(error), upload=False)
+        self._drive_owned()
+        if self.drive_conflict:
+            return self._halt(self.drive_conflict, upload=False)
         self.notifier.start()
         uploader = threading.Thread(target=self._upload_in_background, daemon=True)
         uploader.start()
@@ -739,25 +760,42 @@ class Controller:
             self.upload_now.set()
             uploader.join()
 
-    def _check_drive_owner(self) -> None:
-        """Drive 上的 runs/<流名>/ 只放这一遍：这台服务器还没往那里传过东西时，那里要么没有东西，要么第一个训练段的开始
-        时刻和这一遍的对得上。同一个流名在别处起过的另一遍不会被这一遍覆盖。"""
-        if self._transfers()["uploaded"]:
-            return
-        try:
-            found = self.drive.entries()
-            theirs = self.drive.read("segment-0001/segment.json") if found else None
-        except RemoteError as error:
-            raise ControlError(f"查不了 Drive 上 {self.config.drive_run} 有没有别的东西：{error}") from error
-        if not found:
-            return
-        ours = self.config.mirror / "segment-0001" / "segment.json"
-        try:
-            if theirs is not None and ours.exists() and json.loads(theirs)["started_at"] == json.loads(ours.read_text(encoding="utf-8"))["started_at"]:
-                return
-        except (ValueError, KeyError, TypeError):
-            pass
-        raise ControlError(f"Drive 上 {self.config.drive_run} 已经有东西（{'、'.join(found[:3])}），不是这一遍的：一个流名只给一遍用，换个流名，或者把那里的东西挪走再 resume")
+    def _drive_owned(self) -> bool:
+        """这一遍能不能往 Drive 上的 runs/<流名>/ 写。那里只放这一遍：这台服务器还没往那里传过东西时，那里要么没有东西，
+        要么第一个训练段的开始时刻和这一遍的对得上，不然记下冲突（drive_conflict），不写，同一个流名在别处起过的另一遍
+        不会被覆盖。查不了时这一次不写，下次再查；拉取和管运行时照常。"""
+        if self.drive_owner_checked:
+            return True
+        if not self._transfers()["uploaded"]:
+            try:
+                found = self.drive.entries()
+                theirs = self.drive.read("segment-0001/segment.json") if found else None
+            except RemoteError as error:
+                self._report_drive_error(error)
+                return False
+            ours = self.config.mirror / "segment-0001" / "segment.json"
+            try:
+                same = theirs is not None and ours.exists() and json.loads(theirs)["started_at"] == json.loads(ours.read_text(encoding="utf-8"))["started_at"]
+            except (ValueError, KeyError, TypeError):
+                same = False
+            if found and not same:
+                if self.drive_conflict is None:
+                    self.drive_conflict = f"Drive 上 {self.config.drive_run} 已经有东西（{'、'.join(found[:3])}），不是这一遍的：一个流名只给一遍用，换个流名，或者把那里的东西挪走再 resume"
+                    self.notifier.alert(self.drive_conflict)
+                return False
+        self.drive_owner_checked = True
+        return True
+
+    def _report_drive_error(self, error: Exception) -> None:
+        """Drive 出错只在这一阵第一次出错时通知；传成功一次之后重新计。"""
+        if not self.upload_failed:
+            # OAuth 应用停在 Testing 时授权约 7 天过期，rclone 报 invalid_grant。
+            if "invalid_grant" in str(error):
+                remote = self.config.drive.split(":", 1)[0]
+                self.notifier.alert(f"Drive 授权过期了，要重新授权（rclone config reconnect {remote}:）；在那之前拉来的先积在服务器上")
+            else:
+                self.notifier.alert(f"传 Drive 失败，下一轮再传：{error}")
+        self.upload_failed = True
 
     def _upload_in_background(self) -> None:
         while not self.uploader_stopped.is_set():
@@ -772,55 +810,64 @@ class Controller:
 
     def _loop(self) -> int:
         while True:
-            self.upload_now.set()
-            session = self.state.data["session"]
-            adopted = session is not None
-            if session is None:
-                # 作者要求停下时有会话的先认回来，在会话里按正常停下的方式停训练、拉完再停会话；没有会话才直接停下。
-                if self.stop_requested():
-                    return self._halt("作者要求停下")
-                try:
-                    name = self.grab()
-                except ControlError as error:
-                    return self._halt(str(error))
-                if name is None:
-                    return self._halt("作者要求停下")
-                session = {"name": name, "started_at": time.time(), "phase": "preparing", "balance_start": self.colab.balance()}
-                self.state.data["session"] = session
-                self.state.data["grabbing"] = None
-                self.state.save()
-            if session.get("ending") is None:
-                outcome, detail = self.drive_session(session, adopted)
-                if outcome == "hold":
-                    # 运行时上还有只在那里的东西：会话留着，等作者处理。
-                    return self._halt(detail)
-                session["ending"] = {"outcome": outcome, "detail": detail}
-                self.state.save()
-            outcome, detail = session["ending"]["outcome"], session["ending"]["detail"]
-            if not self._release(session["name"]):
-                return self._halt(f"会话 {session['name']} 没停掉，还在计费：去 Colab 停掉它再 resume")
-            self._record_end(session, outcome, detail)
-            if outcome == "complete":
-                while not self.upload():
-                    time.sleep(self.config.sync_minutes * 60)
-                self.state.data["completed"] = {"at": time.time(), "detail": detail}
-                self.state.save()
-                self.notifier.halt(f"这一遍走完了：{detail}")
-                return 0
-            if outcome == "halt":
-                return self._halt(detail)
-            if outcome == "lost":
-                newest = newest_checkpoint(self.config.mirror / "checkpoints")
-                losses = self.state.data["losses"]
-                losses["count"] = losses["count"] + 1 if losses["checkpoint"] == newest else 1
-                losses["checkpoint"] = newest
-                self.state.save()
-                if losses["count"] >= LOSS_LIMIT:
-                    return self._halt(f"连续丢了 {losses['count']} 个会话，拉到的最新检查点一直是 {newest}：{detail}")
-                self.notifier.alert(f"会话 {session['name']} 丢了，换一台从 {newest or '零'} 接着训：{detail}")
-            else:
-                self.state.data["losses"] = {"count": 0, "checkpoint": None}
-                self.state.save()
+            try:
+                result = self._turn()
+            except ControlError as error:
+                # 授权出错、列不出会话这类要作者处理的：当前会话（如果有）照样记在状态里，resume 之后认回来。
+                return self._halt(str(error))
+            if result is not None:
+                return result
+
+    def _turn(self) -> int | None:
+        """抢或认回一个会话，管到它结束、确认停掉；这一遍到此为止时返回退出码，接着换一台时返回 None。"""
+        self.upload_now.set()
+        if self.drive_conflict:
+            return self._halt(self.drive_conflict, upload=False)
+        session = self.state.data["session"]
+        adopted = session is not None
+        if session is None:
+            # 作者要求停下时有会话的先认回来，在会话里按正常停下的方式停训练、拉完再停会话；没有会话才直接停下。
+            if self.stop_requested():
+                return self._halt("作者要求停下")
+            name = self.grab()
+            if name is None:
+                return self._halt("作者要求停下")
+            session = {"name": name, "started_at": time.time(), "phase": "preparing", "balance_start": self.colab.balance()}
+            self.state.data["session"] = session
+            self.state.data["grabbing"] = None
+            self.state.save()
+        if session.get("ending") is None:
+            outcome, detail = self.drive_session(session, adopted)
+            session["ending"] = {"outcome": outcome, "detail": detail}
+            self.state.save()
+        outcome, detail = session["ending"]["outcome"], session["ending"]["detail"]
+        if not self._release(session["name"]):
+            return self._halt(f"会话 {session['name']} 没停掉，还在计费：去 Colab 停掉它再 resume")
+        self._record_end(session, outcome, detail)
+        if outcome == "complete":
+            while not self.upload():
+                if self.drive_conflict:
+                    return self._halt(self.drive_conflict, upload=False)
+                time.sleep(self.config.sync_minutes * 60)
+            self.state.data["completed"] = {"at": time.time(), "detail": detail}
+            self.state.save()
+            self.notifier.halt(f"这一遍走完了：{detail}")
+            return 0
+        if outcome == "halt":
+            return self._halt(detail)
+        if outcome == "lost":
+            newest = newest_checkpoint(self.config.mirror / "checkpoints")
+            losses = self.state.data["losses"]
+            losses["count"] = losses["count"] + 1 if losses["checkpoint"] == newest else 1
+            losses["checkpoint"] = newest
+            self.state.save()
+            if losses["count"] >= LOSS_LIMIT:
+                return self._halt(f"连续丢了 {losses['count']} 个会话，拉到的最新检查点一直是 {newest}：{detail}")
+            self.notifier.alert(f"会话 {session['name']} 丢了，换一台从 {newest or '零'} 接着训：{detail}")
+        else:
+            self.state.data["losses"] = {"count": 0, "checkpoint": None}
+            self.state.save()
+        return None
 
     def _halt(self, reason: str, *, upload: bool = True) -> int:
         if upload:
@@ -873,6 +920,10 @@ class Controller:
         stale = self.state.data.get("grabbing")
         if stale:
             kept = self._settle(stale, take=True)
+            if kept is None:
+                # 上一个控制端停下时可能还有请求在路上，服务器稍后才分配：等过那一阵再认一次。
+                time.sleep(self.colab.request_seconds / 3)
+                kept = self._settle(stale, take=True)
             if kept is not None:
                 log(f"认回上次抢到的 {kept}")
                 return kept
@@ -914,10 +965,17 @@ class Controller:
                     finished.set()
                     return
                 # 超时的请求可能其实分配到了；到了同时持有的上限也可能是自己这次占着：先看这次的前缀下有没有。
-                if (result == "too_many" or output == "timeout") and ours_exists():
-                    won.set()
-                    finished.set()
-                    return
+                if result == "too_many" or output == "timeout":
+                    try:
+                        mine = ours_exists()
+                    except ControlError as error:
+                        auth.append(str(error))
+                        finished.set()
+                        return
+                    if mine:
+                        won.set()
+                        finished.set()
+                        return
                 if result == "too_many":
                     single.set()
                 # 每路一个周期约 grab_period_seconds（请求本身约占 30 秒），另加一点抖动。
@@ -939,17 +997,23 @@ class Controller:
                 self.notifier.alert(f"抢了 {config.grab_alert_hours:g} 小时还没抢到 {config.gpu}，接着抢")
             self.notifier.status = f"抢 {config.gpu}：已失败 {len(failures)} 次"
             time.sleep(1)
+        if auth:
+            # 授权出错：这次的前缀下分配到的能停的停掉（列会话多半也一样出错），不重试。
+            try:
+                self._settle(base)
+                self.state.data["grabbing"] = None
+                self.state.save()
+            except ControlError as error:
+                log(f"授权出错后没能按前缀 {base} 清一遍：{error}")
+            raise ControlError(f"Colab 授权出错，没再重试：{auth[0]}")
         # 各路都返回了，按这次的前缀列一遍，只留一台。超时被杀掉的请求可能稍后才分配成功：过一会儿再清一遍。
-        keep = self._settle(base, take=won.is_set() and not auth and not self.stop_requested())
+        keep = self._settle(base, take=won.is_set() and not self.stop_requested())
         if timeouts.is_set():
             time.sleep(self.colab.request_seconds / 3)
             self._settle(base, keep=keep)
-        if auth or keep is None:
+        if keep is None:
             self.state.data["grabbing"] = None
             self.state.save()
-        if auth:
-            raise ControlError(f"Colab 授权出错，没再重试：{auth[0]}")
-        if keep is None:
             return None
         log(f"抢到 {config.gpu}：{keep}，之前失败 {len(failures)} 次")
         if alerted:
@@ -974,21 +1038,31 @@ class Controller:
     # ---- 一个会话 ----
 
     def _connect(self, connection: Connection) -> bool:
-        """连上运行时，reconnect_seconds 内一直连不上算失败。每次连之前先确认会话还在：colab CLI 列会话时会删掉本地
-        记录里服务器上已经没有的会话，之后再按这个名字连，它会当成新会话另开一台。列不出会话时不连，等下一次。"""
-        deadline = time.monotonic() + self.config.reconnect_seconds
+        """连上运行时；确认会话在之后 reconnect_seconds 内一直连不上算失败。每次连之前先确认会话还在：colab CLI 列会话
+        时会删掉本地记录里服务器上已经没有的会话，之后再按这个名字连，它会当成新会话另开一台。列不出会话时既不连也不算丢
+        （算丢会把还在跑的那台停掉），一直列不出时通知一次，接着试。授权出错抛 ControlError。"""
+        began = time.monotonic()
+        deadline: float | None = None
+        alerted = False
         while True:
             listed = self.colab.sessions()
-            if listed is not None and connection.session not in listed:
+            if listed is None:
+                if not alerted and time.monotonic() - began >= self.config.reconnect_seconds:
+                    alerted = True
+                    self.notifier.alert(f"一直列不出会话，连不上 {connection.session}，接着试")
+            elif connection.session not in listed:
                 return False
-            if listed is not None and connection.open(min(60.0, max(1.0, deadline - time.monotonic()))):
-                return True
-            if time.monotonic() >= deadline:
-                return False
+            else:
+                if deadline is None:
+                    deadline = time.monotonic() + self.config.reconnect_seconds
+                if connection.open(min(60.0, max(1.0, deadline - time.monotonic()))):
+                    return True
+                if time.monotonic() >= deadline:
+                    return False
             time.sleep(5)
 
     def drive_session(self, session: dict, adopted: bool) -> tuple[str, str]:
-        """管一个会话直到它结束：complete、continue（换一台接着训）、lost、halt、hold（停下等作者，会话留着）；连同说明。"""
+        """管一个会话直到它结束：complete、continue（换一台接着训）、lost、halt；连同说明。"""
         config = self.config
         directory = config.run_directory / "sessions" / session["name"]
         connection = Connection(config, session["name"], directory / "ssh.log")
@@ -1029,13 +1103,21 @@ class Controller:
                 if status.startswith("exit "):
                     code = int(status.split()[1])
                     self.pull(connection, directory)
-                    left = connection.script(UNARCHIVED_SCRIPT, config.remote_out, timeout=120).split()
+                    left = self._unarchived(connection)
                     if left:
-                        return "hold", (
-                            f"训练命令退出了（退出码 {code}），运行时上还有没归档的 {'、'.join(left)}，它们只在运行时上，会话留着没停："
-                            f"在运行时上补做归档（neowmind.retention archive，设上 NEOWMIND_ARCHIVE_DIR）后 resume"
-                        )
+                        log(f"训练程序没把 {'、'.join(left[:3])} 归档进存档，补做一次")
+                        try:
+                            connection.script(ARCHIVE_SCRIPT, config.remote_root, config.remote_out, timeout=3 * 3600)
+                        except RemoteError as error:
+                            log(f"补做归档没成：{error}")
+                        self.pull(connection, directory)
+                        left = self._unarchived(connection)
                     outcome, detail = judge_exit(code, newest_record(config.mirror), requested, reached_steps(config.mirror), config.target_steps)
+                    if left:
+                        # 这些只在运行时上：原样拉到服务器上再停会话。拉不成抛 RemoteError，下一轮连同上面再来一遍。
+                        self._pull_unarchived(connection, left)
+                        more = f" 等 {len(left)} 个目录" if len(left) > 3 else ""
+                        return "halt", f"{detail}；没归档的 {'、'.join(left[:3])}{more}（训练程序收场时和补做时都没归档成）原样拉到了服务器上的 unarchived/ 下，要补进存档"
                     if outcome == "continue" and requested is None:
                         self.notifier.alert(detail)
                     if requested == "author" and outcome == "continue":
@@ -1199,8 +1281,8 @@ class Controller:
     def _pull_archive(self, connection: Connection) -> None:
         config = self.config
         command = (
-            f"d={shlex.quote(config.remote_archive)}; [ -d \"$d\" ] && "
-            "find \"$d\" -type f ! -name '*.tmp' ! -name '.mtime-probe-*' -printf '%P\\0%s\\0%T@\\0' || true"
+            f"d={shlex.quote(config.remote_archive)}; if [ -d \"$d\" ]; then "
+            "find \"$d\" -type f ! -name '*.tmp' ! -name '.mtime-probe-*' -printf '%P\\0%s\\0%T@\\0'; fi"
         )
         fields = connection.run(command).split("\0")[:-1]
         if len(fields) % 3:
@@ -1249,19 +1331,59 @@ class Controller:
         self._check_backlog(sum((config.stage / relative).stat().st_size for relative in waiting))
 
     def _landed(self, relative: str, signature: str) -> bool:
-        """服务器上这个文件是不是列表里那一版（大小一样，修改时刻差不到一秒：rsync 保留修改时刻）。"""
+        """服务器上这个文件就是列表里那一版：大小和修改时刻（到纳秒，rsync 保留）都一样。"""
         size, mtime = (int(part) for part in signature.split())
         try:
             status = (self.config.stage / relative).lstat()
         except OSError:
             return False
-        return stat.S_ISREG(status.st_mode) and status.st_size == size and abs(status.st_mtime_ns - mtime) < 1_000_000_000
+        return stat.S_ISREG(status.st_mode) and status.st_size == size and status.st_mtime_ns == mtime
+
+    def _unarchived(self, connection: Connection) -> list[str]:
+        """运行时训练目录里还在、却没有对得上的包已经拉到服务器上（或传到 Drive）的那几种目录。对得上：训练目录的
+        archive.json 里记的这个目录的文件数、字节数和现在一样，记的包在拉来或传过的文件里。"""
+        config = self.config
+        fields = connection.script(UNARCHIVED_SCRIPT, config.remote_out, timeout=600).split("\0")[:-1]
+        if len(fields) % 2:
+            raise RemoteError("训练目录里那几种目录的列表不完整")
+        try:
+            packed = json.loads((config.mirror / "archive.json").read_text(encoding="utf-8")).get("packed", {})
+        except (OSError, ValueError):
+            packed = {}
+        with self.transfers_lock:
+            transfers = self._transfers()
+        have = transfers["pulled"].keys() | transfers["uploaded"].keys()
+        left = []
+        for index in range(0, len(fields), 2):
+            relative, counts = fields[index], fields[index + 1].split()
+            if not safe_relative(relative):
+                log(f"训练目录里有个名字不对的目录，没管：{relative!r}")
+                continue
+            entry = packed.get(relative) or {}
+            if counts != ["0", "0"] and ([str(entry.get("files")), str(entry.get("bytes"))] != counts or entry.get("tar") not in have):
+                left.append(relative)
+        return left
+
+    def _pull_unarchived(self, connection: Connection, left: list[str]) -> None:
+        """把训练目录里没归档的那几种目录原样拉到服务器上的 unarchived/ 下。"""
+        config = self.config
+        target = config.run_directory / "unarchived"
+        target.mkdir(parents=True, exist_ok=True)
+        files = config.run_directory / ".unarchived.txt"
+        files.write_text("".join(f"{relative}\0" for relative in left), encoding="utf-8")
+        try:
+            connection.rsync(*PULL_OPTIONS, "-r", "--from0", f"--files-from={files}", connection.remote(f"{config.remote_out}/"), f"{target}/", timeout=6 * 3600)
+        finally:
+            files.unlink(missing_ok=True)
+        log(f"没归档的 {len(left)} 个目录拉到了 {target}")
 
     def upload(self) -> bool:
         """拉到服务器还没传的文件传到 Drive 并核对；传完删掉服务器上的，只留宿主构建的包。Drive 上的续训检查点也只留
         训练目录里还有的那几份。没有剩下要传的返回 True。"""
         config = self.config
         with self.upload_lock:
+            if not self._drive_owned():
+                return False
             with self.transfers_lock:
                 transfers = self._transfers()
                 pending = {
@@ -1276,14 +1398,7 @@ class Controller:
                 try:
                     self.drive.upload(config.stage, sorted(pending))
                 except (RemoteError, OSError, subprocess.TimeoutExpired) as error:
-                    if not self.upload_failed:
-                        # OAuth 应用停在 Testing 时授权约 7 天过期，rclone 报 invalid_grant。
-                        if "invalid_grant" in str(error):
-                            remote = config.drive.split(":", 1)[0]
-                            self.notifier.alert(f"Drive 授权过期了，要重新授权（rclone config reconnect {remote}:）；在那之前拉来的先积在服务器上")
-                        else:
-                            self.notifier.alert(f"传 Drive 失败，下一轮再传：{error}")
-                    self.upload_failed = True
+                    self._report_drive_error(error)
                     return False
                 with self.transfers_lock:
                     transfers = self._transfers()
