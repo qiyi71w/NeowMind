@@ -1,0 +1,248 @@
+"""正式训练的启动条件：八条逐条造一个不满足的情形，每次都拒绝启动、说出是哪一条、什么都不写；受控的输入下全部满足时
+放行，各条的核对结果记进训练段的记录和这一遍的说明；同样不满足的情形下试跑照常启动。
+
+起正式训练的命令都在 tests/published.py 的"已公开的"检出里跑，进程是真的，宿主是假宿主。
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+import sys
+from collections.abc import Callable
+from pathlib import Path
+
+import pytest
+
+from neowmind.checkpoint import list_checkpoints, read_checkpoint, write_checkpoint
+from neowmind.evaluation import RUN_EXPLORATION, RUN_FINAL
+from neowmind.qualification import record_digest
+from neowmind.retention import ARCHIVE_VARIABLE, BACKUP_VARIABLE, WORKING_DISKS_VARIABLE
+from neowmind.start_conditions import end_pool_seeds
+from published import FORMAL, Published, bind, commit, git
+from qualified import FAKE_LIMITS, Qualified
+
+TARGET = 1_500
+
+
+def unmet(stderr: str) -> set[int]:
+    """拒绝启动时报出的不满足的那几条。"""
+    return {int(number) for number in re.findall(r"^第 (\d) 条（", stderr, re.MULTILINE)}
+
+
+def rewrite(path: Path, change: Callable[[dict], None]) -> None:
+    record = json.loads(path.read_text())
+    change(record)
+    path.write_text(json.dumps(record))
+
+
+# ---- 每条造一个不满足的情形 ----
+# 各情形改 published（或者在新的 commit 上重新备齐别的几样），给出要用的 Published、多加的参数和环境变量。
+
+Case = Callable[[Published, Qualified], tuple[Published, list[str], dict[str, str]]]
+
+
+def uncommitted(published: Published, qualified: Qualified):
+    (published.checkout / "notes.txt").write_text("还没提交")
+    return published, [], published.environment()
+
+
+def not_pushed(published: Published, qualified: Qualified):
+    # 新的 commit 只加了一个文件，没推送；设计文档和定数清单还是已推送的那一版。在新的 commit 上重新备齐别的几样。
+    (published.checkout / "notes.txt").write_text("没推送")
+    commit(published.checkout, push=False)
+    moved = bind(qualified, published.checkout.parent, published.checkout)
+    return moved, [], moved.environment()
+
+
+def host_built_elsewhere(published: Published, qualified: Qualified):
+    (published.host.parent / "build-source.txt").write_text(f"commit {'0' * 40}\ndirty false\n")
+    return published, [], published.environment()
+
+
+def document_not_published(published: Published, qualified: Qualified):
+    git(published.checkout, "rm", "-q", "docs/experiment-design.md")
+    commit(published.checkout, push=True)
+    moved = bind(qualified, published.checkout.parent, published.checkout)
+    return moved, [], moved.environment()
+
+
+def lockstep_missing(published: Published, qualified: Qualified):
+    published.lockstep.unlink()
+    return published, [], published.environment()
+
+
+def lockstep_of_another_commit(published: Published, qualified: Qualified):
+    rewrite(published.lockstep, lambda record: record.update(source_commit="0" * 40, comparer_commit="0" * 40))
+    return published, [], published.environment()
+
+
+def lockstep_of_another_profile(published: Published, qualified: Qualified):
+    def change(record: dict) -> None:
+        record["records"][1]["profile_sha256"] = {**record["records"][1]["profile_sha256"], "modded/profile1/saves/progress.save": "0" * 64}
+
+    rewrite(published.lockstep, change)
+    return published, [], published.environment()
+
+
+def lockstep_below_the_floor(published: Published, qualified: Qualified):
+    rewrite(published.lockstep, lambda record: record["hard_floor"].update(met=False))
+    return published, [], published.environment()
+
+
+def permutation_missing(published: Published, qualified: Qualified):
+    published.permutation.unlink()
+    return published, [], published.environment()
+
+
+def no_record_for_the_key(published: Published, qualified: Qualified):
+    empty = published.checkout.parent / "empty-records"
+    empty.mkdir()
+    return published, ["--qualification-records", str(empty)], published.environment()
+
+
+def replay_check_failed(published: Published, qualified: Qualified):
+    def change(record: dict) -> None:
+        record["replay"]["passed"] = False
+        record["digest"] = record_digest(record)
+
+    rewrite(next(published.records.glob("*/*.json")), change)
+    return published, [], published.environment()
+
+
+def settings_differ_from_the_published(published: Published, qualified: Qualified):
+    return published, ["--hosts", "3"], published.environment()
+
+
+def disk_too_small(published: Published, qualified: Qualified):
+    # procfs 报的可用空间是 0：训练目录"所在的盘"放不下估算的那么多。
+    return published, [], {**published.environment(), WORKING_DISKS_VARIABLE: "/proc"}
+
+
+def backup_not_set_up(published: Published, qualified: Qualified):
+    environment = published.environment()
+    del environment[BACKUP_VARIABLE]
+    return published, [], environment
+
+
+@pytest.mark.parametrize(
+    ("case", "conditions", "code", "reason"),
+    [
+        # 环境钥匙里有工作区有没有改动：干净时取的资格放行不了有改动的工作区，第 5 条跟着不满足。
+        (uncommitted, {1, 5}, 1, "没提交的改动"),
+        (not_pushed, {1}, 1, "不在本机记下的 origin/main"),
+        (host_built_elsewhere, {1}, 1, "宿主是在 commit"),
+        (document_not_published, {2}, 1, "docs/experiment-design.md"),
+        (lockstep_missing, {3}, 1, "对拍重比的通过记录读不出"),
+        (lockstep_of_another_commit, {3}, 1, "重比用的宿主构建是 commit"),
+        (lockstep_of_another_profile, {3}, 1, "不是固定档案：SEED1"),
+        (lockstep_below_the_floor, {3}, 1, "没达到硬下限"),
+        (permutation_missing, {4}, 1, "置换测试的通过记录读不出"),
+        (no_record_for_the_key, {5}, 1, "没有与当前钥匙对应的通过记录"),
+        (replay_check_failed, {5}, 5, "重走核对没过"),
+        (settings_differ_from_the_published, {6}, 1, "fixing_list.hosts 公开的是 4，配置里是 3"),
+        (disk_too_small, {7}, 1, "训练目录要"),
+        (backup_not_set_up, {8}, 1, BACKUP_VARIABLE),
+    ],
+)
+def test_formal_training_is_refused_naming_the_condition_that_does_not_hold(published, qualified, tmp_path, case, conditions, code, reason):
+    used, extra, environment = case(published, qualified)
+    out = tmp_path / "out"
+
+    done = used.train(out, TARGET, *extra, environment=environment)
+
+    assert done.returncode == code, done.stderr
+    assert unmet(done.stderr) == conditions, done.stderr
+    assert reason in done.stderr
+    # 什么都不写：输出目录（命令一起来就建好、锁住）是空的。
+    assert not any(out.iterdir())
+
+
+# ---- 全部满足 ----
+
+
+def test_formal_training_starts_when_all_eight_conditions_hold_and_records_what_was_checked(published, tmp_path):
+    out = tmp_path / "out"
+
+    done = published.train(out, TARGET)
+
+    assert done.returncode == 0, done.stderr
+    segment = json.loads((out / "segment-0001" / "segment.json").read_text())
+    assert (segment["result"], segment["formal"], segment["simulation_steps"]) == ("target_reached", True, TARGET)
+    checked = segment["start_conditions"]
+    assert [entry["condition"] for entry in checked] == list(range(1, 9))
+    assert published.commit in checked[0]["detail"] and "lockstep-pass.json" in checked[2]["detail"]
+    assert segment["qualification"] in checked[4]["detail"]
+    # 这一遍的说明里也有，和训练段记录里的一样（核对结果里没有本机路径）。
+    description = json.loads((out / "run.json").read_text())
+    assert description["segments"][0]["start_conditions"] == checked
+    # 往备份目录试写的那个文件删掉了。
+    assert not list(published.backup.glob(".neowmind-probe-*"))
+
+
+def test_formal_training_does_not_go_on_from_a_checkpoint_written_with_other_settings(published, tmp_path):
+    out = tmp_path / "out"
+    assert published.train(out, TARGET).returncode == 0
+    path = list_checkpoints(out / "checkpoints")[-1][2]
+    saved = read_checkpoint(path)
+    del saved["format"]
+    saved["identity"]["written"]["fixing_list"]["hosts"] = 3
+    write_checkpoint(path.parent, path.name, saved)
+
+    done = published.train(out, 2 * TARGET)
+
+    assert done.returncode == 1 and unmet(done.stderr) == {6}, done.stderr
+    assert "fixing_list.hosts 从 3 变成 4" in done.stderr
+    assert not (out / "segment-0002").exists()
+
+
+# ---- 试跑 ----
+
+
+def test_a_trial_starts_as_usual_when_none_of_the_conditions_hold(published, tmp_path):
+    # 八条都不满足：工作区有改动，origin/main 指到一个不相干的 commit（代码和文档都不在它的历史里），没给对拍重比和置换测试
+    # 的通过记录，记录目录是空的，宿主数和公开的不一样，盘放不下，没设另一块盘和备份目录。
+    (published.checkout / "notes.txt").write_text("还没提交")
+    empty_tree = git(published.checkout, "hash-object", "-t", "tree", "/dev/null")
+    git(published.checkout, "update-ref", "refs/remotes/origin/main", git(published.checkout, "commit-tree", empty_tree, "-m", "other"))
+    empty = tmp_path / "records"
+    empty.mkdir()
+    environment = {key: value for key, value in published.environment().items() if key not in (ARCHIVE_VARIABLE, BACKUP_VARIABLE)}
+    environment[WORKING_DISKS_VARIABLE] = "/proc"
+
+    def command(out: Path, run_kind: str) -> list[str]:
+        return [
+            sys.executable, "-m", "neowmind.train", "--host", str(published.host), "--out", str(out), "--stream", "trial-stream",
+            "--target-steps", str(TARGET), "--run-kind", run_kind, *FORMAL, "--hosts", "3", *FAKE_LIMITS,
+            "--qualification-records", str(empty), "--qualification-checkpoint", str(published.checkpoint),
+        ]  # fmt: skip
+
+    def run(out: Path, run_kind: str) -> subprocess.CompletedProcess:
+        return subprocess.run(command(out, run_kind), cwd=published.checkout, env=environment, timeout=600, capture_output=True, text=True)
+
+    formal = run(tmp_path / "formal", RUN_EXPLORATION)
+    assert formal.returncode == 1 and unmet(formal.stderr) == set(range(1, 9)), formal.stderr
+
+    trial = run(tmp_path / "trial", "trial")
+
+    assert trial.returncode == 0, trial.stderr
+    segment = json.loads((tmp_path / "trial" / "segment-0001" / "segment.json").read_text())
+    assert (segment["result"], segment["formal"], segment["simulation_steps"], segment["start_conditions"]) == ("target_reached", False, TARGET, None)
+
+
+# ---- 估算里另读的池 ----
+
+
+@pytest.mark.parametrize(
+    ("kind", "start", "target", "seeds"),
+    [
+        (RUN_EXPLORATION, 0, 430_000_000, 2_000),
+        (RUN_EXPLORATION, 0, 429_999_999, 0),
+        (RUN_FINAL, 0, 500_000_000, 4_000),
+        (RUN_FINAL, 500_000_000, 1_000_000_000, 8_000),
+        (RUN_FINAL, 750_000_000, 800_000_000, 0),
+    ],
+)
+def test_the_estimate_counts_the_extra_pools_read_at_the_evaluation_points_after_the_start(kind, start, target, seeds):
+    assert end_pool_seeds(kind, start, target) == seeds

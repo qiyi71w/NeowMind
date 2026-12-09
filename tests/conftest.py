@@ -4,6 +4,7 @@ from pathlib import Path
 import pytest
 
 from neowmind.retention import ARCHIVE_VARIABLE, BACKUP_VARIABLE, LOCKSTEP_VARIABLE, WORKING_DISKS_VARIABLE
+from published import Published, publish
 from qualified import Qualified, build
 
 
@@ -18,6 +19,12 @@ def no_local_storage(monkeypatch):
 def qualified(tmp_path_factory) -> Qualified:
     """资格检查点和它上面当前环境钥匙（每组 4 局、单局步数上限 20,000）的通过记录。"""
     return build(tmp_path_factory.mktemp("qualified"))
+
+
+@pytest.fixture
+def published(qualified: Qualified, tmp_path: Path) -> Published:
+    """一份"已公开的"检出和它的 commit 上正式训练八条启动条件要的全部输入（见 tests/published.py）。各测试一份，可以改。"""
+    return publish(qualified, tmp_path / "published")
 
 
 @pytest.fixture(scope="session")

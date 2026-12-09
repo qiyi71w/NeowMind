@@ -18,6 +18,7 @@ import json
 import math
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -387,6 +388,7 @@ def _describe_segment(segment: int, record: dict) -> dict:
         "software": record.get("software"),
         "settings": record.get("settings"),
         "settings_changed": record.get("settings_changed"),
+        "start_conditions": record.get("start_conditions"),
     }
 
 
@@ -978,6 +980,25 @@ def backup_lockstep(storage: Storage) -> None:
     if not storage.lockstep.is_dir():
         raise BackupError(f"对拍记录的目录不在：{storage.lockstep}")
     copy_tree(storage.lockstep, _join(storage.backup, "lockstep"))
+
+
+def probe_backup(backup: str) -> None:
+    """备份目录配通了没有：往它下面试写一个小文件，走和备份同一条路（Windows 路径经 robocopy），再删掉。写不进、写了
+    找不到或者删不掉，抛 BackupError。"""
+    name = f".neowmind-probe-{secrets.token_hex(8)}"
+    with tempfile.TemporaryDirectory(prefix="neowmind-probe-") as scratch:
+        (Path(scratch) / name).write_bytes(b"probe\n")
+        try:
+            copy_files(Path(scratch), backup, [name])
+        except OSError as error:
+            raise BackupError(f"往 {backup} 写不进：{error}") from error
+    target = _join(backup, name)
+    if not is_windows_path(backup) and not Path(target).is_file():
+        raise BackupError(f"往 {backup} 写了之后找不到写下的文件")
+    try:
+        _remove(target)
+    except OSError as error:
+        raise BackupError(f"删不掉试写的 {target}：{error}") from error
 
 
 def copy_to_external(storage: Storage, destination: str) -> None:

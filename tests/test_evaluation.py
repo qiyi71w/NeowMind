@@ -449,11 +449,13 @@ def test_the_final_run_stops_when_a_stage_falls_short_of_its_release_line(copied
     assert not (copied / "segment-0002").exists()
 
 
-def test_the_final_run_finishes_an_unfinished_release_evaluation_before_it_goes_on_to_the_next_stage(copied, fake_host):
-    # 通关 712 局（17.8%，正好在线上）；还缺一组没评，补评时那 4 局都死亡，读数仍是 712 / 4,000。
+def test_the_final_run_finishes_an_unfinished_release_evaluation_before_it_goes_on_to_the_next_stage(copied, published):
+    # 通关 712 局（17.8%，正好在线上）；还缺一组没评，补评时那 4 局都死亡，读数仍是 712 / 4,000。下一段是正式训练，要满足
+    # 启动条件：在"已公开的"检出里跑，目标只比 5 亿步多一点，估的盘占用放得下。
     directory = as_final_stage_end(copied, victories=712, missing="sealed-a10-g0999")
-    arguments = train_command(fake_host, copied, 1_000_000_000, "--run-kind", "final", "--evaluation-interval-steps", "50000000")
-    process = subprocess.Popen(arguments, cwd=REPO_ROOT, env=environment(), stderr=subprocess.PIPE, text=True)
+    target = 500_010_000
+    arguments = published.command(copied, target, stream="eval-stream", run_kind="final")
+    process = subprocess.Popen(arguments, cwd=published.checkout, env=published.environment(), stderr=subprocess.PIPE, text=True)
     try:
         wait_for(process, lambda: (copied / "segment-0002" / "segment.json").is_file(), "下一段的训练段")
         process.send_signal(signal.SIGTERM)
@@ -469,7 +471,7 @@ def test_the_final_run_finishes_an_unfinished_release_evaluation_before_it_goes_
     assert summary["release"] == {"stage": 1, "line": 0.178, "win_rate": 0.178, "passed": True, "decides_next_stage": True}
     segment = json.loads((copied / "segment-0002" / "segment.json").read_text())
     assert segment["started_from"]["checkpoint"] == "checkpoint-000002-evaluation.pt" and segment["run_kind"] == RUN_FINAL
-    assert segment["settings"]["sampler"]["target_steps"] == 550_000_000
+    assert segment["settings"]["sampler"]["target_steps"] == target and len(segment["start_conditions"]) == 8
 
 
 # ---- 评测的入口和设置 ----
