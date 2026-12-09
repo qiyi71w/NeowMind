@@ -223,3 +223,23 @@ def test_the_signal_check_keeps_per_pair_the_policy_gradient_on_the_out_of_comba
             loss = loss - (advantage - mean) / (deviation + 1e-8) * ratio
         (gradient,) = torch.autograd.grad(loss, learner.network.score_weights)
         assert torch.allclose(result["gradients"][index].float(), gradient[OUT_OF_COMBAT], rtol=1e-4, atol=1e-6), key
+
+
+def test_a_last_batch_without_preferred_out_of_combat_rows_still_finishes_its_pairs():
+    learner, reference = (candidate_learner(METHOD_PREFERRED, probe=PROBE_SIGNAL_CHECK, probe_seeds=1) for _ in range(2))
+    preferences = table((3 * unit(10), 10), (-3 * unit(10), 10))
+    first = sampled(learner, carrying(make_segments(seed=0), 1, 2), preferences)
+    # 最后交的没攒满的一批里没有一行带着镜像对的偏好；镜像对 10 在这一批收齐。
+    last = carrying(make_segments(seed=1), 0, 0)
+    finished = (FinishedPair(10, 4, TAU, tuple(unit(10).tolist()), 1, (0.05, 0.0)),)
+
+    learner.observe(first, preferences=preferences)
+    report = learner.observe(last, preferences=preferences, pairs=finished)
+    reference.observe(first, preferences=preferences, pairs=finished)
+
+    assert report["pairs"] == 1
+    result, expected = learner.signal_check_result(), reference.signal_check_result()
+    assert result["keys"].tolist() == [10]
+    for name in ("advantage_weighted_sums", "weighted_sums", "advantage_moments", "gradients"):
+        assert torch.equal(result[name], expected[name]), name
+    assert result["ratio_deviation_max"] == expected["ratio_deviation_max"]
