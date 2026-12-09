@@ -186,15 +186,19 @@ def committed(repository: Path, environment: dict, host: Path) -> str:
         problems.append("本机没有记下 origin/main 的位置")
     elif not _is_ancestor(repository, commit, remote):
         problems.append(f"commit {commit} 不在本机记下的 origin/main（{remote}）的历史里")
-    try:
-        built, built_dirty = build_source(host)
-    except (SourceError, OSError, ValueError) as error:
-        problems.append(f"宿主构建绑不上源码：{error}")
+    if not host.is_absolute():
+        # 命令行上只给了文件名、PATH 上又找不到（找到的都换成了绝对路径）：起进程时会再到 PATH 上找，查哪一份都不作数。
+        problems.append(f"宿主构建绑不上源码：PATH 上找不到宿主 {host}")
     else:
-        if built != commit:
-            problems.append(f"宿主是在 commit {built} 上构建的，启动用的是 {commit}")
-        elif built_dirty:
-            problems.append("宿主构建时工作区有改动")
+        try:
+            built, built_dirty = build_source(host)
+        except (SourceError, OSError, ValueError) as error:
+            problems.append(f"宿主构建绑不上源码：{error}")
+        else:
+            if built != commit:
+                problems.append(f"宿主是在 commit {built} 上构建的，启动用的是 {commit}")
+            elif built_dirty:
+                problems.append("宿主构建时工作区有改动")
     if problems:
         raise Unmet("；".join(problems))
     return f"commit {commit}，工作区没有改动，在本机记下的 origin/main（{remote}）的历史里；宿主在这个 commit 上构建，构建时工作区没有改动"

@@ -183,6 +183,22 @@ def archive_runs_into_the_backup(published: Published, qualified: Qualified):
     return published, [], published.environment()
 
 
+def backup_checkpoints_into_another_stream(published: Published, qualified: Qualified):
+    # 备份这一条流的 checkpoints/ 链到存档里另一条流的：轮换时会删掉那条流存下的检查点。
+    (published.archive / "runs" / "older-stream" / "checkpoints").mkdir(parents=True)
+    (published.backup / "runs" / "formal-stream").mkdir(parents=True)
+    (published.backup / "runs" / "formal-stream" / "checkpoints").symlink_to(published.archive / "runs" / "older-stream" / "checkpoints")
+    return published, [], published.environment()
+
+
+def backup_run_directory_read_only(published: Published, qualified: Qualified):
+    # checkpoints/ 写得进，备份要写说明和训练段记录的 runs/<流名>/ 本身写不进。
+    run = published.backup / "runs" / "formal-stream"
+    (run / "checkpoints").mkdir(parents=True)
+    run.chmod(0o555)
+    return published, [], published.environment()
+
+
 def archive_disk_too_small(published: Published, qualified: Qualified):
     # 训练目录放得下，另一块盘（在 procfs 上，可用空间是 0）放不下存档。
     return published, [], {**published.environment(), ARCHIVE_VARIABLE: "/proc/neowmind-archive"}
@@ -217,6 +233,8 @@ def archive_disk_too_small(published: Published, qualified: Qualified):
         (backup_runs_unusable, {8}, 1, "往备份目录试写没成"),
         (backup_runs_into_the_archive, {8}, 1, "另一块盘上的存档"),
         (archive_runs_into_the_backup, {8}, 1, "另一块盘上的存档"),
+        (backup_checkpoints_into_another_stream, {8}, 1, "另一块盘上的存档"),
+        (backup_run_directory_read_only, {8}, 1, "往备份目录试写没成"),
     ],
 )
 def test_formal_training_is_refused_naming_the_condition_that_does_not_hold(published, qualified, tmp_path, case, conditions, code, reason):
@@ -296,6 +314,22 @@ def test_a_host_given_by_bare_name_is_the_one_found_on_path_checked_and_run(publ
     assert done.returncode == 0, done.stderr
     segment = json.loads((out / "segment-0001" / "segment.json").read_text())
     assert (segment["result"], segment["host_build"]["commit"]) == ("target_reached", published.commit)
+
+
+def test_a_host_given_by_bare_name_that_is_not_on_path_is_refused(published, tmp_path):
+    # 当前目录里有一份这个 commit 上构建的宿主，PATH 上没有：起进程时只会到 PATH 上找，查当前目录那份不作数。
+    checkout = published.checkout
+    shutil.copy(published.host, checkout / "fake-host.exe")  # *.exe 不进仓库：工作区仍然干净
+    shutil.copy(published.host.parent / "build-source.txt", checkout / "build-source.txt")
+    with open(checkout / ".git" / "info" / "exclude", "a") as exclude:
+        exclude.write("/build-source.txt\n")
+    out = tmp_path / "out"
+
+    done = subprocess.run(published.command(out, TARGET, "--host", "fake-host.exe"), cwd=checkout, env=published.environment(), timeout=600, capture_output=True, text=True)
+
+    assert done.returncode == 1 and unmet(done.stderr) == {1}, done.stderr
+    assert "PATH 上找不到宿主" in done.stderr
+    assert not any(out.iterdir())
 
 
 # ---- 试跑 ----

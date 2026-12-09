@@ -996,31 +996,52 @@ def backup_lockstep(storage: Storage) -> None:
     copy_tree(storage.lockstep, _join(storage.backup, "lockstep"))
 
 
+def _present(path: Path) -> bool:
+    """这个文件在不在；查不了（不是"不在"的那种错）时抛 OSError，不当成不在。"""
+    try:
+        path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return True
+
+
 def probe_backup(storage: Storage, stream: str) -> None:
-    """这一遍的备份配通了没有：备份目录是绝对路径（Windows 路径带盘符）；往这一遍备份真正写检查点的
-    runs/<流名>/checkpoints/（轮换时删旧检查点的地方）下试写一个小文件，走和备份同一条路（Windows 路径经 robocopy），
-    确认写下了；它不能在另一块盘上存档的 runs/<流名>/checkpoints/ 下冒出来，冒出来就是两处其实是同一个目录（不管经
-    哪个方向的链接、挂载还是目录联接），轮换备份会删掉存档里的检查点。最后删掉。有一样不成抛 BackupError。"""
+    """这一遍的备份配通了没有：备份目录是绝对路径（Windows 路径带盘符）；往这一遍备份要写的 runs/<流名>/ 和写检查点的
+    runs/<流名>/checkpoints/（轮换时删旧检查点的地方）下各试写一个小文件，走和备份同一条路（Windows 路径经 robocopy），
+    确认写下了；写进 checkpoints/ 的那个不能在另一块盘上存档里任何一条流的 runs/*/checkpoints/ 下冒出来，冒出来就是
+    两处其实是同一个目录（不管经哪个方向的链接、挂载还是目录联接），轮换备份会删掉存档里的检查点。查不了存档那一侧
+    也不算过。最后都删掉。有一样不成抛 BackupError 或 OSError。"""
     backup = storage.backup
     if backup is None or storage.archive is None:
         raise BackupError(f"要设 {ARCHIVE_VARIABLE} 和 {BACKUP_VARIABLE}")
     if not is_windows_path(backup) and not Path(backup).is_absolute():
         raise BackupError(f"备份目录要是 WSL 里的绝对路径或者带盘符的 Windows 路径：{backup}")
-    target = _join(backup, f"runs/{stream}/{CHECKPOINTS_DIRECTORY}")
+    run = _join(backup, f"runs/{stream}")
+    targets = (run, _join(run, CHECKPOINTS_DIRECTORY))
     name = f".neowmind-probe-{secrets.token_hex(8)}"
-    with tempfile.TemporaryDirectory(prefix="neowmind-probe-") as scratch:
-        (Path(scratch) / name).write_bytes(b"probe\n")
-        try:
-            copy_files(Path(scratch), target, [name])
-        except OSError as error:
-            raise BackupError(f"往 {target} 写不进：{error}") from error
-    shared = (storage.archive / "runs" / stream / CHECKPOINTS_DIRECTORY / name).exists()
+    written: list[str] = []
     try:
-        _remove(_join(target, name), required=True)
-    except OSError as error:
-        raise BackupError(f"删不掉试写的 {_join(target, name)}：{error}") from error
+        with tempfile.TemporaryDirectory(prefix="neowmind-probe-") as scratch:
+            (Path(scratch) / name).write_bytes(b"probe\n")
+            for target in targets:
+                try:
+                    copy_files(Path(scratch), target, [name])
+                except OSError as error:
+                    raise BackupError(f"往 {target} 写不进：{error}") from error
+                written.append(target)
+        shared = list(storage.archive.glob(f"runs/*/{CHECKPOINTS_DIRECTORY}/{name}"))
+        # glob 把查不了的当成没有；这一条流自己的那一处另外查，查不了就抛。
+        same = storage.archive / "runs" / stream / CHECKPOINTS_DIRECTORY / name
+        if same not in shared and _present(same):
+            shared.append(same)
+    finally:
+        for target in written:
+            try:
+                _remove(_join(target, name), required=True)
+            except OSError as error:
+                raise BackupError(f"删不掉试写的 {_join(target, name)}：{error}") from error
     if shared:
-        raise BackupError(f"往 {target} 试写的文件在另一块盘上的存档里冒出来了：两处是同一个目录，备份要是另一份")
+        raise BackupError(f"往 {targets[1]} 试写的文件在另一块盘上的存档里冒出来了（{shared[0]}）：两处是同一个目录，备份要是另一份")
 
 
 def copy_to_external(storage: Storage, destination: str) -> None:
