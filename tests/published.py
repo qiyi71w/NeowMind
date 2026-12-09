@@ -24,11 +24,12 @@ from neowmind.learner import LearnerSettings
 from neowmind.qualification import key_name, record_digest
 from neowmind.retention import ARCHIVE_VARIABLE, BACKUP_VARIABLE, LOCKSTEP_VARIABLE, WORKING_DISKS_VARIABLE
 from neowmind.sampler import SamplerSettings, fixing_list, method_settings
-from neowmind.start_conditions import FIXING_LIST_FILE, PUBLISHED_DOCUMENTS
 from qualified import FAKE_LIMITS, GROUP, HOSTS, REPO_ROOT, Qualified
 
-# 检出里要有的：训练程序的代码和种子文件，三份设计文档，忽略规则（跑起来留下的 __pycache__ 不算没提交的改动）。
-CHECKOUT_FILES = ("neowmind", "evaluation", ".gitignore", *PUBLISHED_DOCUMENTS)
+# 检出里要有的：训练程序的代码和种子文件，三份设计文档，忽略规则（跑起来留下的 __pycache__ 不算没提交的改动）。路径照
+# docs/training-design.md 的"正式训练的启动条件"写。
+CHECKOUT_FILES = ("neowmind", "evaluation", ".gitignore", "docs/evaluation-protocol.md", "docs/training-design.md", "docs/experiment-design.md")
+FIXING_LIST_FILE = "docs/fixing-list.json"
 TRAINING_RATE = 5_000.0
 # 固定档案四个文件的 SHA-256（docs/host-design.md 的"固定档案"）：对拍记录开局时的档案是它，清单的哈希才和宿主的一样。
 FIXED_PROFILE = {

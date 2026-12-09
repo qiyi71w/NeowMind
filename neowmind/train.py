@@ -54,7 +54,6 @@ from neowmind.checkpoint import (
     list_checkpoints,
     prune_resume_checkpoints,
     read_checkpoint,
-    settings_changes,
 )
 from neowmind.evaluation import (
     DEFAULT_GROUP_SIZE,
@@ -236,7 +235,7 @@ def read_machine_state(gpu: bool) -> dict[str, float]:
 def read_environment(gpu: bool) -> dict:
     """写进检查点和训练段记录的环境各项：启动用的 commit、工作区有没有没提交的改动、torch 和 triton 的版本、显卡驱动的版本。
     读不到的项是 None。"""
-    dirty = _output("git", "-C", str(REPOSITORY), "status", "--porcelain")
+    dirty = _output("git", "-C", str(REPOSITORY), "status", "--porcelain", "--untracked-files=normal")
     try:
         triton = importlib.metadata.version("triton")
     except importlib.metadata.PackageNotFoundError:
@@ -282,16 +281,14 @@ class _Start:
     training_seconds: float = 0.0
     started_from: dict | None = None  # 进训练段记录的那几项
     interruptions: tuple[dict, ...] = ()  # 之前的训练段里意外中断了、还没记下的：要补记的那几笔
-    # 定数清单各数、取法各数和要接着训的检查点里记下的不一样的那些：键到 [检查点里的, 这次的]。正式训练里由启动条件第 6
-    # 条判，试跑照跑（采样端把差别记进训练段的记录）。
-    checkpoint_changes: dict = field(default_factory=dict)
+    # 要接着训的检查点身份项里"写入时的取法和环境"一组。正式训练里定数清单各数、取法各数和它比由启动条件第 6 条判，
+    # 试跑照跑（采样端把差别记进训练段的记录）。
+    written: dict | None = None
 
 
-def plan_start(
-    out: Path, settings: SamplerSettings, learner_settings: LearnerSettings, candidate: CandidateSettings, fork_from: Path | None
-) -> _Start:
+def plan_start(out: Path, settings: SamplerSettings, fork_from: Path | None) -> _Start:
     """看输出目录里有什么，定这个训练段从哪里起。检查点和当前的配置对不上时抛 CheckpointRefused（正式训练里定数清单
-    各数和取法各数不一样的留给启动条件判）；这里什么都不写。"""
+    各数和取法各数一不一样留给启动条件判）；这里什么都不写。"""
     checkpoints = out / CHECKPOINTS_DIRECTORY
     segments = segment_numbers(out)
     segment = segments[-1] + 1 if segments else 1
@@ -327,8 +324,6 @@ def plan_start(
         check_run_kind(checkpoint_run_kind(saved["identity"]), settings.run_kind)
     if state["simulation_steps"] >= settings.target_steps:
         raise CheckpointRefused(f"检查点的累计模拟步已经是 {state['simulation_steps']}，不小于目标 {settings.target_steps}")
-    current = {"fixing_list": fixing_list(settings), "method_settings": method_settings(settings, learner_settings, candidate)}
-    changes = settings_changes(saved["identity"]["written"], current, partial=True)
     started_from = {
         "checkpoint": source.name,
         "fork": fork,
@@ -349,7 +344,7 @@ def plan_start(
         state["training_seconds"],
         started_from,
         interruptions,
-        changes,
+        saved["identity"]["written"],
     )
 
 
@@ -776,7 +771,7 @@ class TrainingSegment(_Processes):
         )
         self.learner_settings = LearnerSettings(batch_decisions=arguments.batch_decisions)
         self.candidate = candidate_settings(arguments)
-        self.start = start = plan_start(out, settings, self.learner_settings, self.candidate, fork_from)
+        self.start = start = plan_start(out, settings, fork_from)
         # 以最近的评测点或命令给的目标为这个训练段的目标：到评测点时停下，留评测检查点。冻结权重的试跑不评，走到命令给的
         # 目标或者打完排下的局为止。
         if self.candidate.probe is None:
@@ -870,7 +865,8 @@ class TrainingSegment(_Processes):
             },
             method_settings=method_settings(settings, self.learner_settings, self.candidate),
             checkpoint=None if start.checkpoint is None else start.checkpoint.name,
-            checkpoint_changes=start.checkpoint_changes,
+            checkpoint_written=start.written,
+            stream=settings.stream,
             start_steps=start.simulation_steps,
             target_steps=arguments.target_steps,
             storage=self.storage,
@@ -1231,7 +1227,8 @@ def candidate_problem(arguments: argparse.Namespace) -> str | None:
 
 def add_process_arguments(parser: argparse.ArgumentParser, defaults: SamplerSettings) -> None:
     """训练和评测共用的几项：宿主、宿主数、单局步数上限、帧的上限、每组局数、设备、fp16、留存余量。"""
-    parser.add_argument("--host", required=True, help="宿主的可执行文件")
+    # 一律换成绝对路径：核对的和起进程的是同一个文件，不会一处按当前目录找、一处按 PATH 找。
+    parser.add_argument("--host", required=True, type=os.path.abspath, help="宿主的可执行文件")
     parser.add_argument("--hosts", type=int, default=defaults.hosts)
     parser.add_argument("--step-limit", type=int, default=defaults.step_limit, help="单局步数上限，训练局和评测局都用它")
     parser.add_argument("--entity-limit", type=int, help="帧的实体记录条数上限，交给宿主；不给用宿主的默认值")

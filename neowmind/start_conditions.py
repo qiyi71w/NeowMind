@@ -17,8 +17,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from neowmind.evaluation import EVALUATION_INTERVAL, evaluation_pools, run_end
-from neowmind.evaluation_pools import DEVELOPMENT
+from neowmind.evaluation_pools import DEVELOPMENT, EXPLORATION, SEALED
 from neowmind.lockstep_all import SourceError, build_source
+from neowmind.policy_network import SIZES
 from neowmind.qualification import QualificationError, admit, check_kept_round, check_round_kept, main_assembly_sha256
 from neowmind.retention import (
     ARCHIVE_VARIABLE,
@@ -44,6 +45,8 @@ CONDITIONS = {
 # 只看本机记下的远端分支位置，不联网。
 REMOTE_MAIN = "refs/remotes/origin/main"
 PUBLISHED_DOCUMENTS = ("docs/evaluation-protocol.md", "docs/training-design.md", "docs/experiment-design.md")
+# 评测协议含三个池的种子文件。
+SEED_FILES = tuple(f"evaluation/seeds/{pool}.txt" for pool in (DEVELOPMENT, EXPLORATION, SEALED))
 # 公开的定数清单：定数清单各数、定数试跑量到的训练速率、各组别的取法各数（格式见 docs/training-design.md）。
 FIXING_LIST_FILE = "docs/fixing-list.json"
 FIXING_LIST_NAMES = ("network_size", "hosts", "gather_wait", "step_limit", "common_length", "group_size", "entity_limit", "candidate_limit")
@@ -81,7 +84,8 @@ class Launch:
     fixing_list: dict  # 配置里的定数清单各数，键同 FIXING_LIST_NAMES
     method_settings: dict  # 配置里的取法各数
     checkpoint: str | None  # 要接着训的那份检查点的文件名；从零起是 None
-    checkpoint_changes: dict  # 定数清单各数、取法各数和检查点里记下的不一样的那些：键到 [检查点里的, 这次的]
+    checkpoint_written: dict | None  # 那份检查点身份项里"写入时的取法和环境"一组；从零起是 None
+    stream: str
     start_steps: int
     target_steps: int
     storage: Storage
@@ -131,7 +135,7 @@ def check_start_conditions(launch: Launch) -> Checked:
         5: qualification,
         6: lambda: consistent(launch),
         7: lambda: space(launch),
-        8: lambda: backup_ready(launch.storage),
+        8: lambda: backup_ready(launch.storage, launch.stream),
     }
     for number, check in checks.items():
         try:
@@ -184,7 +188,7 @@ def committed(repository: Path, environment: dict, host: Path) -> str:
         problems.append(f"commit {commit} 不在本机记下的 origin/main（{remote}）的历史里")
     try:
         built, built_dirty = build_source(host)
-    except SourceError as error:
+    except (SourceError, OSError, ValueError) as error:
         problems.append(f"宿主构建绑不上源码：{error}")
     else:
         if built != commit:
@@ -200,24 +204,26 @@ def committed(repository: Path, environment: dict, host: Path) -> str:
 
 
 def published(repository: Path, commit: str | None) -> str:
-    """三份设计文档和公开的定数清单都在启动用的 commit 里，各自在这个 commit 里的那一版已经在本机记下的 origin/main 的
-    历史里；定数清单各数都已定成数字。"""
+    """三份设计文档、评测协议的三个种子文件和公开的定数清单都在启动用的 commit 里、是普通文件（不是链接），各自在这个
+    commit 里的那一版已经在本机记下的 origin/main 的历史里；定数清单各数都已定成数字。"""
     if commit is None:
         raise Unmet("读不出启动用的 commit")
     remote = _remote_main(repository)
     if remote is None:
         raise Unmet("本机没有记下 origin/main 的位置")
-    files = (*PUBLISHED_DOCUMENTS, FIXING_LIST_FILE)
+    files = (*PUBLISHED_DOCUMENTS, *SEED_FILES, FIXING_LIST_FILE)
     missing, unpushed = [], []
     for path in files:
         last = _git_text(repository, "log", "-1", "--format=%H", commit, "--", path)
-        if not last or _git_text(repository, "cat-file", "-t", f"{commit}:{path}") != "blob":
+        # ls-tree 一行是"<模式> <类型> <对象>\t<路径>"：普通文件的模式是 100644 或 100755，链接是 120000。
+        entry = _git_text(repository, "ls-tree", commit, "--", path) or ""
+        if not last or entry.split(" ", 1)[0] not in ("100644", "100755"):
             missing.append(path)
         elif not _is_ancestor(repository, last, remote):
             unpushed.append(path)
     problems = []
     if missing:
-        problems.append(f"commit {commit} 里没有 {'、'.join(missing)}")
+        problems.append(f"commit {commit} 里没有 {'、'.join(missing)}（或者不是普通文件）")
     if unpushed:
         problems.append(f"{'、'.join(unpushed)} 在 commit {commit} 里的那一版还没推送到 main（不在本机记下的 origin/main 的历史里）")
     if problems:
@@ -240,9 +246,9 @@ def read_published(repository: Path, commit: str | None) -> dict:
     fixing = found.get("fixing_list") if isinstance(found, dict) else None
     if not isinstance(fixing, dict) or set(fixing) != set(FIXING_LIST_NAMES):
         raise Unmet(f"{FIXING_LIST_FILE} 的 fixing_list 要正好有 {', '.join(FIXING_LIST_NAMES)}")
-    undecided = [name for name in FIXING_LIST_NAMES if not (isinstance(fixing[name], str) if name == "network_size" else _number(fixing[name]))]
+    undecided = [name for name in FIXING_LIST_NAMES if not (isinstance(fixing[name], str) and fixing[name] in SIZES if name == "network_size" else _number(fixing[name]))]
     if undecided:
-        raise Unmet(f"定数清单里这几个数还没定成数字：{', '.join(undecided)}")
+        raise Unmet(f"定数清单里这几个数还没定成数字（网络档位要是 {', '.join(SIZES)} 之一）：{', '.join(undecided)}")
     if not _number(found.get("training_rate")) or found["training_rate"] <= 0:
         raise Unmet(f"{FIXING_LIST_FILE} 里没有定数试跑量到的训练速率 training_rate（模拟步/秒，正数）")
     methods = found.get("method_settings")
@@ -341,6 +347,9 @@ def _qualified(launch: Launch) -> tuple[str, tuple[Path, dict, dict]]:
         check_kept_round(launch.out, record)
     except QualificationError as error:
         raise Unmet(str(error), stop=error.stop) from error
+    except (OSError, ValueError) as error:
+        # 准入要读的种子文件、资格检查点之类读不出（PoolError 也是 ValueError）：一样算没满足，不让核对中途崩掉。
+        raise Unmet(f"准入读不出要读的东西：{error}") from error
     detail = (
         f"通过记录 {path.name}：资格检查点 SHA-256 {record['qualification_checkpoint']['sha256']}，"
         f"双跑检查 {len(record['runs'])} 局相同，重走核对 {len(record['replay']['runs'])} 局相同"
@@ -351,12 +360,27 @@ def _qualified(launch: Launch) -> tuple[str, tuple[Path, dict, dict]]:
 # ---- 第 6 条 ----
 
 
+def _differences(group: str, before: dict, now: dict) -> list[str]:
+    """两份同名的数里不一样的那些，一边没有的键也算。"""
+    missing = "（没有）"
+    return [
+        f"{group}.{name} 从 {before.get(name, missing)!r} 变成 {now.get(name, missing)!r}"
+        for name in sorted(before.keys() | now.keys())
+        if name not in before or name not in now or before[name] != now[name]
+    ]
+
+
 def consistent(launch: Launch) -> str:
-    """配置里的定数清单各数、这个组别的取法各数和公开的一样，和要接着训的检查点里记下的也一样。"""
+    """配置里的定数清单各数、这个组别的取法各数和公开的一样，和要接着训的检查点里记下的也一样（帧的两个上限按这次
+    实际给宿主的比，一边有一边没有的键也算不一样）。"""
     problems = []
-    if launch.checkpoint_changes:
-        changed = "；".join(f"{key} 从 {before!r} 变成 {now!r}" for key, (before, now) in launch.checkpoint_changes.items())
-        problems.append(f"正式训练里定数清单各数和取法各数要和检查点里记下的一样：{changed}")
+    if launch.checkpoint_written is not None:
+        # 检查点里的定数清单不含网络档位（记在结构那一组，起进程前已经比过）。
+        configured = {name: value for name, value in launch.fixing_list.items() if name != "network_size"}
+        changed = _differences("fixing_list", launch.checkpoint_written["fixing_list"], configured)
+        changed += _differences("method_settings", launch.checkpoint_written["method_settings"], launch.method_settings)
+        if changed:
+            problems.append(f"正式训练里定数清单各数和取法各数要和检查点里记下的一样：{'；'.join(changed)}")
     try:
         found = read_published(launch.repository, launch.environment["commit"])
     except Unmet as unmet:
@@ -372,11 +396,11 @@ def consistent(launch: Launch) -> str:
         if launch.method not in methods:
             differs.append(f"公开的取法各数里没有组别 {launch.method}")
         else:
-            settings = methods[launch.method]
+            settings, missing = methods[launch.method], "（没有）"
             differs += [
-                f"method_settings.{name} 公开的是 {settings.get(name)!r}，配置里是 {launch.method_settings.get(name)!r}"
+                f"method_settings.{name} 公开的是 {settings.get(name, missing)!r}，配置里是 {launch.method_settings.get(name, missing)!r}"
                 for name in sorted(settings.keys() | launch.method_settings.keys())
-                if settings.get(name) != launch.method_settings.get(name)
+                if name not in settings or name not in launch.method_settings or settings[name] != launch.method_settings[name]
             ]
         if differs:
             problems.append(f"和公开的不一样：{'；'.join(differs)}")
@@ -429,13 +453,14 @@ def space(launch: Launch) -> str:
 # ---- 第 8 条 ----
 
 
-def backup_ready(storage: Storage) -> str:
-    """设了另一块盘和备份目录（备份从另一块盘上的存档里挑出来放），往备份目录试写一个文件、再删掉都成了。"""
+def backup_ready(storage: Storage, stream: str) -> str:
+    """设了另一块盘和备份目录（备份从另一块盘上的存档里挑出来放），备份目录是绝对路径、和存档不是同一处；往这一遍备份
+    真正写的 runs/<流名>/ 下试写一个文件、再删掉都成了。"""
     missing = [name for name, value in ((ARCHIVE_VARIABLE, storage.archive), (BACKUP_VARIABLE, storage.backup)) if value is None]
     if missing:
         raise Unmet(f"没设 {'、'.join(missing)}：备份从另一块盘上的存档里挑出来放，两处都要设")
     try:
-        probe_backup(storage.backup)
+        probe_backup(storage, stream)
     except (BackupError, OSError) as error:
         raise Unmet(f"往备份目录试写没成：{error}") from error
-    return "设了另一块盘和备份目录；往备份目录试写一个文件、再删掉都成了"
+    return f"设了另一块盘和备份目录；往备份目录的 runs/{stream}/ 下试写一个文件、再删掉都成了"

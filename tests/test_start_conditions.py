@@ -7,7 +7,9 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import shutil
 import subprocess
 import sys
 from collections.abc import Callable
@@ -48,6 +50,13 @@ def uncommitted(published: Published, qualified: Qualified):
     return published, [], published.environment()
 
 
+def untracked_hidden_by_git_config(published: Published, qualified: Qualified):
+    # git 设成不列没跟踪的文件时，没跟踪的文件照样算没提交的改动。
+    git(published.checkout, "config", "status.showUntrackedFiles", "no")
+    (published.checkout / "notes.txt").write_text("还没提交")
+    return published, [], published.environment()
+
+
 def not_pushed(published: Published, qualified: Qualified):
     # 新的 commit 只加了一个文件，没推送；设计文档和定数清单还是已推送的那一版。在新的 commit 上重新备齐别的几样。
     (published.checkout / "notes.txt").write_text("没推送")
@@ -61,11 +70,27 @@ def host_built_elsewhere(published: Published, qualified: Qualified):
     return published, [], published.environment()
 
 
+def unreadable_build_stamp(published: Published, qualified: Qualified):
+    (published.host.parent / "build-source.txt").write_bytes(b"\xff\xfe\x00")
+    return published, [], published.environment()
+
+
 def document_not_published(published: Published, qualified: Qualified):
     git(published.checkout, "rm", "-q", "docs/experiment-design.md")
     commit(published.checkout, push=True)
     moved = bind(qualified, published.checkout.parent, published.checkout)
     return moved, [], moved.environment()
+
+
+def seed_file_not_published(name: str) -> Case:
+    def case(published: Published, qualified: Qualified):
+        git(published.checkout, "rm", "-q", f"evaluation/seeds/{name}.txt")
+        commit(published.checkout, push=True)
+        moved = bind(qualified, published.checkout.parent, published.checkout)
+        return moved, [], moved.environment()
+
+    case.__name__ = f"{name}_seeds_not_published"
+    return case
 
 
 def lockstep_missing(published: Published, qualified: Qualified):
@@ -126,14 +151,40 @@ def backup_not_set_up(published: Published, qualified: Qualified):
     return published, [], environment
 
 
+def backup_is_the_archive(published: Published, qualified: Qualified):
+    return published, [], {**published.environment(), BACKUP_VARIABLE: str(published.archive)}
+
+
+def backup_on_a_relative_path(published: Published, qualified: Qualified):
+    # 不带盘符的 Windows 网络路径在 WSL 里不是绝对路径：照着写会写进当前目录下的一个子目录。
+    return published, [], {**published.environment(), BACKUP_VARIABLE: "\\\\server\\share\\neowmind-backup"}
+
+
+def backup_runs_unusable(published: Published, qualified: Qualified):
+    # 备份目录本身写得进，备份真正写的 runs/ 却是个文件。
+    published.backup.mkdir(parents=True)
+    (published.backup / "runs").write_text("不是目录")
+    return published, [], published.environment()
+
+
+def archive_disk_too_small(published: Published, qualified: Qualified):
+    # 训练目录放得下，另一块盘（在 procfs 上，可用空间是 0）放不下存档。
+    return published, [], {**published.environment(), ARCHIVE_VARIABLE: "/proc/neowmind-archive"}
+
+
 @pytest.mark.parametrize(
     ("case", "conditions", "code", "reason"),
     [
         # 环境钥匙里有工作区有没有改动：干净时取的资格放行不了有改动的工作区，第 5 条跟着不满足。
         (uncommitted, {1, 5}, 1, "没提交的改动"),
+        (untracked_hidden_by_git_config, {1, 5}, 1, "没提交的改动"),
         (not_pushed, {1}, 1, "不在本机记下的 origin/main"),
         (host_built_elsewhere, {1}, 1, "宿主是在 commit"),
+        (unreadable_build_stamp, {1}, 1, "宿主构建绑不上源码"),
         (document_not_published, {2}, 1, "docs/experiment-design.md"),
+        (seed_file_not_published("sealed"), {2}, 1, "evaluation/seeds/sealed.txt"),
+        # 资格这一轮由开发池的种子文件标识：它不在，第 5 条也找不到通过记录。
+        (seed_file_not_published("development"), {2, 5}, 1, "evaluation/seeds/development.txt"),
         (lockstep_missing, {3}, 1, "对拍重比的通过记录读不出"),
         (lockstep_of_another_commit, {3}, 1, "重比用的宿主构建是 commit"),
         (lockstep_of_another_profile, {3}, 1, "不是固定档案：SEED1"),
@@ -143,7 +194,11 @@ def backup_not_set_up(published: Published, qualified: Qualified):
         (replay_check_failed, {5}, 5, "重走核对没过"),
         (settings_differ_from_the_published, {6}, 1, "fixing_list.hosts 公开的是 4，配置里是 3"),
         (disk_too_small, {7}, 1, "训练目录要"),
+        (archive_disk_too_small, {7}, 1, "另一块盘要"),
         (backup_not_set_up, {8}, 1, BACKUP_VARIABLE),
+        (backup_is_the_archive, {8}, 1, "另一块盘上的存档"),
+        (backup_on_a_relative_path, {8}, 1, "绝对路径"),
+        (backup_runs_unusable, {8}, 1, "往备份目录试写没成"),
     ],
 )
 def test_formal_training_is_refused_naming_the_condition_that_does_not_hold(published, qualified, tmp_path, case, conditions, code, reason):
@@ -181,20 +236,49 @@ def test_formal_training_starts_when_all_eight_conditions_hold_and_records_what_
     assert not list(published.backup.glob(".neowmind-probe-*"))
 
 
-def test_formal_training_does_not_go_on_from_a_checkpoint_written_with_other_settings(published, tmp_path):
+@pytest.mark.parametrize(
+    ("name", "written", "reason"),
+    [
+        ("hosts", 3, "fixing_list.hosts 从 3 变成 4"),
+        # 帧的上限由宿主握手时报、写进检查点；启动条件按配置（不给时是宿主的默认值）比，不等握手。
+        ("entity_limit", 192, "fixing_list.entity_limit 从 192 变成 8"),
+    ],
+)
+def test_formal_training_does_not_go_on_from_a_checkpoint_written_with_other_settings(published, tmp_path, name, written, reason):
     out = tmp_path / "out"
     assert published.train(out, TARGET).returncode == 0
     path = list_checkpoints(out / "checkpoints")[-1][2]
     saved = read_checkpoint(path)
     del saved["format"]
-    saved["identity"]["written"]["fixing_list"]["hosts"] = 3
+    saved["identity"]["written"]["fixing_list"][name] = written
     write_checkpoint(path.parent, path.name, saved)
 
     done = published.train(out, 2 * TARGET)
 
     assert done.returncode == 1 and unmet(done.stderr) == {6}, done.stderr
-    assert "fixing_list.hosts 从 3 变成 4" in done.stderr
+    assert reason in done.stderr
     assert not (out / "segment-0002").exists()
+
+
+def test_a_host_given_by_bare_name_is_the_one_checked_and_run(published, tmp_path):
+    # 当前目录（检出）里有一份这个 commit 上构建的宿主，PATH 上另有一份同名的、一起来就退出的。查的和起的要是同一份。
+    checkout = published.checkout
+    shutil.copy(published.host, checkout / "fake-host.exe")  # *.exe 不进仓库：工作区仍然干净
+    shutil.copy(published.host.parent / "build-source.txt", checkout / "build-source.txt")
+    with open(checkout / ".git" / "info" / "exclude", "a") as exclude:
+        exclude.write("/build-source.txt\n")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "fake-host.exe").write_text("#!/bin/sh\nexit 1\n")
+    (elsewhere / "fake-host.exe").chmod(0o755)
+    environment = {**published.environment(), "PATH": f"{elsewhere}{os.pathsep}{os.environ['PATH']}"}
+    out = tmp_path / "out"
+
+    done = subprocess.run(published.command(out, TARGET, "--host", "fake-host.exe"), cwd=checkout, env=environment, timeout=600, capture_output=True, text=True)
+
+    assert done.returncode == 0, done.stderr
+    segment = json.loads((out / "segment-0001" / "segment.json").read_text())
+    assert (segment["result"], segment["host_build"]["commit"]) == ("target_reached", published.commit)
 
 
 # ---- 试跑 ----

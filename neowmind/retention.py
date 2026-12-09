@@ -678,13 +678,27 @@ def _robocopy(source: Path, destination: str, names: list[str] | None) -> None:
             raise BackupError(f"robocopy 拷到 {destination} 失败，退出码 {done.returncode}：{output[-500:]}")
 
 
-def _remove(target: str) -> None:
+# PowerShell 里单引号字符串的引号：ASCII 的和几种弯引号都算，写在字符串里要各自写两遍。
+_POWERSHELL_QUOTES = "'\u2018\u2019\u201a\u201b"
+
+
+def _powershell_literal(text: str) -> str:
+    return "".join(character * 2 if character in _POWERSHELL_QUOTES else character for character in text)
+
+
+def _remove(target: str, *, required: bool = False) -> None:
+    """删掉一个文件。required 为真时文件得在，不在抛 BackupError；否则不在就算了。"""
     if not is_windows_path(target):
+        if required and not Path(target).is_file():
+            raise BackupError(f"{target} 不在")
         Path(target).unlink(missing_ok=True)
         return
-    literal = target.replace("'", "''")
-    script = f"if (Test-Path -LiteralPath '{literal}') {{ Remove-Item -LiteralPath '{literal}' -ErrorAction Stop }}"
+    literal = _powershell_literal(target)
+    missing = "exit 3" if required else ""
+    script = f"if (Test-Path -LiteralPath '{literal}') {{ Remove-Item -LiteralPath '{literal}' -ErrorAction Stop }} else {{ {missing} }}"
     done = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, cwd="/")
+    if done.returncode == 3 and required:
+        raise BackupError(f"{target} 不在")
     if done.returncode != 0:
         raise BackupError(f"删不掉 {target}：{(done.stdout + done.stderr).decode('utf-8', errors='replace').strip()}")
 
@@ -982,23 +996,39 @@ def backup_lockstep(storage: Storage) -> None:
     copy_tree(storage.lockstep, _join(storage.backup, "lockstep"))
 
 
-def probe_backup(backup: str) -> None:
-    """备份目录配通了没有：往它下面试写一个小文件，走和备份同一条路（Windows 路径经 robocopy），再删掉。写不进、写了
-    找不到或者删不掉，抛 BackupError。"""
+def probe_backup(storage: Storage, stream: str) -> None:
+    """这一遍的备份配通了没有：备份目录是绝对路径（Windows 路径带盘符），和另一块盘上的存档不是同一处、也不套在一起；
+    往这一遍备份真正写的 runs/<流名>/ 下试写一个小文件，走和备份同一条路（Windows 路径经 robocopy），确认写下了，再删掉。
+    有一样不成抛 BackupError。"""
+    backup = storage.backup
+    if backup is None or storage.archive is None:
+        raise BackupError(f"要设 {ARCHIVE_VARIABLE} 和 {BACKUP_VARIABLE}")
+    windows = is_windows_path(backup)
+    if not windows and not Path(backup).is_absolute():
+        raise BackupError(f"备份目录要是 WSL 里的绝对路径或者带盘符的 Windows 路径：{backup}")
+    if windows:
+        # WSL 里挂着的 Windows 盘是 /mnt/<盘符>/…；存档不在这样的地方就不会和一个带盘符的 Windows 路径是同一处。
+        parts = storage.archive.absolute().parts
+        drive = len(parts) >= 3 and parts[1] == "mnt" and len(parts[2]) == 1
+        archive_text = (f"{parts[2]}:\\" + "\\".join(parts[3:])).rstrip("\\").lower() + "\\" if drive else None
+        backup_text = backup.replace("/", "\\").rstrip("\\").lower() + "\\"
+        same = archive_text is not None and (archive_text.startswith(backup_text) or backup_text.startswith(archive_text))
+    else:
+        same = _overlaps(Path(backup), storage.archive)
+    if same:
+        raise BackupError(f"备份目录和另一块盘上的存档是同一处或者套在一起：备份要是另一份（{backup}）")
+    target = _join(backup, f"runs/{stream}")
     name = f".neowmind-probe-{secrets.token_hex(8)}"
     with tempfile.TemporaryDirectory(prefix="neowmind-probe-") as scratch:
         (Path(scratch) / name).write_bytes(b"probe\n")
         try:
-            copy_files(Path(scratch), backup, [name])
+            copy_files(Path(scratch), target, [name])
         except OSError as error:
-            raise BackupError(f"往 {backup} 写不进：{error}") from error
-    target = _join(backup, name)
-    if not is_windows_path(backup) and not Path(target).is_file():
-        raise BackupError(f"往 {backup} 写了之后找不到写下的文件")
+            raise BackupError(f"往 {target} 写不进：{error}") from error
     try:
-        _remove(target)
+        _remove(_join(target, name), required=True)
     except OSError as error:
-        raise BackupError(f"删不掉试写的 {target}：{error}") from error
+        raise BackupError(f"删不掉试写的 {_join(target, name)}：{error}") from error
 
 
 def copy_to_external(storage: Storage, destination: str) -> None:
