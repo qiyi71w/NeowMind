@@ -19,15 +19,17 @@ import pytest
 import torch
 
 import fake_host
+import neowmind.sampler as sampler_module
 from neowmind.batch_slots import BatchSlot
-from neowmind.checkpoint import write_checkpoint
+from neowmind.checkpoint import list_checkpoints, read_checkpoint, write_checkpoint
 from neowmind.host_protocol import EndReason
 from neowmind.learner import LearnerSettings
-from neowmind.learner_process import weights_message
+from neowmind.learner_process import save_checkpoint, weights_message
 from neowmind.network_inputs import build_static_inputs
 from neowmind.policy_network import PolicyNetwork
 from neowmind.sampler import CheckpointPlan, Sampler, SamplerSettings, launch_id, ledger_name
 from neowmind.step_account import LedgerState, write_ledger
+from test_learner import learner_for
 
 WAIT = 20.0  # 等一条该来的消息最多等这么久
 SILENCE = 0.5  # 这么久没有东西来，算采样端没有发
@@ -142,6 +144,7 @@ class Bench:
         self.hosts: list[Host] = []
         self.slots: list[BatchSlot] = []
         self.network: PolicyNetwork | None = None
+        self.stop_request: dict | None = None  # 停下时采样端让学习端写的那一份
 
     def _run(self) -> None:
         try:
@@ -231,6 +234,7 @@ class Bench:
                 if kind == "learn":
                     self.learned(message)
                 elif kind == "stop":
+                    self.stop_request = message
                     self.learner.send(("stopped", {"checkpoint": message["checkpoint"]["name"]}))
             if self.master.poll(0.01):
                 message = self.master.recv()
@@ -590,7 +594,7 @@ def test_a_periodic_checkpoint_waits_for_steps_in_flight_and_leaves_the_runs_goi
     # 学习端写的时候，采样端不回动作。
     assert first.silent() and other.silent()
 
-    table.learner.send(("checkpointed", {"name": request["name"], "seconds": 0.0}))
+    table.learner.send(("checkpointed", {"name": request["name"]}))
     # 写完接着发：两台都接着打手上的那一局，没有重新开局。
     first.answered()
     other.answered()
@@ -634,6 +638,8 @@ def test_a_step_that_cannot_be_settled_ends_the_segment_without_a_new_checkpoint
 
     verdict = table.verdict()
     assert verdict[0] == "finished" and (verdict[1]["result"], verdict[1]["checkpoints_written"]) == ("ambiguous_step", 0)
+    # 暂停结清期间中止：这一次暂停算进暂停占比。
+    assert verdict[1]["checkpoint_pause_share"] > 0
     assert table.receive(table.learner) == ("abort", None)
 
 
@@ -655,6 +661,8 @@ def test_resuming_takes_the_counts_and_the_sequence_on_from_the_checkpoint(bench
     record = table.stop()
     assert (record["simulation_steps"], record["training_seed_count"], record["last_checkpoint"]) == (4, 4, "checkpoint-000002-resume.pt")
     assert record["settings_changed"] == {}
+    # 还没抽过动作：停下时交出去的按概率挑动作的随机数状态就是检查点里的那一份。
+    assert table.stop_request["checkpoint"]["state"]["action_generator"] == request["state"]["action_generator"]
 
 
 @pytest.mark.parametrize("key", ["vocabulary_sha256", "content_columns_sha256"])
@@ -662,11 +670,13 @@ def test_a_checkpoint_for_other_content_is_not_loaded(bench, key):
     request = first_checkpoint(bench(hosts=2, batch=2, checkpoint_interval=0.01))
     path = write_out(request, lambda identity: identity["content"].update({key: "00" * 32}))
 
-    table = bench(hosts=2, batch=2, start=path, start_steps=4, start_seed_count=2)
+    table = bench(hosts=2, batch=2, start=path, start_steps=4, start_seed_count=2, start_training_seconds=12.5)
     Host(table, 0)
 
     verdict = table.verdict()
     assert verdict[0] == "finished" and verdict[1]["result"] == "checkpoint_refused" and key in verdict[1]["detail"]
+    # 还没开打就被拒：累计训练时间不多算。
+    assert verdict[1]["training_seconds"] == 12.5
     # 学习端没有收到开工消息：检查点没有被加载。
     assert table.receive(table.learner) == ("abort", None)
 
@@ -722,3 +732,50 @@ def test_a_stop_that_arrives_just_before_the_last_step_of_an_evaluation_point_st
     table.learner.send(("stopped", {"checkpoint": name}))
     record = table.verdict()[1]
     assert (record["result"], record["simulation_steps"], record["last_checkpoint"]) == ("stopped", 1, name)
+
+
+class Clock:
+    """采样端读的时钟：真的时钟加上测试拨过去的秒数。"""
+
+    def __init__(self) -> None:
+        self.ahead = 0.0
+
+    def monotonic(self) -> float:
+        return time.monotonic() + self.ahead
+
+    def time(self) -> float:
+        return time.time() + self.ahead
+
+
+def test_every_milestone_is_kept_and_only_the_last_three_resume_checkpoints(bench, monkeypatch):
+    clock = Clock()
+    monkeypatch.setattr(sampler_module, "time", clock)
+    # 每到一个批的边界之前把钟拨快 45 秒：隔 30 秒一份续训检查点，所以每个边界都写一份；累计训练时间每过 100 秒的
+    # 那一份是里程碑。一台宿主：暂停时只等它一台停稳。
+    table = bench(hosts=1, batch=2, checkpoint_interval=30.0, milestone_interval=100.0)
+    (only,) = table.open(1)
+    learner = learner_for()
+    kinds = []
+    for cycle in range(9):
+        for _ in range(3 if cycle == 0 else 1):
+            only.decide()
+        batch = table.handed_over()
+        clock.ahead += 45.0
+        table.learned(batch)
+        only.ask()
+        kind, request = table.receive(table.learner)
+        assert kind == "checkpoint"
+        kinds.append(request["identity"]["provenance"]["kind"])
+        # 测试当学习端：照学习端进程的写法写下这一份，顺带只留最近 3 份续训检查点。
+        save_checkpoint(learner, request)
+        table.learner.send(("checkpointed", {"name": request["name"]}))
+        only.answered()
+
+    # 累计训练时间依次是 45、90、135……405 秒：第 3、5、7、9 份过了 100、200、300、400 秒。
+    assert kinds == ["resume", "resume", "milestone", "resume", "milestone", "resume", "milestone", "resume", "milestone"]
+    found = list_checkpoints(table.directory / "checkpoints")
+    assert [(sequence, kind) for sequence, kind, _ in found] == [
+        (3, "milestone"), (4, "resume"), (5, "milestone"), (6, "resume"), (7, "milestone"), (8, "resume"), (9, "milestone")
+    ]  # fmt: skip
+    marks = [int(read_checkpoint(path)["state"]["training_seconds"] // 100) for _, kind, path in found if kind == "milestone"]
+    assert marks == [1, 2, 3, 4]

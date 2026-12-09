@@ -41,6 +41,7 @@ from neowmind.checkpoint import (
     clear_partial,
     latest_checkpoint,
     list_checkpoints,
+    prune_resume_checkpoints,
     read_checkpoint,
     settings_changes,
 )
@@ -791,6 +792,8 @@ class TrainingSegment(_Processes):
         self.checkpoints = out / CHECKPOINTS_DIRECTORY
         self.checkpoints.mkdir(exist_ok=True)
         clear_partial(self.checkpoints)
+        # 改名之后、删掉旧的之前被杀的那一次会多留一份续训检查点：开训之前就收敛到 3 份。
+        prune_resume_checkpoints(self.checkpoints)
         self.directory = segment_directory(out, start.segment)
         # 训练段一开始就留下它从哪里起；收场时补全。没有收场的训练段，记录里的 result 一直是空的。
         self.opening = {

@@ -107,9 +107,8 @@ def serve(connection: Connection) -> None:
                 )
                 connection.send_bytes(weights_message(network))
             elif kind == "checkpoint":
-                started = time.monotonic()
                 name = save_checkpoint(learner, message)
-                connection.send(("checkpointed", {"name": name, "seconds": time.monotonic() - started}))
+                connection.send(("checkpointed", {"name": name}))
             elif kind == "stop":
                 # 正常停下：写检查点，再把这一刻的原始权重和滑动平均权重各写一份权重文件。
                 name = save_checkpoint(learner, message["checkpoint"])

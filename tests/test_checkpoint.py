@@ -1,22 +1,29 @@
 """检查点文件这一层：学习端写出去的那一份读回来之后，学习端接着学的和没停过的一样，采样端按概率挑动作的随机数接着抽的
-也一样。整套进程怎么停下、怎么接着训在 test_train.py，采样端什么时候让学习端写在 test_sampler.py。
+也一样；从检查点起的学习端进程手上的就是检查点里的状态。整套进程怎么停下、怎么接着训在 test_train.py，采样端什么时候
+让学习端写在 test_sampler.py。
 """
 
+import os
+import threading
 import zipfile
+from multiprocessing import Pipe
 
 import pytest
 import torch
 
+from neowmind.batch_slots import BatchSlot
 from neowmind.checkpoint import KIND_RESUME, CheckpointError, checkpoint_name, clear_partial, read_checkpoint
-from neowmind.learner_process import save_checkpoint
-from test_learner import learner_for, make_segments
+from neowmind.learner import Learner, LearnerSettings
+from neowmind.learner_process import read_weights_message, save_checkpoint, serve
+from test_learner import CANDIDATE_LIMIT, ENTITY_LIMIT, ROWS, SHUFFLE_SEED, learner_for, make_segments
+from test_policy_network import network, tables
 
 
-def request(directory, generator: torch.Generator) -> dict:
+def request(directory, generator: torch.Generator, sequence: int = 1) -> dict:
     """采样端让学习端写检查点时交来的那一份。"""
     return {
         "directory": str(directory),
-        "name": checkpoint_name(1, KIND_RESUME),
+        "name": checkpoint_name(sequence, KIND_RESUME),
         "pause": 0.0,
         "state": {
             "simulation_steps": 3_000_000,
@@ -27,6 +34,17 @@ def request(directory, generator: torch.Generator) -> dict:
         },
         "identity": {},
     }
+
+
+def same(a, b) -> bool:
+    """两份状态逐项相同：张量逐位比，字典和列表逐项比。"""
+    if isinstance(a, torch.Tensor):
+        return isinstance(b, torch.Tensor) and a.dtype == b.dtype and torch.equal(a, b)
+    if isinstance(a, dict):
+        return isinstance(b, dict) and a.keys() == b.keys() and all(same(a[key], b[key]) for key in a)
+    if isinstance(a, (list, tuple)):
+        return isinstance(b, (list, tuple)) and len(a) == len(b) and all(same(x, y) for x, y in zip(a, b))
+    return a == b
 
 
 def test_a_learner_restored_from_a_checkpoint_goes_on_exactly_like_one_that_never_stopped(tmp_path):
@@ -91,3 +109,46 @@ def test_clearing_half_written_checkpoints_leaves_other_files_alone(tmp_path):
 
     assert not half_written.exists()
     assert other.read_bytes() == b"someone else's"
+
+
+def test_a_learner_process_started_from_a_checkpoint_holds_exactly_the_state_written_into_it(tmp_path):
+    # 学过一批、开着 fp16 的学习端：GradScaler 的状态不是空的，AdamW 的矩也有了。
+    written = Learner(
+        network(), entity_limit=ENTITY_LIMIT, candidate_limit=CANDIDATE_LIMIT, shuffle_seed=SHUFFLE_SEED,
+        settings=LearnerSettings(batch_decisions=ROWS), fp16=True,
+    )  # fmt: skip
+    written.learn(make_segments(), simulation_steps=3_000_000)
+    path = tmp_path / save_checkpoint(written, request(tmp_path, torch.Generator()))
+    expected = read_checkpoint(path)["state"]
+    assert expected["grad_scaler"]["_growth_tracker"] > 0 and expected["optimizer"]
+
+    vocabulary, content_table = tables()
+    step_bytes = len(make_segments()[0].decisions[0].payload)
+    slots = [BatchSlot.create(f"nm-checkpoint-test-{os.getpid()}-{index}", ROWS, 1, step_bytes) for index in range(2)]
+    ours, theirs = Pipe()
+    # 别的流名：网络初始化和打乱的起点都和检查点里的不同，学习端进程手上的只能是从检查点读来的。
+    start = {
+        "stream": "another-stream", "device": "cpu", "network_size": "128x4", "vocabulary": vocabulary, "content_table": content_table,
+        "entity_limit": ENTITY_LIMIT, "candidate_limit": CANDIDATE_LIMIT, "step_bytes": step_bytes, "hosts": 1, "fp16": True,
+        "learner_delay": 0.0, "resume": str(path), "learner_settings": LearnerSettings(batch_decisions=ROWS).__dict__,
+        "slots": [slot.name for slot in slots],
+    }  # fmt: skip
+    thread = threading.Thread(target=serve, args=(theirs,), daemon=True)
+    thread.start()
+    try:
+        ours.send(("init", start))
+        assert ours.poll(60) and ours.recv()[0] == "weights"
+        # 发给采样端的初始权重就是检查点里的原始权重。
+        assert same(read_weights_message(ours.recv_bytes()), expected["weights"])
+        # 不学，马上再写一份：学习端这一侧的各项和读进来的一样。
+        ours.send(("checkpoint", request(tmp_path, torch.Generator(), sequence=2)))
+        assert ours.poll(60) and ours.recv() == ("checkpointed", {"name": checkpoint_name(2, KIND_RESUME)})
+        again = read_checkpoint(tmp_path / checkpoint_name(2, KIND_RESUME))["state"]
+        for key in ("weights", "averaged_weights", "optimizer", "grad_scaler", "shuffle_state", "preference_scale"):
+            assert same(again[key], expected[key]), key
+    finally:
+        ours.send(("abort", None))
+        thread.join(60)
+        for slot in slots:
+            slot.close(unlink=True)
+    assert not thread.is_alive()

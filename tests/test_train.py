@@ -313,25 +313,23 @@ def test_training_started_again_goes_on_from_the_checkpoint_of_the_stop(stopped,
     assert not (stopped / "interruptions.jsonl").exists()
 
 
-def test_checkpoints_written_during_training_keep_three_resume_ones_and_every_milestone(tmp_path, fake_host):
-    out = tmp_path / "out"
-    intervals = ("--checkpoint-interval-seconds", "0.01", "--milestone-interval-seconds", "4")
-    done = run(fake_host, out, 16_000, *intervals)
+def test_a_fourth_resume_checkpoint_left_by_a_kill_is_pruned_when_training_starts_again(stopped, fake_host):
+    source, saved = latest(stopped)
+    del saved["format"]
+    # 第 4 份改成正式的名字之后、删掉旧的之前被杀：目录里留着 4 份续训检查点。内容表的哈希改掉，这次握手之后就拒绝，
+    # 什么都不写：留下的只是启动时清掉的结果。
+    saved["identity"]["content"]["content_columns_sha256"] = "00" * 32
+    for sequence in (1, 2, 3, 4):
+        saved["identity"]["provenance"]["sequence"] = sequence
+        write_checkpoint(source.parent, f"checkpoint-{sequence:06d}-resume.pt", saved)
 
-    assert done.returncode == 0, done.stderr
-    written = record(out)["checkpoints_written"]
-    found = checkpoints(out)
-    assert found[-1][0] == written
-    # 续训检查点只留最近 3 份，删掉的都是更早的续训检查点。
-    resume = [sequence for sequence, kind, _ in found if kind == "resume"]
-    missing = set(range(1, written + 1)) - {sequence for sequence, _, _ in found}
-    assert len(resume) == 3 and missing and max(missing) < resume[0]
-    # 里程碑检查点：累计训练时间每过 4 秒留一份，都还在。
-    marks = [int(read_checkpoint(path)["state"]["training_seconds"] // 4) for _, kind, path in found if kind == "milestone"]
-    assert len(marks) >= 2 and marks == sorted(set(marks)) and marks[0] >= 1
-    steps = [read_checkpoint(path)["state"]["simulation_steps"] for _, _, path in found]
-    assert steps == sorted(steps) and steps[-1] == 16_000
-    assert not list((out / "checkpoints").glob("*.tmp"))
+    done = run(fake_host, stopped, 3_000)
+
+    refused = record(stopped, 2)
+    assert done.returncode == 1 and refused["result"] == "checkpoint_refused"
+    assert [sequence for sequence, _, _ in checkpoints(stopped)] == [2, 3, 4]
+    # 还没开打就被拒：累计训练时间还是检查点里的数。
+    assert refused["training_seconds"] == saved["state"]["training_seconds"]
 
 
 def test_a_host_killed_between_two_checkpoints_keeps_the_steps_it_had_completed(tmp_path, fake_host):

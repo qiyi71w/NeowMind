@@ -1126,10 +1126,13 @@ class Sampler:
         self._finish(result, detail)
 
     def _finish(self, result: str, detail: str | None = None) -> None:
-        elapsed = max(time.monotonic() - self._started, 1e-9)
+        stopped = time.monotonic()
+        elapsed = max(stopped - self._started, 1e-9)
         totals = self._totals
         steps = self.account.completed - self.settings.start_steps
-        stopped = time.monotonic()
+        # 还没开打就收场的训练段什么都没练：累计训练时间不加。暂停结清期间中止的，这一次暂停也算进暂停占比。
+        trained = self._training_seconds(stopped) if self._forward is not None else self.settings.start_training_seconds
+        paused = totals.checkpoint_pause + (stopped - self._pause if self._pause is not None else 0.0)
         status = {
             "result": result,
             "detail": detail,
@@ -1147,11 +1150,11 @@ class Sampler:
             "network_decisions": totals.decisions,
             "discarded_decisions": self._discarded_decisions,
             "seconds": elapsed,
-            "training_seconds": self.settings.start_training_seconds + elapsed,
+            "training_seconds": trained,
             "stop_seconds": None if self._stop_started is None else stopped - self._stop_started,
             "checkpoints_written": self._checkpoints_written,
             "last_checkpoint": self._last_checkpoint_name,
-            "checkpoint_pause_share": totals.checkpoint_pause / elapsed,
+            "checkpoint_pause_share": paused / elapsed,
             "forked_from": self._forked_from,
             "settings_changed": self._settings_changed,
             "steps_per_second": steps / elapsed,
