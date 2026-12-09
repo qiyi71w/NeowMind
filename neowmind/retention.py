@@ -996,28 +996,30 @@ def backup_lockstep(storage: Storage) -> None:
     copy_tree(storage.lockstep, _join(storage.backup, "lockstep"))
 
 
+def _seen_from_wsl(value: str) -> Path:
+    """一个备份路径在 WSL 里看到的位置：带盘符的 Windows 路径是 /mnt/<盘符>/…，别的原样。"""
+    if not is_windows_path(value):
+        return Path(value)
+    return Path("/mnt", value[0].lower(), *value[3:].replace("\\", "/").split("/"))
+
+
 def probe_backup(storage: Storage, stream: str) -> None:
-    """这一遍的备份配通了没有：备份目录是绝对路径（Windows 路径带盘符），和另一块盘上的存档不是同一处、也不套在一起；
-    往这一遍备份真正写的 runs/<流名>/ 下试写一个小文件，走和备份同一条路（Windows 路径经 robocopy），确认写下了，再删掉。
-    有一样不成抛 BackupError。"""
+    """这一遍的备份配通了没有：备份目录是绝对路径（Windows 路径带盘符）；备份目录和这一遍备份真正写的 runs/<流名>/ 顺着
+    链接走到底，都和另一块盘上的存档不是同一处、也不套在一起（带盘符的不分大小写）；往 runs/<流名>/ 下试写一个小文件，
+    走和备份同一条路（Windows 路径经 robocopy），确认写下了，再删掉。有一样不成抛 BackupError。"""
     backup = storage.backup
     if backup is None or storage.archive is None:
         raise BackupError(f"要设 {ARCHIVE_VARIABLE} 和 {BACKUP_VARIABLE}")
     windows = is_windows_path(backup)
     if not windows and not Path(backup).is_absolute():
         raise BackupError(f"备份目录要是 WSL 里的绝对路径或者带盘符的 Windows 路径：{backup}")
-    if windows:
-        # WSL 里挂着的 Windows 盘是 /mnt/<盘符>/…；存档不在这样的地方就不会和一个带盘符的 Windows 路径是同一处。
-        parts = storage.archive.absolute().parts
-        drive = len(parts) >= 3 and parts[1] == "mnt" and len(parts[2]) == 1
-        archive_text = (f"{parts[2]}:\\" + "\\".join(parts[3:])).rstrip("\\").lower() + "\\" if drive else None
-        backup_text = backup.replace("/", "\\").rstrip("\\").lower() + "\\"
-        same = archive_text is not None and (archive_text.startswith(backup_text) or backup_text.startswith(archive_text))
-    else:
-        same = _overlaps(Path(backup), storage.archive)
-    if same:
-        raise BackupError(f"备份目录和另一块盘上的存档是同一处或者套在一起：备份要是另一份（{backup}）")
     target = _join(backup, f"runs/{stream}")
+    archive = storage.archive.resolve()
+    for place in (backup, target):
+        seen = _seen_from_wsl(place).resolve()
+        first, second = (PurePosixPath(str(seen).casefold()), PurePosixPath(str(archive).casefold())) if windows else (seen, archive)
+        if first == second or first.is_relative_to(second) or second.is_relative_to(first):
+            raise BackupError(f"备份要写的 {place} 和另一块盘上的存档 {storage.archive} 是同一处或者套在一起：备份要是另一份")
     name = f".neowmind-probe-{secrets.token_hex(8)}"
     with tempfile.TemporaryDirectory(prefix="neowmind-probe-") as scratch:
         (Path(scratch) / name).write_bytes(b"probe\n")

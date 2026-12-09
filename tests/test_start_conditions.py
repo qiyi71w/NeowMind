@@ -167,6 +167,14 @@ def backup_runs_unusable(published: Published, qualified: Qualified):
     return published, [], published.environment()
 
 
+def backup_runs_into_the_archive(published: Published, qualified: Qualified):
+    # 两个根不同，备份真正写的 runs/ 却链到存档里：轮换备份时会删掉存档里的检查点。
+    (published.archive / "runs").mkdir(parents=True)
+    published.backup.mkdir(parents=True)
+    (published.backup / "runs").symlink_to(published.archive / "runs")
+    return published, [], published.environment()
+
+
 def archive_disk_too_small(published: Published, qualified: Qualified):
     # 训练目录放得下，另一块盘（在 procfs 上，可用空间是 0）放不下存档。
     return published, [], {**published.environment(), ARCHIVE_VARIABLE: "/proc/neowmind-archive"}
@@ -199,6 +207,7 @@ def archive_disk_too_small(published: Published, qualified: Qualified):
         (backup_is_the_archive, {8}, 1, "另一块盘上的存档"),
         (backup_on_a_relative_path, {8}, 1, "绝对路径"),
         (backup_runs_unusable, {8}, 1, "往备份目录试写没成"),
+        (backup_runs_into_the_archive, {8}, 1, "另一块盘上的存档"),
     ],
 )
 def test_formal_training_is_refused_naming_the_condition_that_does_not_hold(published, qualified, tmp_path, case, conditions, code, reason):
@@ -233,7 +242,7 @@ def test_formal_training_starts_when_all_eight_conditions_hold_and_records_what_
     description = json.loads((out / "run.json").read_text())
     assert description["segments"][0]["start_conditions"] == checked
     # 往备份目录试写的那个文件删掉了。
-    assert not list(published.backup.glob(".neowmind-probe-*"))
+    assert not list(published.backup.rglob(".neowmind-probe-*"))
 
 
 @pytest.mark.parametrize(
@@ -260,18 +269,17 @@ def test_formal_training_does_not_go_on_from_a_checkpoint_written_with_other_set
     assert not (out / "segment-0002").exists()
 
 
-def test_a_host_given_by_bare_name_is_the_one_checked_and_run(published, tmp_path):
-    # 当前目录（检出）里有一份这个 commit 上构建的宿主，PATH 上另有一份同名的、一起来就退出的。查的和起的要是同一份。
+def test_a_host_given_by_bare_name_is_the_one_found_on_path_checked_and_run(published, tmp_path):
+    # PATH 上有一份这个 commit 上构建的宿主；当前目录（检出）里另有一份同名的、一起来就退出、没有构建戳的。只给文件名时照
+    # 起进程的规矩在 PATH 上找：查的、存下的和起的都是 PATH 上那一份。
+    on_path = tmp_path / "on-path"
+    on_path.mkdir()
+    shutil.copy(published.host, on_path / "fake-host.exe")
+    shutil.copy(published.host.parent / "build-source.txt", on_path / "build-source.txt")
     checkout = published.checkout
-    shutil.copy(published.host, checkout / "fake-host.exe")  # *.exe 不进仓库：工作区仍然干净
-    shutil.copy(published.host.parent / "build-source.txt", checkout / "build-source.txt")
-    with open(checkout / ".git" / "info" / "exclude", "a") as exclude:
-        exclude.write("/build-source.txt\n")
-    elsewhere = tmp_path / "elsewhere"
-    elsewhere.mkdir()
-    (elsewhere / "fake-host.exe").write_text("#!/bin/sh\nexit 1\n")
-    (elsewhere / "fake-host.exe").chmod(0o755)
-    environment = {**published.environment(), "PATH": f"{elsewhere}{os.pathsep}{os.environ['PATH']}"}
+    (checkout / "fake-host.exe").write_text("#!/bin/sh\nexit 1\n")  # *.exe 不进仓库：工作区仍然干净
+    (checkout / "fake-host.exe").chmod(0o755)
+    environment = {**published.environment(), "PATH": f"{on_path}{os.pathsep}{os.environ['PATH']}"}
     out = tmp_path / "out"
 
     done = subprocess.run(published.command(out, TARGET, "--host", "fake-host.exe"), cwd=checkout, env=environment, timeout=600, capture_output=True, text=True)

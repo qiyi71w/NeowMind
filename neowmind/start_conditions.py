@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from neowmind.evaluation import EVALUATION_INTERVAL, evaluation_pools, run_end
-from neowmind.evaluation_pools import DEVELOPMENT, EXPLORATION, SEALED
+from neowmind.evaluation_pools import DEVELOPMENT, EXPLORATION, SEALED, PoolError
 from neowmind.lockstep_all import SourceError, build_source
 from neowmind.policy_network import SIZES
 from neowmind.qualification import QualificationError, admit, check_kept_round, check_round_kept, main_assembly_sha256
@@ -347,8 +347,8 @@ def _qualified(launch: Launch) -> tuple[str, tuple[Path, dict, dict]]:
         check_kept_round(launch.out, record)
     except QualificationError as error:
         raise Unmet(str(error), stop=error.stop) from error
-    except (OSError, ValueError) as error:
-        # 准入要读的种子文件、资格检查点之类读不出（PoolError 也是 ValueError）：一样算没满足，不让核对中途崩掉。
+    except (OSError, PoolError) as error:
+        # 准入要读的种子文件、资格检查点之类读不出或者不成样子：一样算没满足，不让核对中途崩掉。
         raise Unmet(f"准入读不出要读的东西：{error}") from error
     detail = (
         f"通过记录 {path.name}：资格检查点 SHA-256 {record['qualification_checkpoint']['sha256']}，"

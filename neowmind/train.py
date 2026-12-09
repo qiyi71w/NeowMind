@@ -1225,10 +1225,20 @@ def candidate_problem(arguments: argparse.Namespace) -> str | None:
     return None
 
 
+def host_executable(value: str) -> str:
+    """宿主换成起进程时实际用的那个文件的绝对路径：带目录的按当前目录，只给文件名的照起进程的规矩在 PATH 上找。核对的、
+    存下的和起的都是它，不会一处按当前目录找、一处按 PATH 找。"""
+    if os.sep in value or (os.altsep is not None and os.altsep in value):
+        return os.path.abspath(value)
+    found = shutil.which(value)
+    if found is None:
+        raise argparse.ArgumentTypeError(f"PATH 上找不到宿主 {value}")
+    return os.path.abspath(found)
+
+
 def add_process_arguments(parser: argparse.ArgumentParser, defaults: SamplerSettings) -> None:
     """训练和评测共用的几项：宿主、宿主数、单局步数上限、帧的上限、每组局数、设备、fp16、留存余量。"""
-    # 一律换成绝对路径：核对的和起进程的是同一个文件，不会一处按当前目录找、一处按 PATH 找。
-    parser.add_argument("--host", required=True, type=os.path.abspath, help="宿主的可执行文件")
+    parser.add_argument("--host", required=True, type=host_executable, help="宿主的可执行文件")
     parser.add_argument("--hosts", type=int, default=defaults.hosts)
     parser.add_argument("--step-limit", type=int, default=defaults.step_limit, help="单局步数上限，训练局和评测局都用它")
     parser.add_argument("--entity-limit", type=int, help="帧的实体记录条数上限，交给宿主；不给用宿主的默认值")
