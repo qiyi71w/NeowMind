@@ -254,25 +254,29 @@ def test_real_runs_that_hit_the_step_limit_are_counted_and_still_learned_from(tm
 def test_a_real_host_killed_between_checkpoints_keeps_its_steps_and_training_goes_on_after_a_stop(tmp_path):
     out = tmp_path / "out"
     first = out / "segment-0001"
-    # 每份检查点都当里程碑留着，好看出被杀的那一台落在哪两份之间。
+    # 每份检查点都当里程碑留着，一份不删。
     intervals = ("--checkpoint-interval-seconds", "0.5", "--milestone-interval-seconds", "0.001")
     process = subprocess.Popen(command(out, 16_000, "--no-compile", *intervals), cwd=REPO_ROOT)
     try:
         wait_for_a_checkpoint(process, out)
+        # 事件顺序靠先后看到的东西认定，不靠文件的修改时刻：杀之前已经看到的一份写在杀之前；杀完马上列一遍，
+        # 之后才出现的序号写在杀之后。
+        written_before = list_checkpoints(out / "checkpoints")[-1][0]
         path, book = kill_a_host(process, in_flight=False)
+        listed_at_kill = list_checkpoints(out / "checkpoints")[-1][0]
     finally:
         code = finish(process)
     record = json.loads((first / "segment.json").read_text())
 
     assert code == 0
     assert (record["result"], record["simulation_steps"], record["host_crashes"]) == ("target_reached", 16_000, 1)
-    saved = [read_checkpoint(checkpoint) for _, _, checkpoint in list_checkpoints(out / "checkpoints")]
-    times = [checkpoint["identity"]["provenance"]["written_at"] for checkpoint in saved]
-    assert times[0] < path.stat().st_mtime < times[-1]
-    # 对得上账：被杀的那次启动完成的步留在之后的检查点里。
+    found = list_checkpoints(out / "checkpoints")
+    assert written_before <= listed_at_kill < found[-1][0]
+    saved = read_checkpoint(found[-1][2])
+    # 对得上账：被杀的那次启动完成的步留在杀之后写的检查点里。
     assert ledgers(first)[path.name] == book
-    assert saved[-1]["state"]["simulation_steps"] == sum(ledger.completed for ledger in ledgers(first).values()) == 16_000
-    assert saved[-1]["state"]["action_generator"]["device"] == "cuda"
+    assert saved["state"]["simulation_steps"] == sum(ledger.completed for ledger in ledgers(first).values()) == 16_000
+    assert saved["state"]["action_generator"]["device"] == "cuda"
 
     # 停下之后再启动：从停下时的那份检查点接着训。
     code = subprocess.run(command(out, 22_000, "--no-compile"), cwd=REPO_ROOT, timeout=900).returncode
@@ -286,7 +290,7 @@ def test_a_real_host_killed_between_checkpoints_keeps_its_steps_and_training_goe
     summaries = lines(second / "summaries.jsonl")
     assert min(summary["seed_index"] for summary in summaries) >= record["training_seed_count"]
     assert {summary["segment"] for summary in summaries} == {2}
-    assert resumed["training_seconds"] == pytest.approx(saved[-1]["state"]["training_seconds"] + resumed["seconds"])
+    assert resumed["training_seconds"] == pytest.approx(saved["state"]["training_seconds"] + resumed["seconds"])
     assert not (out / "interruptions.jsonl").exists()
 
 

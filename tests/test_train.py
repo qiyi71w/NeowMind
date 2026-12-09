@@ -15,6 +15,7 @@ import time
 from pathlib import Path
 
 import pytest
+import torch
 
 from fake_host import make_fake_host
 from neowmind.checkpoint import list_checkpoints, read_checkpoint, write_checkpoint
@@ -177,6 +178,10 @@ def test_training_from_scratch_stops_with_exactly_the_target_and_leaves_its_reco
         assert batch["window_steps"] > 0 and batch["forwards"] > 0 and 0 < batch["requests_per_forward"] <= HOSTS
         assert 0 <= batch["host_wait_share"] <= 1 and 0 <= batch["slot_wait_share"] <= 1
         assert batch["learner"]["batch"] == batch["batch"] and batch["learner"]["learning_rate"] > 0
+        # 对照组：不带整局偏好（偏移为零），没有整局回报那一步，也不多记候选做法的量。
+        assert all(batch["learner"][key] is None for key in ("preference_length", "preference_flip_share", "pair_weight", "pair_direction_norm"))
+        assert "pairs" not in batch
+    assert "candidate" not in record
 
     summaries = lines(segment / "summaries.jsonl")
     assert len(summaries) == record["runs_finished"] > 0
@@ -184,6 +189,7 @@ def test_training_from_scratch_stops_with_exactly_the_target_and_leaves_its_reco
     for summary in summaries:
         index = summary["seed_index"]
         assert (summary["stream"], summary["segment"], summary["run_id"]) == ("test-stream", 1, index)
+        assert "pair" not in summary
         assert summary["seed"] == training_seed("test-stream", index)
         assert summary["ascension"] == training_ascension(summary["seed"])
         assert (summary["steps"], summary["client_decisions"], summary["end_reason"]) == (12, 6, "death")
@@ -313,25 +319,23 @@ def test_training_started_again_goes_on_from_the_checkpoint_of_the_stop(stopped,
     assert not (stopped / "interruptions.jsonl").exists()
 
 
-def test_checkpoints_written_during_training_keep_three_resume_ones_and_every_milestone(tmp_path, fake_host):
-    out = tmp_path / "out"
-    intervals = ("--checkpoint-interval-seconds", "0.01", "--milestone-interval-seconds", "4")
-    done = run(fake_host, out, 16_000, *intervals)
+def test_a_fourth_resume_checkpoint_left_by_a_kill_is_pruned_when_training_starts_again(stopped, fake_host):
+    source, saved = latest(stopped)
+    del saved["format"]
+    # 第 4 份改成正式的名字之后、删掉旧的之前被杀：目录里留着 4 份续训检查点。内容表的哈希改掉，这次握手之后就拒绝，
+    # 什么都不写：留下的只是启动时清掉的结果。
+    saved["identity"]["content"]["content_columns_sha256"] = "00" * 32
+    for sequence in (1, 2, 3, 4):
+        saved["identity"]["provenance"]["sequence"] = sequence
+        write_checkpoint(source.parent, f"checkpoint-{sequence:06d}-resume.pt", saved)
 
-    assert done.returncode == 0, done.stderr
-    written = record(out)["checkpoints_written"]
-    found = checkpoints(out)
-    assert found[-1][0] == written
-    # 续训检查点只留最近 3 份，删掉的都是更早的续训检查点。
-    resume = [sequence for sequence, kind, _ in found if kind == "resume"]
-    missing = set(range(1, written + 1)) - {sequence for sequence, _, _ in found}
-    assert len(resume) == 3 and missing and max(missing) < resume[0]
-    # 里程碑检查点：累计训练时间每过 4 秒留一份，都还在。
-    marks = [int(read_checkpoint(path)["state"]["training_seconds"] // 4) for _, kind, path in found if kind == "milestone"]
-    assert len(marks) >= 2 and marks == sorted(set(marks)) and marks[0] >= 1
-    steps = [read_checkpoint(path)["state"]["simulation_steps"] for _, _, path in found]
-    assert steps == sorted(steps) and steps[-1] == 16_000
-    assert not list((out / "checkpoints").glob("*.tmp"))
+    done = run(fake_host, stopped, 3_000)
+
+    refused = record(stopped, 2)
+    assert done.returncode == 1 and refused["result"] == "checkpoint_refused"
+    assert [sequence for sequence, _, _ in checkpoints(stopped)] == [2, 3, 4]
+    # 还没开打就被拒：累计训练时间还是检查点里的数。
+    assert refused["training_seconds"] == saved["state"]["training_seconds"]
 
 
 def test_a_host_killed_between_two_checkpoints_keeps_the_steps_it_had_completed(tmp_path, fake_host):
@@ -767,3 +771,131 @@ def test_starting_is_refused_when_the_training_disk_is_below_the_reserve(tmp_pat
 
     assert done.returncode == 1 and "留存余量" in done.stderr
     assert list(out.iterdir()) == []
+
+
+# ---------------------------------------------------------------------------
+# 候选做法：首选、备选和配合试跑的三样
+# ---------------------------------------------------------------------------
+
+PREFERRED = ("--method", "preferred", "--perturbation", "0.5", "--pair-weight", "0.002")
+
+
+def test_a_preferred_run_plays_mirror_pairs_takes_the_pair_step_voids_a_crashed_pair_and_goes_on_from_its_checkpoint(tmp_path, fake_host):
+    out = tmp_path / "out"
+    continuation = ("--pair-weight-target-ratio", "0.3", "--pair-weight-rescale-at", "3000")
+    crash = {"slot": 1, "launch": 1, "step": 31, "phase": "completed"}
+
+    done = run(fake_host, out, 5_000, *PREFERRED, *continuation, floors_follow_action=True, crashes=[crash])
+
+    assert done.returncode == 0, done.stderr
+    result = record(out)
+    assert (result["result"], result["simulation_steps"], result["runs_discarded_by_crash"]) == ("target_reached", 5_000, 1)
+    candidate = result["candidate"]
+    assert candidate["pairs_voided"] == 1 and candidate["pairs_finished"] > candidate["pairs_tied"] >= 0
+    # 一遍的第一批学完之前开出第一局的镜像对不带整局偏好。
+    assert candidate["pairs_without_preference"] >= 1 and candidate["preference_scale"] > 0
+    summaries = lines(out / "segment-0001" / "summaries.jsonl")
+    by_seed: dict[int, list[dict]] = {}
+    for summary in summaries:
+        by_seed.setdefault(summary["seed_index"], []).append(summary)
+    # 每个训练种子打一个镜像对：两局同一个种子、进阶，局编号是 2 × 计数和 2 × 计数 + 1。
+    for index, runs in by_seed.items():
+        assert len(runs) <= 2 and {summary["run_id"] // 2 for summary in runs} == {index}
+        assert {(summary["seed"], summary["ascension"], summary["pair"]) for summary in runs} == {
+            (training_seed("test-stream", index), training_ascension(training_seed("test-stream", index)), 2 * index)
+        }
+    assert max(by_seed) < result["training_seed_count"] <= max(by_seed) + 1 + HOSTS
+    assert {summary["perturbation"] for summary in summaries} == {0.0, 0.5}
+    # 有镜像对落进来的批走了整局回报那一步；到了 3,000 步之后的那一批把权重缩放一次，之后不动。
+    reports = [batch["learner"] for batch in lines(out / "segment-0001" / "batches.jsonl")]
+    stepped = [report for report in reports if report["pair_direction_norm"] is not None]
+    assert stepped and all(report["preference_length"] > 0 and report["pair_step_ratio"] > 0 for report in stepped)
+    weights = [report["pair_weight"] for report in reports]
+    assert weights[0] == 0.002 and len(set(weights)) == 2 and weights[-1] != 0.002
+    # 训练段汇总的镜像对数只算交给学习端的批里的：停下时丢掉的那一批里落下的对不算。
+    batches = lines(out / "segment-0001" / "batches.jsonl")
+    assert (candidate["pairs_finished"], candidate["pairs_tied"]) == (
+        sum(batch["pairs"] for batch in batches),
+        sum(batch["tied_pairs"] for batch in batches),
+    )
+
+    path, saved = latest(out)
+    state = saved["state"]
+    assert state["preference_generator"].dtype == torch.uint8 and state["preference_scale"] > 0
+    assert state["pair_weight"]["scaled"] and state["pair_weight"]["value"] == weights[-1]
+    assert saved["identity"]["structure"]["method"] == "preferred"
+    assert saved["identity"]["written"]["method_settings"]["perturbation"] == 0.5
+
+    # 接着训：全部宿主重新成对开局，训练种子从检查点里的计数起。
+    done = run(fake_host, out, 6_000, *PREFERRED, *continuation, floors_follow_action=True)
+    assert done.returncode == 0, done.stderr
+    later = lines(out / "segment-0002" / "summaries.jsonl")
+    assert min(summary["seed_index"] for summary in later) == state["training_seed_count"]
+    assert all(summary["run_id"] // 2 == summary["seed_index"] for summary in later)
+    # 接着训的第一批就有检查点里的 r：开出来的镜像对都带偏好。
+    assert record(out, 2)["candidate"]["pairs_without_preference"] == 0
+    assert latest(out)[1]["state"]["pair_weight"]["value"] == weights[-1]
+
+
+def test_the_alternative_gives_every_run_its_own_seed_and_no_pair_step(tmp_path, fake_host):
+    out = tmp_path / "out"
+
+    done = run(fake_host, out, 4_000, "--method", "alternative", "--perturbation", "0.5")
+
+    assert done.returncode == 0, done.stderr
+    summaries = lines(out / "segment-0001" / "summaries.jsonl")
+    assert all(summary["run_id"] == summary["seed_index"] and summary["pair"] is None for summary in summaries)
+    assert len({summary["seed_index"] for summary in summaries}) == len(summaries)
+    assert {summary["perturbation"] for summary in summaries} == {0.0, 0.5}
+    reports = [batch["learner"] for batch in lines(out / "segment-0001" / "batches.jsonl")]
+    assert all(report["pair_weight"] is None and report["pair_direction_norm"] is None for report in reports)
+    assert any(report["preference_flip_share"] is not None for report in reports)
+    assert record(out)["candidate"]["pairs_finished"] == 0
+    assert latest(out)[1]["state"]["pair_weight"] is None
+
+
+@pytest.mark.parametrize("extra", [("--pair-weight", "0.002"), ("--perturbation", "-1"), ("--probe-seeds", "3")])
+def test_inconsistent_candidate_settings_are_refused_before_anything_starts(tmp_path, fake_host, extra):
+    out = tmp_path / "out"
+
+    done = run(fake_host, out, 1_000, "--method", "alternative", "--perturbation", "0.5", *extra)
+
+    assert done.returncode == 2 and not out.exists()
+
+
+def test_the_signal_check_plays_preferred_pairs_on_frozen_weights_and_keeps_each_pair(stopped, tmp_path, fake_host):
+    source, saved = latest(stopped)
+    out = tmp_path / "signal"
+    probe = ("--fork-from", str(source), "--method", "preferred", "--perturbation", "0.5", "--probe", "signal_check", "--probe-seeds", "6")
+
+    done = run(fake_host, out, 1_500 + 10_000, *probe, stream="signal-stream", floors_follow_action=True)
+
+    assert done.returncode == 0, done.stderr
+    result = record(out)
+    assert (result["result"], result["candidate"]["pairs_finished"], result["checkpoints_written"]) == ("probe_finished", 6, 0)
+    assert checkpoints(out) == [] and not (out / "segment-0001" / "weights.pt").exists()
+    pairs = torch.load(out / "segment-0001" / "signal_check.pt", weights_only=True)
+    # 6 个训练种子各一对，按对存下方向、符号和策略那一部分对战斗外那组权重的梯度；r 用冻结的那份检查点里的。
+    assert pairs["seed_indexes"].tolist() == list(range(6)) and pairs["keys"].tolist() == [2 * index for index in range(6)]
+    assert pairs["directions"].shape == pairs["gradients"].shape == (6, 128)
+    assert torch.allclose(pairs["directions"].norm(dim=1), torch.ones(6))
+    assert set(pairs["outcomes"].tolist()) <= {-1, 0, 1} and torch.isfinite(pairs["gradients"]).all()
+    assert pairs["preference_scale"] == saved["state"]["preference_scale"]
+    assert pairs["ratio_deviation_max"] < 1e-4
+
+
+def test_the_pre_check_reports_floors_with_and_without_preference_and_the_tied_share(stopped, tmp_path, fake_host):
+    source, _ = latest(stopped)
+    out = tmp_path / "pre-check"
+    probe = ("--fork-from", str(source), "--method", "preferred", "--probe", "pre_check", "--probe-perturbations", "0.25", "1.0", "--probe-seeds", "3")
+
+    done = run(fake_host, out, 1_500 + 10_000, *probe, stream="pre-check-stream", floors_follow_action=True)
+
+    assert done.returncode == 0, done.stderr
+    tiers = {tier["perturbation"]: tier for tier in record(out)["candidate"]["tiers"]}
+    # 每个种子上两档各一对，另打两局不带偏好的。
+    assert {perturbation: (tier["runs"], tier["pairs"]) for perturbation, tier in tiers.items()} == {0.0: (6, 0), 0.25: (6, 3), 1.0: (6, 3)}
+    assert all(tier["mean_total_floor"] > 0 for tier in tiers.values())
+    assert all(0 <= tiers[perturbation]["tied_share"] <= 1 for perturbation in (0.25, 1.0))
+    # 3 个种子，每个 2 档 × 2 局加 2 局不带偏好的。
+    assert len(lines(out / "segment-0001" / "summaries.jsonl")) == 18

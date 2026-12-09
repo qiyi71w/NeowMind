@@ -1,7 +1,8 @@
 """采样端进程：连着全部无界面宿主，把到了的帧攒成一次前向，按概率挑动作，发计步额度，把完整的网络决策写进批位交给学习端。
+候选做法的组别另由它排镜像对、抽整局偏好、算每局的整局回报，把打完的镜像对随批交给学习端。
 
 一个线程、一个循环。进程结构、计步、批位怎么算满、怎么停下、什么时候写检查点，写在 docs/training-design.md 的
-"训练程序的进程""全局训练计步""停下""检查点"几节；改这里要同时改那里。
+"训练程序的进程""全局训练计步""停下""检查点"几节，镜像对和整局偏好写在"候选做法"一节；改这里要同时改那里。
 """
 
 from __future__ import annotations
@@ -21,7 +22,18 @@ from typing import TextIO
 
 import torch
 
-from neowmind.advantages import NextDecision, RunEnd, combat_restarted, step_rewards
+from neowmind.advantages import NextDecision, RunEnd, RunReturn, combat_restarted, step_rewards
+from neowmind.candidate import (
+    METHOD_CONTROL,
+    PROBE_PRE_CHECK,
+    CandidateSettings,
+    FinishedPair,
+    PreferenceTable,
+    draw_direction,
+    draw_sign,
+    preference_length,
+    run_plan,
+)
 from neowmind.batch_slots import BatchSlot
 from neowmind.checkpoint import (
     KIND_EVALUATION,
@@ -58,7 +70,7 @@ from neowmind.policy_network import DEFAULT_COMMON_LENGTH, PolicyNetwork, Sampli
 from neowmind.qualification import host_mismatch
 from neowmind.random_runs import summary_fields
 from neowmind.step_account import AccountingError, AmbiguousStep, LedgerError, StepAccount, read_ledger
-from neowmind.training_seeds import LOW_ASCENSION, SAMPLER_ACTION_STRING, TrainingSeeds, stream_seed
+from neowmind.training_seeds import LOW_ASCENSION, SAMPLER_ACTION_STRING, SAMPLER_PREFERENCE_STRING, TrainingSeeds, stream_seed
 
 # 这个训练段怎么收的场。
 RESULT_TARGET = "target_reached"  # 累计模拟步走到了目标
@@ -67,9 +79,7 @@ RESULT_AMBIGUOUS = "ambiguous_step"  # 有宿主退出时留下一个没法认�
 RESULT_ERROR = "error"
 RESULT_CAPACITY = "format_capacity"  # 有宿主报格式容量不足：这一局放不进帧的上限，不能跳过它接着训
 RESULT_REFUSED = "checkpoint_refused"  # 检查点和这次握手的内容、或者正式训练里和当前的配置对不上：没有开打
-
-# 组别。候选做法的两种由接进训练的那一步加。
-METHOD_CONTROL = "control"  # 对照组
+RESULT_PROBE = "probe_finished"  # 冻结权重的试跑把排到的局都打完了
 
 
 def launch_id(slot: int, launch: int) -> int:
@@ -128,10 +138,19 @@ def fixing_list(settings: SamplerSettings) -> dict:
     }
 
 
-def method_settings(settings: SamplerSettings, learner_settings: LearnerSettings) -> dict:
-    """取法各数：学习端的全部定数，加角色和前向的两个开关。值都写成 JSON 里的样子（元组成了列表）：主控、采样端各算
-    一份，检查点里再存一份，三处要比得上。"""
-    values = {**asdict(learner_settings), "character": settings.character, "fp16": settings.fp16, "compiled": settings.compiled}
+def method_settings(settings: SamplerSettings, learner_settings: LearnerSettings, candidate: CandidateSettings) -> dict:
+    """取法各数：学习端的全部定数，角色和前向的两个开关，加候选做法的扰动幅度、整局回报那一项权重的起始值和接续试跑的
+    缩放（对照组都是空的）。值都写成 JSON 里的样子（元组成了列表）：主控、采样端各算一份，检查点里再存一份，三处要比得上。"""
+    values = {
+        **asdict(learner_settings),
+        "character": settings.character,
+        "fp16": settings.fp16,
+        "compiled": settings.compiled,
+        "perturbation": candidate.perturbation,
+        "pair_weight": candidate.pair_weight,
+        "pair_weight_target_ratio": candidate.pair_weight_target_ratio,
+        "pair_weight_rescale_at": candidate.pair_weight_rescale_at,
+    }
     return json.loads(json.dumps(values))
 
 
@@ -146,10 +165,59 @@ class CheckpointPlan:
 
 
 @dataclass
+class _Pair:
+    """一个镜像对：两局用同一个训练种子和进阶，带相反的整局偏好。方向、长度和先开的那一局带正还是负在第一局开局时定下。"""
+
+    key: int  # 先排的那一局的局编号：偏好表和交给学习端的镜像对靠它对上
+    seed_index: int
+    perturbation: float  # τ
+    opened: bool = False  # 第一局开局了
+    direction: torch.Tensor | None = None  # ẑ；第一局开局时还没有折算量 r 就一直是 None，两局都不带整局偏好
+    length: float = 0.0  # 偏好长度 L
+    first_sign: int = 1  # 先开的那一局带 +ẑ（1）还是 −ẑ（−1）
+    returns: list[RunReturn | None] = field(default_factory=lambda: [None, None])  # 带 +ẑ、带 −ẑ 两局打完时的整局回报
+    voided: bool = False  # 有一局崩溃了：这一对不进整局回报那一步
+
+
+@dataclass
 class _Run:
-    index: int  # 训练种子的计数，也是局编号
+    index: int  # 训练种子的计数
+    run_id: int  # 局编号：计数 × 每个训练种子排的局数 + 它排第几；每个种子只排一局时就是计数
     seed: str
     ascension: int
+    perturbation: float = 0.0  # 排给它的 τ；0 是不带整局偏好
+    pair: _Pair | None = None
+    preference: torch.Tensor | None = None  # 开局时定下、整局不变的整局偏好，加在战斗外那组权重上；None 是不带
+    positive: bool = True  # 镜像对里带 +ẑ 的那一局
+    returns: RunReturn = field(default_factory=RunReturn)  # 镜像对里的局到目前为止的整局回报
+
+    @property
+    def applied(self) -> float:
+        """实际带的 τ：开局时还没有折算量、没带上整局偏好的是 0。"""
+        return self.perturbation if self.preference is not None else 0.0
+
+
+@dataclass
+class _BatchExtras:
+    """一个批位随交批的消息带给学习端的：偏好表，和后打完那一局的最后一行落在这一批里的镜像对。"""
+
+    vectors: list[tuple[float, ...]] = field(default_factory=list)
+    owners: list[int | None] = field(default_factory=list)
+    ids: dict[int, int] = field(default_factory=dict)  # 局编号到偏好表里的编号
+    pairs: list[FinishedPair] = field(default_factory=list)
+
+    def preference_id(self, run: _Run) -> int:
+        """这一局的行在这一批里记的偏好编号：不带是 0，带的第一次写进这一批时进偏好表。"""
+        if run.preference is None:
+            return 0
+        if run.run_id not in self.ids:
+            self.vectors.append(tuple(run.preference.tolist()))
+            self.owners.append(None if run.pair is None else run.pair.key)
+            self.ids[run.run_id] = len(self.vectors)
+        return self.ids[run.run_id]
+
+    def table(self) -> PreferenceTable:
+        return PreferenceTable(tuple(self.vectors), tuple(self.owners))
 
 
 @dataclass
@@ -233,6 +301,13 @@ class _Totals:
     steps_by_ascension: dict[int, int] = field(default_factory=dict)
     combat_changes_without_facts: int = 0  # 学习端当成同一场战斗、其实换了一场的次数，见 advantages.combat_restarted
     learner_reports: dict[str, list] = field(default_factory=dict)  # 每批的诊断量，按键攒着，收场时汇总
+    # 候选做法：打完的镜像对（进了整局回报那一步或信号检查）、其中整局回报相等的、作废的、第一局开局时还没有折算量的。
+    pairs_finished: int = 0
+    pairs_tied: int = 0
+    pairs_voided: int = 0
+    pairs_without_preference: int = 0
+    # 预查：实际带的 τ（0 是不带）→ [打完的局数, 到达层数合计, 交给学习端的镜像对数, 其中整局回报相等的]。
+    tiers: dict[float, list[int]] = field(default_factory=dict)
 
 
 class _Finished(Exception):
@@ -248,25 +323,34 @@ class Sampler:
         socket_directory: Path,
         checkpoints: CheckpointPlan,
         expected_host: dict | None = None,
+        candidate: CandidateSettings = CandidateSettings(),
     ) -> None:
-        """expected_host：正式训练过了准入时，环境钥匙里由宿主定的几项，第一台宿主握手时核对。"""
+        """expected_host：正式训练过了准入时，环境钥匙里由宿主定的几项，第一台宿主握手时核对。candidate：候选做法的
+        几个数和试跑的打法，对照组全是空的。"""
         self.settings = settings
         self.learner_settings = learner_settings
+        self.candidate = candidate
         self.directory = directory
         self.expected_host = expected_host
         self.account = StepAccount(settings.segment, settings.target_steps, settings.start_steps)
         # 派生出的训练种子撞上任何一个评测种子就跳过。种子文件先拿定稿的哈希核对，对不上就起不来。
         evaluation_seeds = frozenset(seed for pool in load_pools().values() for seed in pool)
         self.seeds = TrainingSeeds(settings.stream, settings.start_seed_count, evaluation_seeds)
+        # 每个训练种子上排的局；宿主空出来时先接排好了还没开的（镜像对缺的另一半）。
+        self._plan = run_plan(settings.method, candidate)
+        self._unstarted: deque[_Run] = deque()
         self.checkpoints = checkpoints
-        # 从检查点起时，这里只留采样端要的：按概率挑动作用的随机数状态，和拿来核对的身份项。
+        # 从检查点起时，这里只留采样端要的：按概率挑动作和抽整局偏好用的两份随机数状态，和拿来核对的身份项。
         self._start_generator: dict | None = None
+        start_preference: torch.Tensor | None = None
         self._start_identity: dict | None = None
         self._sequence = 0  # 这一遍已经写到第几份检查点
         self._forked_from: dict | None = None
         if checkpoints.start is not None:
             saved = read_checkpoint(checkpoints.start)
             self._start_generator = saved["state"]["action_generator"]
+            # 对照组的检查点里这一项是空的（本票之前写的没有这一项）：从流名定的起点起。
+            start_preference = saved["state"].get("preference_generator")
             self._start_identity = saved["identity"]
             provenance = saved["identity"]["provenance"]
             if checkpoints.fork:
@@ -279,6 +363,15 @@ class Sampler:
             else:
                 self._sequence = provenance["sequence"]
                 self._forked_from = provenance["forked_from"]
+        # 抽整局偏好的方向和正负用的随机数：只有候选做法的组别有，在 CPU 上。
+        self._preference_generator: torch.Generator | None = None
+        if settings.method != METHOD_CONTROL:
+            self._preference_generator = torch.Generator()
+            if start_preference is None:
+                self._preference_generator.manual_seed(stream_seed(SAMPLER_PREFERENCE_STRING, settings.stream))
+            else:
+                self._preference_generator.set_state(start_preference)
+        self._scale: float | None = None  # 折算整局偏好长度用的量 r：学习端随权重发来，一遍的第一批学完之前是空的
         self._identity: dict | None = None
         self._static = None
         self._settings_changed: dict[str, list] = {}
@@ -295,6 +388,7 @@ class Sampler:
         self._forward: SamplingForward | None = None
         self._generator: torch.Generator | None = None
         self._slots: list[BatchSlot] = []
+        self._extras = [_BatchExtras(), _BatchExtras()]  # 两个批位各自随交批带的偏好表和打完的镜像对
         self._filling: int | None = None  # 正在填的批位；两个都满时是 None
         self._learning: int | None = None  # 学习端手上的批位
         self._queued: dict | None = None  # 满了、等学习端腾出手的那一批
@@ -431,14 +525,18 @@ class Sampler:
         except (EOFError, OSError):
             self._abort(RESULT_ERROR, "学习端的连接断了")
         if kind == "weights":
+            # 初始权重随带检查点里的折算量 r（从零起时是空的）。
+            self._scale = message.get("preference_scale")
             self._build_forward()
-        elif kind == "learned":
+        elif kind in ("learned", "observed"):
+            # 冻结权重的试跑交的批只记下量（observed），不发新权重。
             self._on_learned(message)
         elif kind == "checkpointed":
             self._on_checkpointed(message["name"])
         elif kind == "stopped":
-            self._checkpoints_written += 1
-            self._last_checkpoint_name = message["checkpoint"]
+            if message["checkpoint"] is not None:
+                self._checkpoints_written += 1
+                self._last_checkpoint_name = message["checkpoint"]
             self._finish(self._stopping)
         else:
             self._abort(RESULT_ERROR, f"学习端发来不认得的消息 {kind!r}")
@@ -473,6 +571,7 @@ class Sampler:
     def _start_filling(self, slot: int) -> None:
         """开始填一个批位。新权重在这里换上：批的边界。"""
         self._slots[slot].clear()
+        self._extras[slot] = _BatchExtras()
         self._filling = slot
         for host in self._hosts:
             host.slot_rows = host.run_rows = 0
@@ -491,6 +590,9 @@ class Sampler:
         record["learner"] = message["report"]
         for key, value in message["report"].items():
             self._totals.learner_reports.setdefault(key, []).append(value)
+        # 学习端学完一批新算出的 r 随这一批的新权重一起到：之后开出第一局的镜像对用它折算偏好长度。
+        if message["report"].get("preference_scale") is not None:
+            self._scale = message["report"]["preference_scale"]
         self._batches.write(json.dumps(_json_safe(record), sort_keys=True) + "\n")
         self._batches.flush()
         freed = self._learning
@@ -498,7 +600,8 @@ class Sampler:
         if self._queued is not None:
             self._send_batch(self._queued)
             self._queued = None
-        if self._stopping is None and self._pause is None and self._checkpoint_due(time.monotonic()):
+        probe = self.candidate.probe is not None
+        if self._stopping is None and self._pause is None and not probe and self._checkpoint_due(time.monotonic()):
             # 到了该写检查点的时候：从这个批的边界起暂停，等在途的动作结清。
             self._pause = time.monotonic()
         if self._filling is None and self._stopping is None:
@@ -506,10 +609,19 @@ class Sampler:
             self._resume()
 
     def _send_batch(self, batch: dict) -> None:
-        """把满的批位交给学习端，连同这一刻的累计模拟步：学习率按它算。"""
+        """把满的批位交给学习端，连同这一刻的累计模拟步：学习率按它算。训练段汇总的镜像对数在这里累计：一批只在这里
+        交一次，排着的批被撤回重填、停下时丢掉的批都不算。"""
         batch["simulation_steps"] = self._seal_windows[batch["batch"]]["simulation_steps"] = self.account.completed
         self._learning = batch["slot"]
         self._learner.send(("learn", batch))
+        totals = self._totals
+        for pair in batch.get("pairs", ()):
+            totals.pairs_finished += 1
+            totals.pairs_tied += pair.outcome == 0
+            if self.candidate.probe == PROBE_PRE_CHECK:
+                tier = totals.tiers.setdefault(pair.perturbation, [0, 0, 0, 0])
+                tier[2] += 1
+                tier[3] += pair.outcome == 0
 
     def _resume(self) -> None:
         """有批位可填了：压着没回的动作现在回，没开局的宿主开局，等额度的宿主发额度。为写检查点暂停着时不做。"""
@@ -566,6 +678,9 @@ class Sampler:
                         "fp16": self.settings.fp16,
                         "learner_delay": self.settings.learner_delay,
                         "resume": None if self.checkpoints.start is None else str(self.checkpoints.start),
+                        "fork": self.checkpoints.fork,
+                        "method": self.settings.method,
+                        "candidate": self.candidate.as_dict(),
                         "learner_settings": self.learner_settings.__dict__,
                         "slots": [slot.name for slot in self._slots],
                     },
@@ -605,7 +720,7 @@ class Sampler:
                 "commit": commit,
                 "environment": environment,
                 "fixing_list": {**fixing_list(settings), "entity_limit": hello.entity_limit, "candidate_limit": hello.candidate_limit},
-                "method_settings": method_settings(settings, self.learner_settings),
+                "method_settings": method_settings(settings, self.learner_settings, self.candidate),
             },
         }
 
@@ -625,13 +740,13 @@ class Sampler:
             self._abort(RESULT_REFUSED, f"正式训练里定数清单各数和取法各数要和检查点里记下的一样：{changed}")
 
     def _start_run(self, host: _Host) -> None:
-        skipped = len(self.seeds.skipped)
-        index, seed, ascension = self.seeds.take()
-        for skip in self.seeds.skipped[skipped:]:
-            print(f"训练种子计数 {skip} 派生出的种子是评测种子，跳过", flush=True)
+        run = self._next_run()
+        if run is None:
+            return  # 冻结权重的试跑排到的局都开出去了：这台宿主空着
+        self._open_preference(run)
         grant = self._top_up(host)
-        self.account.start_run(host.launch_id, index)
-        host.run = _Run(index, seed, ascension)
+        self.account.start_run(host.launch_id, run.run_id)
+        host.run = run
         host.pending = None
         host.claimed = 0
         host.run_rows = 0
@@ -639,16 +754,65 @@ class Sampler:
         self._send(
             host,
             lambda: host.connection.start_run(
-                seed,
-                ascension,
+                run.seed,
+                run.ascension,
                 self._character,
                 self.settings.step_limit,
-                index,
+                run.run_id,
                 grant=grant,
                 segment_id=self.settings.segment,
                 launch_id=host.launch_id,
             ),
         )
+
+    def _next_run(self) -> _Run | None:
+        """宿主空出来时接的下一局：先接排好了还没开的（镜像对缺的另一半），没有才领一个新的训练种子、按排法排下它的各局。
+        冻结权重的试跑领到 probe_seeds 为止，之后返回 None。"""
+        if self._unstarted:
+            return self._unstarted.popleft()
+        limit = self.candidate.probe_seeds
+        if limit is not None and self.seeds.count >= limit:
+            return None
+        skipped = len(self.seeds.skipped)
+        index, seed, ascension = self.seeds.take()
+        for skip in self.seeds.skipped[skipped:]:
+            print(f"训练种子计数 {skip} 派生出的种子是评测种子，跳过", flush=True)
+        pairs: dict[int, _Pair] = {}
+        runs = []
+        for position, planned in enumerate(self._plan):
+            run_id = index * len(self._plan) + position
+            if planned.pair is not None and planned.pair not in pairs:
+                pairs[planned.pair] = _Pair(run_id, index, planned.perturbation)
+            pair = None if planned.pair is None else pairs[planned.pair]
+            runs.append(_Run(index, run_id, seed, ascension, planned.perturbation, pair))
+        self._unstarted.extend(runs[1:])
+        return runs[0]
+
+    def _open_preference(self, run: _Run) -> None:
+        """一局开局时定下它整局带的整局偏好。镜像对在第一局开局时抽方向、按这一刻的 r 折算长度、随机定先开的这一局带
+        正还是负，第二局带相反的；还没有 r 时两局都不带。不成对的局（备选）各抽各的。"""
+        if not run.perturbation:
+            return
+        generator, width = self._preference_generator, self._forward.network.width
+        pair = run.pair
+        if pair is None:
+            if self._scale is not None:
+                length = preference_length(run.perturbation, width, self._scale)
+                direction = draw_direction(generator, width)
+                run.preference = draw_sign(generator) * length * direction
+            return
+        if pair.opened:
+            sign = -pair.first_sign
+        else:
+            pair.opened = True
+            if self._scale is not None:
+                pair.length = preference_length(run.perturbation, width, self._scale)
+                pair.direction = draw_direction(generator, width)
+                pair.first_sign = draw_sign(generator)
+            sign = pair.first_sign
+        run.positive = sign > 0
+        if pair.direction is not None:
+            run.preference = sign * pair.length * pair.direction
 
     def _top_up(self, host: _Host) -> int:
         """把这台宿主手上的额度补到 quota_chunk，够不着就有多少给多少。返回这次给的步数，已经记进计步。"""
@@ -671,6 +835,9 @@ class Sampler:
             if kind == MessageType.STEP:
                 globals_, facts = frame_header(payload)
                 self._settle(host, globals_[GLOBAL_STEP])
+                if host.run.pair is not None:
+                    # 整局回报按这一局的全部事实算，包括第一个网络决策之前的那几条。
+                    host.run.returns.add(facts)
                 host.request = _Request(payload, globals_, facts)
             elif kind == MessageType.RECEIPT:
                 receipt = parse_receipt(payload)
@@ -693,7 +860,7 @@ class Sampler:
             self._abort(RESULT_ERROR, f"位置 {host.slot} 的宿主：{error}")
 
     def _settle(self, host: _Host, completed_steps: int) -> None:
-        receipt = Receipt(self.settings.segment, host.launch_id, host.run.index, completed_steps)
+        receipt = Receipt(self.settings.segment, host.launch_id, host.run.run_id, completed_steps)
         self._count_steps(host, self.account.settle(receipt))
 
     def _count_steps(self, host: _Host, added: int) -> None:
@@ -715,13 +882,18 @@ class Sampler:
 
     def _on_outcome(self, host: _Host, outcome) -> None:
         run = host.run
-        if outcome.run_id != run.index:
-            raise ProtocolError(f"结局是局 {outcome.run_id} 的，这台宿主在打局 {run.index}")
+        if outcome.run_id != run.run_id:
+            raise ProtocolError(f"结局是局 {outcome.run_id} 的，这台宿主在打局 {run.run_id}")
         self._settle(host, outcome.steps)
+        # 触顶的局照常进数据、照常成对，结尾和死亡一样：之后的价值是 0，不补奖励。
+        end = RunEnd(outcome.end_reason, outcome.hp, outcome.max_hp)
+        if run.pair is not None:
+            run.returns.add(outcome.facts, end)
         reason = outcome.end_reason.name.lower()
-        self._totals.runs_finished += 1
-        self._totals.runs_by_end[reason] = self._totals.runs_by_end.get(reason, 0) + 1
-        fields = summary_fields(run.seed, run.ascension, run.index, outcome)
+        totals = self._totals
+        totals.runs_finished += 1
+        totals.runs_by_end[reason] = totals.runs_by_end.get(reason, 0) + 1
+        fields = summary_fields(run.seed, run.ascension, run.run_id, outcome)
         # simulation_steps 是这一局结束、结算之后的累计模拟步：曲线数字按它分窗口。
         fields.update(
             stream=self.settings.stream,
@@ -731,18 +903,48 @@ class Sampler:
             launch=host.launch,
             simulation_steps=self.account.completed,
         )
+        if self.settings.method != METHOD_CONTROL:
+            fields.update(
+                perturbation=run.applied,
+                pair=None if run.pair is None else run.pair.key,
+                run_return=run.returns.value if run.pair is not None else None,
+            )
         self._summaries.write(json.dumps(fields, sort_keys=True) + "\n")
         self._summaries.flush()
-        host.run = None
         if self._stopping is not None:
             # 这一局结束了：它在等学习端的那一批里的行不再是没打完的局的，宿主之后断开也不丢。
+            host.run = None
             host.run_rows = 0
             return
+        if self.candidate.probe == PROBE_PRE_CHECK:
+            tier = totals.tiers.setdefault(run.applied, [0, 0, 0, 0])
+            tier[0] += 1
+            tier[1] += outcome.total_floor
         if host.pending is not None:
-            # 触顶的局照常进数据，结尾和死亡一样：之后的价值是 0，不补奖励。
-            self._commit(host, outcome.facts, RunEnd(outcome.end_reason, outcome.hp, outcome.max_hp))
+            self._commit(host, outcome.facts, end)
+        else:
+            self._run_ended(run)
+        host.run = None
         if self._filling is not None and self._pause is None:
             self._start_run(host)
+
+    def _run_ended(self, run: _Run) -> None:
+        """一局打完了，它的最后一行（有的话）已经写进正在填的批位：镜像对的两局都打完时，这一对落在这一批里，随这一批
+        交给学习端。作废的对、第一局开局时还没有折算量的对不交。"""
+        pair = run.pair
+        if pair is None:
+            return
+        pair.returns[0 if run.positive else 1] = run.returns
+        if None in pair.returns or pair.voided:
+            return
+        if pair.direction is None:
+            self._totals.pairs_without_preference += 1
+            return
+        positive, negative = pair.returns
+        outcome = (positive.units > negative.units) - (positive.units < negative.units)
+        self._extras[self._filling].pairs.append(
+            FinishedPair(pair.key, pair.seed_index, pair.perturbation, tuple(pair.direction.tolist()), outcome, (positive.value, negative.value))
+        )
 
     # ---- 前向和批位 ----
 
@@ -775,7 +977,15 @@ class Sampler:
             candidate_length=hello.candidate_limit,
             rows=self.settings.hosts,
         ).to(self.device)
-        scores, values, length, dangling = self._forward(batch)
+        offsets = None
+        if any(host.run.preference is not None for host in ready):
+            # 带整局偏好的局：这一行的偏移是它的整局偏好，加在战斗外那组权重上；其余行是零。记下的概率是带偏好的。
+            offsets = torch.zeros(self.settings.hosts, self._forward.network.width)
+            for row, host in enumerate(ready):
+                if host.run.preference is not None:
+                    offsets[row] = host.run.preference
+            offsets = offsets.to(self.device)
+        scores, values, length, dangling = self._forward(batch, offsets)
         for tally in (self._window, self._totals):
             tally.forwards += 1
             tally.requests += len(ready)
@@ -832,9 +1042,11 @@ class Sampler:
         """这台宿主待定的那个网络决策成了完整的一行，写进正在填的批位。批位满了返回真；seal 为真时当场交出去。"""
         slot = self._slots[self._filling]
         pending = host.pending
+        run = host.run
         if host.slot_rows == 0:
             host.slot_claimed = host.claimed
-        slot.append(pending.payload, host.slot, pending.action, pending.log_prob, pending.values, facts, end)
+        preference = self._extras[self._filling].preference_id(run)
+        slot.append(pending.payload, host.slot, pending.action, pending.log_prob, pending.values, facts, end, preference)
         self._totals.decisions += 1
         host.pending = None
         host.slot_rows += 1
@@ -842,6 +1054,7 @@ class Sampler:
         if end is not None:
             host.claimed = 0
             host.run_rows = 0
+            self._run_ended(run)
         else:
             host.run_rows += 1
             if facts:
@@ -861,7 +1074,8 @@ class Sampler:
         now = time.monotonic()
         window = self._window
         elapsed = max(now - window.started, 1e-9)
-        batch = {"slot": index, "batch": self._sealed}
+        extras = self._extras[index]
+        batch = {"slot": index, "batch": self._sealed, "rows": slot.count}
         self._seal_windows[self._sealed] = {
             "batch": self._sealed,
             "seconds_since_start": now - self._started,
@@ -874,6 +1088,12 @@ class Sampler:
             "host_wait_share": window.host_wait / elapsed,
             "slot_wait_share": window.slot_wait / elapsed,
         }
+        if self.settings.method != METHOD_CONTROL:
+            # 偏好表和打完的镜像对随交批的消息走，不进批位。
+            batch.update(preferences=extras.table(), pairs=tuple(extras.pairs))
+            self._seal_windows[self._sealed].update(
+                rows=slot.count, pairs=len(extras.pairs), tied_pairs=sum(pair.outcome == 0 for pair in extras.pairs)
+            )
         self._sealed_window = window
         self._window = _Window(now)
         self._sealed += 1
@@ -922,9 +1142,10 @@ class Sampler:
                 self._abort(RESULT_ERROR, str(error))
             if host.run is not None:
                 self._count_steps(host, added)
-                host.run = None
                 if self._stopping is None:
                     self._totals.runs_discarded_by_crash += 1
+                    self._void(host.run)
+                host.run = None
             host.opened = False
             if self._stopping is None:
                 self._totals.host_crashes += 1
@@ -936,6 +1157,13 @@ class Sampler:
                 self._serve_quota(other)
         if self._stopping is None:
             self._master.send(("settled", host.slot, launch))
+
+    def _void(self, run: _Run) -> None:
+        """镜像对里有一局崩溃了：另一局照常打完、它的行照常交给学习端，这一对作废，不进整局回报那一步；这个训练种子不重打。"""
+        pair = run.pair
+        if pair is not None and not pair.voided:
+            pair.voided = True
+            self._totals.pairs_voided += 1
 
     def _drop_rows(self, host: _Host) -> None:
         """这台宿主没打完的那一局还没交给学习端的部分丢掉，已经交出去的不追回。
@@ -1009,6 +1237,8 @@ class Sampler:
         if self._stopping is None:
             if self.account.completed == self.account.target:
                 self._begin_stop(RESULT_TARGET)
+            elif self._probe_done():
+                self._begin_stop(RESULT_PROBE)
             else:
                 return
         # 每台宿主都停稳了才往下走：这之后没有宿主还能执行动作，也没有哪台还有话没说。
@@ -1018,6 +1248,12 @@ class Sampler:
             # 还没开打就要停：学习端没有可学的，也没有可写的。
             self._abort(self._stopping, "还没有开打")
         if self._learning is not None or self._queued is not None or self._learner_stopping:
+            return
+        probe = self.candidate.probe is not None
+        if self._stopping == RESULT_PROBE and self._filling is not None and self._slots[self._filling].count:
+            # 冻结权重的试跑打完了排下的局：没攒满的那一批也交给学习端，打完的镜像对一个不落；学完它再停。这时每一局都已
+            # 打完，批里没有接到下一批的局。别的缘故停下时照常丢掉它：落在里面的镜像对整对不算，前面批里的不受影响。
+            self._seal()
             return
         # 学习端把交给它的满批都学完了：让它写下检查点和权重文件。没攒满的那一批和各台宿主待定的那一行丢掉。
         kind = None
@@ -1032,7 +1268,19 @@ class Sampler:
             host.pending is not None for host in self._hosts
         )
         self._learner_stopping = True
-        self._learner.send(("stop", {"directory": str(self.directory), "checkpoint": self._checkpoint_request(kind)}))
+        # 冻结权重的试跑不写检查点和权重文件：学习端只写下它攒的量。
+        checkpoint = None if probe else self._checkpoint_request(kind)
+        self._learner.send(("stop", {"directory": str(self.directory), "checkpoint": checkpoint}))
+
+    def _probe_done(self) -> bool:
+        """冻结权重的试跑领到了 probe_seeds 个训练种子，排下的局都开出去了，也都打完了（或者崩溃了）。"""
+        limit = self.candidate.probe_seeds
+        return (
+            limit is not None
+            and self.seeds.count >= limit
+            and not self._unstarted
+            and all(host.run is None for host in self._hosts)
+        )
 
     def _booking_mismatch(self) -> str | None:
         """评测点上对账：累计模拟步恰好是目标、没有发出去还没结算的额度，而且这个训练段起点的累计模拟步加各台宿主账本里
@@ -1070,8 +1318,9 @@ class Sampler:
         self._learner.send(("checkpoint", self._checkpoint_request()))
 
     def _checkpoint_request(self, kind: str | None = None) -> dict:
-        """让学习端写一份检查点：采样端这一刻的累计模拟步、累计训练时间、流名、训练种子的计数、按概率挑动作用的
-        随机数状态，和身份项。kind 不给时：累计训练时间过了下一个里程碑的点，这一份就是里程碑检查点，否则是续训检查点。"""
+        """让学习端写一份检查点：采样端这一刻的累计模拟步、累计训练时间、流名、训练种子的计数、按概率挑动作和抽整局偏好
+        用的两份随机数状态（对照组没有后一份），和身份项。kind 不给时：累计训练时间过了下一个里程碑的点，这一份就是里程碑
+        检查点，否则是续训检查点。"""
         now = time.monotonic()
         seconds = self._training_seconds(now)
         interval = self.settings.milestone_interval
@@ -1099,6 +1348,9 @@ class Sampler:
                 "stream": self.settings.stream,
                 "training_seed_count": self.seeds.count,
                 "action_generator": {"device": self.device.type, "state": bytes(self._generator.get_state().tolist())},
+                "preference_generator": None
+                if self._preference_generator is None
+                else bytes(self._preference_generator.get_state().tolist()),
             },
             "identity": {**self._identity, "provenance": provenance},
         }
@@ -1126,10 +1378,13 @@ class Sampler:
         self._finish(result, detail)
 
     def _finish(self, result: str, detail: str | None = None) -> None:
-        elapsed = max(time.monotonic() - self._started, 1e-9)
+        stopped = time.monotonic()
+        elapsed = max(stopped - self._started, 1e-9)
         totals = self._totals
         steps = self.account.completed - self.settings.start_steps
-        stopped = time.monotonic()
+        # 还没开打就收场的训练段什么都没练：累计训练时间不加。暂停结清期间中止的，这一次暂停也算进暂停占比。
+        trained = self._training_seconds(stopped) if self._forward is not None else self.settings.start_training_seconds
+        paused = totals.checkpoint_pause + (stopped - self._pause if self._pause is not None else 0.0)
         status = {
             "result": result,
             "detail": detail,
@@ -1147,11 +1402,11 @@ class Sampler:
             "network_decisions": totals.decisions,
             "discarded_decisions": self._discarded_decisions,
             "seconds": elapsed,
-            "training_seconds": self.settings.start_training_seconds + elapsed,
+            "training_seconds": trained,
             "stop_seconds": None if self._stop_started is None else stopped - self._stop_started,
             "checkpoints_written": self._checkpoints_written,
             "last_checkpoint": self._last_checkpoint_name,
-            "checkpoint_pause_share": totals.checkpoint_pause / elapsed,
+            "checkpoint_pause_share": paused / elapsed,
             "forked_from": self._forked_from,
             "settings_changed": self._settings_changed,
             "steps_per_second": steps / elapsed,
@@ -1172,11 +1427,39 @@ class Sampler:
             "learner": _summarize_reports(totals.learner_reports),
             "host": None if self._hello is None else host_identity(self._hello),
         }
+        if self.settings.method != METHOD_CONTROL:
+            status["candidate"] = self._candidate_status()
         try:
             self._master.send(("finished", status))
         except (OSError, AttributeError):
             pass
         raise _Finished(status)
+
+    def _candidate_status(self) -> dict:
+        """候选做法按训练段汇总的量：交给学习端的镜像对数、其中整局回报相等的、作废的、第一局开局时还没有折算量的，
+        收场时的 r；预查另有各档实际带的 τ 上打完的局数、平均到达层数、交给学习端的镜像对数和整局回报相等的对占比
+        （0 是不带偏好的局）。"""
+        totals = self._totals
+        status: dict[str, object] = {
+            "probe": self.candidate.probe,
+            "pairs_finished": totals.pairs_finished,
+            "pairs_tied": totals.pairs_tied,
+            "pairs_voided": totals.pairs_voided,
+            "pairs_without_preference": totals.pairs_without_preference,
+            "preference_scale": self._scale,
+        }
+        if self.candidate.probe == PROBE_PRE_CHECK:
+            status["tiers"] = [
+                {
+                    "perturbation": perturbation,
+                    "runs": runs,
+                    "mean_total_floor": floors / runs if runs else None,
+                    "pairs": pairs,
+                    "tied_share": tied / pairs if pairs else None,
+                }
+                for perturbation, (runs, floors, pairs, tied) in sorted(totals.tiers.items())
+            ]
+        return status
 
     def _close(self) -> None:
         self._summaries.close()
@@ -1210,18 +1493,20 @@ def host_identity(hello) -> dict:
 
 def _summarize_reports(reports: dict[str, list]) -> dict[str, object]:
     """每批的诊断量按训练段汇总：各批的平均（价值头的损失逐项平均）；裁剪前梯度范数的最大值取各批里最大的，
-    被 GradScaler 跳过的步数取合计。不是数的批（NaN）不进平均；隔若干批才记一次的量不汇总。"""
+    被 GradScaler 跳过的步数取合计。不是数的批（NaN）不进平均，这一批没有的量（空）不算这一批；隔若干批才记一次的量
+    不汇总。"""
     summary: dict[str, object] = {}
     for key, values in reports.items():
-        if key == "batch":
+        present = [value for value in values if value is not None]
+        if key == "batch" or not present:
             continue
         if key == "skipped_steps":
-            summary[key] = sum(values)
-        elif isinstance(values[0], (list, tuple)):
-            summary[key] = [_mean(column) for column in zip(*values)]
-        elif isinstance(values[0], (int, float)):
-            finite = [value for value in values if math.isfinite(value)]
-            summary[key] = max(finite, default=None) if key == "gradient_norm_max" else _mean(finite)
+            summary[key] = sum(present)
+        elif isinstance(present[0], (list, tuple)):
+            summary[key] = [_mean(column) for column in zip(*present)]
+        elif isinstance(present[0], (int, float)):
+            finite = [value for value in present if math.isfinite(value)]
+            summary[key] = max(finite, default=None) if key in ("gradient_norm_max", "ratio_deviation_max") else _mean(finite)
     return summary
 
 
@@ -1260,9 +1545,10 @@ def main(argv: list[str] | None = None) -> int:
             checkpoints["environment"],
         ),
         config["expected_host"],
+        CandidateSettings.from_dict(config["candidate"]),
     )
     status = sampler.run()
-    return 0 if status["result"] in (RESULT_TARGET, RESULT_STOPPED) else 1
+    return 0 if status["result"] in (RESULT_TARGET, RESULT_STOPPED, RESULT_PROBE) else 1
 
 
 if __name__ == "__main__":
