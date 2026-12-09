@@ -612,7 +612,9 @@ class Learner:
         actions = torch.tensor([decision.action for decision in decisions])
         log_probs = torch.tensor([decision.log_prob for decision in decisions], dtype=torch.float32)
         width = self.network.width
-        for part in chosen.split(settings.batch_decisions // (settings.passes * settings.steps_per_pass)):
+        # 这一批没有带偏好的战斗外行（例如最后没攒满的一批只剩战斗行）时不重算，下面照样登记收齐的对。
+        parts = chosen.split(settings.batch_decisions // (settings.passes * settings.steps_per_pass)) if chosen.numel() else ()
+        for part in parts:
             outputs = learner_forward(self.network, take_rows(frames, part).to(self.device), table[ids[part].to(self.device)], fp16=self.fp16)
             log_p = torch.log_softmax(outputs.scores, dim=1).double()
             action = actions[part].to(self.device)
