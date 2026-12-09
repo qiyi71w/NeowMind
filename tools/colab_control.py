@@ -12,6 +12,7 @@ Colab 的令牌、Drive 的授权和通知地址都只在服务器上。只用�
 from __future__ import annotations
 
 import argparse
+import fcntl
 import hashlib
 import json
 import os
@@ -20,6 +21,7 @@ import re
 import secrets
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -40,7 +42,10 @@ BALANCE = re.compile(r"Current balance\D*([0-9.]+)")
 COMMIT = re.compile(r"[0-9a-f]{40}")
 STREAM_FORBIDDEN = set('/\\:*?"<>|\n')
 # 训练目录里不拉的：一局一个文件的对局记录、状态摘要和决策细节（训练段收场后由训练程序打进存档），写到一半的临时文件。
-MIRROR_EXCLUDES = ("records/", "states/", "decisions/", "*.tmp", "*.partial")
+UNMIRRORED = ("records", "states", "decisions")
+MIRROR_EXCLUDES = (*(f"{name}/" for name in UNMIRRORED), "*.tmp", "*.partial")
+# 从运行时拉东西时只收普通文件和目录：运行时上的文件别人也动得了，链接和特殊文件不进服务器。
+PULL_OPTIONS = ("--no-links", "--no-D")
 HOST_BUILDS = "host-builds"
 # 连续丢掉这么多个会话、拉到的最新检查点一直没往前走时停下等作者。
 LOSS_LIMIT = 3
@@ -118,16 +123,27 @@ for _ in $(seq 300); do [ -s "$root/train.pid" ] && break; sleep 0.1; done
 cat "$root/train.pid"
 """
 
-# 运行时上：训练命令的状态：exit <退出码>、running、vanished（进程没了也没留下退出码）、absent（没起过）。训练程序刚
-# 退出、外层脚本还没写下退出码的那一刻也算 running。
+# 运行时上：第一行是训练命令的状态：exit <退出码>、running、vanished（进程没了也没留下退出码）、absent（没起过）。训练
+# 程序刚退出、外层脚本还没写下退出码的那一刻也算 running。第二行是已经写下记录的最新训练段（没有就空着）。
 POLL_SCRIPT = r"""
-root=$1
+root=$1 out=$2
 alive() { [ -s "$1" ] && kill -0 "$(cat "$1")" 2>/dev/null; }
 if [ -f "$root/train.exit" ]; then echo "exit $(cat "$root/train.exit")"
 elif alive "$root/train.pid" || alive "$root/train.runner"; then echo running
+# 外层脚本可能刚在上面两次查看之间写下退出码、退出了：再看一次退出码，才算不见了。
+elif [ -f "$root/train.exit" ]; then echo "exit $(cat "$root/train.exit")"
 elif [ -s "$root/train.pid" ]; then echo vanished
 else echo absent
 fi
+newest=$(ls -d "$out"/segment-*/segment.json 2>/dev/null | tail -1)
+[ -n "$newest" ] && basename "$(dirname "$newest")" || echo
+"""
+
+# 运行时上：训练目录里还没归档的一局一个文件的目录（训练程序归档成功后会清掉），一行一个。
+UNARCHIVED_SCRIPT = r"""
+out=$1
+[ -d "$out" ] || exit 0
+find "$out" -type d \( -name records -o -name states -o -name decisions \) -printf '%P\n' | head -5
 """
 
 
@@ -147,6 +163,16 @@ def check_stream_name(stream: str) -> str:
     if not stream or stream in (".", "..") or STREAM_FORBIDDEN & set(stream):
         raise ControlError(f"流名要能当一层目录的名字：{stream!r}")
     return stream
+
+
+def safe_relative(name: str) -> bool:
+    """运行时上来的相对路径能不能在服务器上用：不是绝对路径，没有空段、. 和 ..，没有控制字符。"""
+    return (
+        bool(name)
+        and not name.startswith("/")
+        and all(part not in ("", ".", "..") for part in name.split("/"))
+        and not any(ord(character) < 32 or character == "\x7f" for character in name)
+    )
 
 
 def checkpoints(names: list[str]) -> list[tuple[int, str, str]]:
@@ -179,9 +205,19 @@ def newest_record(out: Path) -> dict | None:
     return newest
 
 
-def judge_exit(code: int, record: dict | None, requested: str | None) -> tuple[str, str]:
+def reached_steps(out: Path) -> int:
+    """训练目录的检查点索引（archive.json，训练程序每轮和收场时更新）里最多的累计模拟步。"""
+    try:
+        index = json.loads((out / "archive.json").read_text(encoding="utf-8")).get("checkpoints", {})
+    except (OSError, ValueError):
+        return 0
+    return max((entry.get("simulation_steps") or 0 for entry in index.values()), default=0)
+
+
+def judge_exit(code: int, record: dict | None, requested: str | None, reached: int, target: int) -> tuple[str, str]:
     """训练命令退出之后怎么办：complete 走完了，continue 换一台接着训，halt 停下等作者；连同说明。看的是最后收场的那份
-    记录，不看有没有要它停：停下的信号和走到目标撞在一起时，走到了目标就是走完了。"""
+    记录和检查点走到的步数，不看有没有要它停：停下的信号和走到目标撞在一起时，走到了目标就是走完了；撞在半路的评测点上
+    （那一段以走到目标收场，目标只是评测点）还没走完。"""
     result = record.get("result") if record else None
     if record and "segment" in record:
         where = f"训练段 {record['segment']}"
@@ -199,7 +235,11 @@ def judge_exit(code: int, record: dict | None, requested: str | None) -> tuple[s
         if requested:
             return "continue", f"{where} 按要求停下"
         return "continue", f"{where} 没人要它停却停下了（运行时可能在收回），换一台接着训"
-    return "complete", f"{where} 以 {result} 收场，训练命令走完了"
+    if reached < target:
+        if requested:
+            return "continue", f"{where} 以 {result} 收场时按要求停下，检查点走到 {reached}，目标 {target}，换一台接着训"
+        return "halt", f"训练命令自己退出了，{where} 以 {result} 收场，检查点却只走到 {reached}，目标 {target}"
+    return "complete", f"{where} 以 {result} 收场，检查点走到 {reached}，训练命令走完了"
 
 
 @dataclass(frozen=True)
@@ -253,7 +293,29 @@ class Config:
         reserved = {"--host", "--out", "--stream"} & {argument.split("=", 1)[0] for argument in config.train_arguments}
         if reserved:
             raise ControlError(f"{', '.join(sorted(reserved))} 由控制端给，train_arguments 里不能写")
+        if config.target_steps <= 0:
+            raise ControlError("--target-steps 要大于 0")
+        # 仓库地址和程序包会原样送到运行时上，运行时别人也看得见：地址里不能带凭据，程序包只能是 packages/ 里的文件名。
+        repository = urllib.parse.urlsplit(config.repository)
+        if repository.scheme != "https" or repository.username is not None or repository.password is not None or repository.query:
+            raise ControlError(f"repository 要写不带凭据的 https 地址：{repository.scheme}://{repository.hostname}{repository.path}")
+        for name in (config.host_package, config.game_package):
+            if not name or name in (".", "..") or "/" in name or "\\" in name:
+                raise ControlError(f"程序包只能写 packages/ 里的文件名：{name!r}")
         return config
+
+    @property
+    def target_steps(self) -> int:
+        """这一遍的目标累计模拟步，取自 train_arguments 里的 --target-steps。"""
+        arguments = list(self.train_arguments)
+        for index, argument in enumerate(arguments):
+            name, separator, value = argument.partition("=")
+            if name == "--target-steps":
+                try:
+                    return int(value if separator else arguments[index + 1])
+                except (IndexError, ValueError):
+                    break
+        raise ControlError("train_arguments 里要写 --target-steps <目标>")
 
     @property
     def run_directory(self) -> Path:
@@ -268,6 +330,12 @@ class Config:
     def stage(self) -> Path:
         """从运行时存档目录拉来、还没传到 Drive 的文件；传完只留宿主构建的包（新会话要放回去）。"""
         return self.run_directory / "archive"
+
+    @property
+    def dropped(self) -> Path:
+        """拉镜像时从镜像里删掉、改掉的旧文件先挪到这里；之后从存档目录拉成功了才清掉（那时它们要么在存档里，要么不再
+        需要）。拉存档前运行时没了，新会话把它们连同镜像一起放回去。"""
+        return self.run_directory / "dropped"
 
     @property
     def remote_out(self) -> str:
@@ -348,6 +416,9 @@ class Notifier:
 class Colab:
     """colab CLI：抢运行时、列会话、停会话、看余额。"""
 
+    # 一次分配请求最多等这么久；服务器约 30 秒回 503。
+    request_seconds = 120.0
+
     def __init__(self, binary: str) -> None:
         self.binary = binary
 
@@ -358,7 +429,7 @@ class Colab:
     def new(self, name: str, gpu: str) -> tuple[str, str]:
         """抢一台：ok、auth（授权出错）、too_many（账号同时持有的运行时到上限了）、busy（没容量或超时）。"""
         try:
-            done = self._run("new", "-s", name, "--gpu", gpu)
+            done = self._run("new", "-s", name, "--gpu", gpu, timeout=self.request_seconds)
         except subprocess.TimeoutExpired:
             return "busy", "timeout"
         output = done.stdout + done.stderr
@@ -370,18 +441,26 @@ class Colab:
             return "too_many", output
         return "busy", output
 
-    def sessions(self) -> list[str]:
+    def sessions(self) -> list[str] | None:
+        """账号现有的会话；没列出来（超时、出错）返回 None，不当成一个都没有。"""
         try:
             done = self._run("sessions")
         except subprocess.TimeoutExpired:
-            return []
+            return None
+        if done.returncode != 0:
+            log(f"列会话失败（{done.returncode}）：{(done.stderr or done.stdout).strip()[-300:]}")
+            return None
         return SESSION_LINE.findall(done.stdout)
 
     def stop(self, name: str) -> None:
+        """发一次停；停没停掉由列会话确认。"""
         try:
-            self._run("stop", "-s", name)
+            done = self._run("stop", "-s", name)
         except subprocess.TimeoutExpired:
             log(f"停会话 {name} 超时")
+            return
+        if done.returncode != 0:
+            log(f"停会话 {name} 失败（{done.returncode}）：{(done.stderr or done.stdout).strip()[-300:]}")
 
     def balance(self) -> str | None:
         try:
@@ -403,18 +482,27 @@ class Connection:
         self.master: subprocess.Popen | None = None
 
     def _base(self) -> list[str]:
+        # 不转发 agent、X11 和端口：运行时上的 root 别人也拿得到。
         return [
             self.config.ssh,
             "-o", f"ControlPath={self.socket}",
             "-o", "StrictHostKeyChecking=no",
             "-o", "UserKnownHostsFile=/dev/null",
             "-o", "LogLevel=ERROR",
+            "-o", "ForwardAgent=no",
+            "-o", "ForwardX11=no",
+            "-o", "ClearAllForwardings=yes",
+            "-o", "IdentitiesOnly=yes",
             "-i", str(self.config.identity),
         ]  # fmt: skip
 
+    def client(self) -> list[str]:
+        """走主连接执行命令的 ssh：主连接不在时直接失败，不自己再连（ProxyCommand 换成 false，用户配置里的也不用）。"""
+        return [*self._base(), "-o", "ControlMaster=no", "-o", "BatchMode=yes", "-o", "ProxyCommand=false"]
+
     def rsh(self) -> str:
         """给 rsync -e 的：走主连接，不另开。"""
-        return shlex.join([*self._base(), "-o", "ControlMaster=no", "-o", "BatchMode=yes"])
+        return shlex.join(self.client())
 
     def open(self, within: float) -> bool:
         """起主连接，within 秒内连不上算失败。"""
@@ -466,7 +554,7 @@ class Connection:
         """在运行时上执行一条 shell 命令，返回标准输出；失败抛 RemoteError。"""
         try:
             done = subprocess.run(
-                [*self._base(), "-o", "ControlMaster=no", "-o", "BatchMode=yes", "-T", SSH_HOST, command],
+                [*self.client(), "-T", SSH_HOST, command],
                 input=input,
                 capture_output=True,
                 text=True,
@@ -534,6 +622,20 @@ class Drive:
         finally:
             listing.unlink(missing_ok=True)
 
+    def entries(self) -> list[str]:
+        """目标目录下第一层的名字；目录还没有时是空的。查不了抛 RemoteError。"""
+        done = self._run("lsf", "--max-depth", "1", self.target, timeout=600)
+        if done.returncode == 3:  # rclone：目录不存在
+            return []
+        if done.returncode != 0:
+            raise RemoteError(f"rclone lsf 失败（{done.returncode}）：{done.stderr.strip()[-300:]}")
+        return done.stdout.split()
+
+    def read(self, relative: str) -> str | None:
+        """目标下一个文件的内容；没有或读不了是 None。"""
+        done = self._run("cat", f"{self.target}/{relative}", timeout=600)
+        return done.stdout if done.returncode == 0 else None
+
     def names(self, relative: str) -> list[str]:
         done = self._run("lsf", "--files-only", f"{self.target}/{relative}", timeout=600)
         return done.stdout.split() if done.returncode == 0 else []
@@ -596,6 +698,19 @@ class Controller:
     # ---- 主循环 ----
 
     def run(self) -> int:
+        """一台服务器上同一遍只许一个控制端：锁住这一遍的目录，锁不住就不起。"""
+        self.config.run_directory.mkdir(parents=True, exist_ok=True)
+        with open(self.config.run_directory / "control.lock", "w") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                log(f"另一个控制端正管着 {self.config.stream}，这个不起")
+                return 1
+            # 锁住之后再读状态：之前读到的可能是另一个控制端还在改的。
+            self.state = State(self.state.path)
+            return self._run_locked()
+
+    def _run_locked(self) -> int:
         state = self.state.data
         if state["halted"]:
             message = f"停着等作者：{state['halted']['reason']}（处理完执行 resume）"
@@ -607,6 +722,10 @@ class Controller:
             return 0
         self.config.mirror.mkdir(parents=True, exist_ok=True)
         self.config.stage.mkdir(parents=True, exist_ok=True)
+        try:
+            self._check_drive_owner()
+        except ControlError as error:
+            return self._halt(str(error), upload=False)
         self.notifier.start()
         uploader = threading.Thread(target=self._upload_in_background, daemon=True)
         uploader.start()
@@ -619,6 +738,26 @@ class Controller:
             self.uploader_stopped.set()
             self.upload_now.set()
             uploader.join()
+
+    def _check_drive_owner(self) -> None:
+        """Drive 上的 runs/<流名>/ 只放这一遍：这台服务器还没往那里传过东西时，那里要么没有东西，要么第一个训练段的开始
+        时刻和这一遍的对得上。同一个流名在别处起过的另一遍不会被这一遍覆盖。"""
+        if self._transfers()["uploaded"]:
+            return
+        try:
+            found = self.drive.entries()
+            theirs = self.drive.read("segment-0001/segment.json") if found else None
+        except RemoteError as error:
+            raise ControlError(f"查不了 Drive 上 {self.config.drive_run} 有没有别的东西：{error}") from error
+        if not found:
+            return
+        ours = self.config.mirror / "segment-0001" / "segment.json"
+        try:
+            if theirs is not None and ours.exists() and json.loads(theirs)["started_at"] == json.loads(ours.read_text(encoding="utf-8"))["started_at"]:
+                return
+        except (ValueError, KeyError, TypeError):
+            pass
+        raise ControlError(f"Drive 上 {self.config.drive_run} 已经有东西（{'、'.join(found[:3])}），不是这一遍的：一个流名只给一遍用，换个流名，或者把那里的东西挪走再 resume")
 
     def _upload_in_background(self) -> None:
         while not self.uploader_stopped.is_set():
@@ -634,21 +773,33 @@ class Controller:
     def _loop(self) -> int:
         while True:
             self.upload_now.set()
-            if self.stop_requested():
-                return self._halt("作者要求停下")
-            adopted = self.state.data["session"] is not None
-            if not adopted:
+            session = self.state.data["session"]
+            adopted = session is not None
+            if session is None:
+                # 作者要求停下时有会话的先认回来，在会话里按正常停下的方式停训练、拉完再停会话；没有会话才直接停下。
+                if self.stop_requested():
+                    return self._halt("作者要求停下")
                 try:
                     name = self.grab()
                 except ControlError as error:
                     return self._halt(str(error))
                 if name is None:
                     return self._halt("作者要求停下")
-                self.state.data["session"] = {"name": name, "started_at": time.time(), "phase": "preparing", "balance_start": self.colab.balance()}
+                session = {"name": name, "started_at": time.time(), "phase": "preparing", "balance_start": self.colab.balance()}
+                self.state.data["session"] = session
+                self.state.data["grabbing"] = None
                 self.state.save()
-            session = self.state.data["session"]
-            outcome, detail = self.drive_session(session, adopted)
-            self._close_session(session, outcome, detail)
+            if session.get("ending") is None:
+                outcome, detail = self.drive_session(session, adopted)
+                if outcome == "hold":
+                    # 运行时上还有只在那里的东西：会话留着，等作者处理。
+                    return self._halt(detail)
+                session["ending"] = {"outcome": outcome, "detail": detail}
+                self.state.save()
+            outcome, detail = session["ending"]["outcome"], session["ending"]["detail"]
+            if not self._release(session["name"]):
+                return self._halt(f"会话 {session['name']} 没停掉，还在计费：去 Colab 停掉它再 resume")
+            self._record_end(session, outcome, detail)
             if outcome == "complete":
                 while not self.upload():
                     time.sleep(self.config.sync_minutes * 60)
@@ -671,19 +822,39 @@ class Controller:
                 self.state.data["losses"] = {"count": 0, "checkpoint": None}
                 self.state.save()
 
-    def _halt(self, reason: str) -> int:
-        self.upload()
+    def _halt(self, reason: str, *, upload: bool = True) -> int:
+        if upload:
+            self.upload()
         self.state.data["halted"] = {"at": time.time(), "reason": reason}
         self.state.save()
         self.notifier.halt(f"停下等作者：{reason}")
         return 0
 
-    def _close_session(self, session: dict, outcome: str, detail: str) -> None:
-        self.colab.stop(session["name"])
-        if session["name"] in self.colab.sessions():
-            self.notifier.alert(f"会话 {session['name']} 没停掉，还在计费：去 Colab 看一眼")
+    def _sessions(self) -> list[str] | None:
+        """列会话；没列出来隔一会儿再列，五次都不成返回 None。"""
+        for attempt in range(5):
+            listed = self.colab.sessions()
+            if listed is not None:
+                return listed
+            if attempt < 4:
+                time.sleep(self.config.poll_seconds)
+        return None
+
+    def _release(self, name: str) -> bool:
+        """停掉一个会话，列会话确认它不在了才算停掉；确认不了返回 False。"""
+        for attempt in range(3):
+            self.colab.stop(name)
+            listed = self._sessions()
+            if listed is not None and name not in listed:
+                return True
+            if attempt < 2:
+                time.sleep(self.config.poll_seconds)
+        return False
+
+    def _record_end(self, session: dict, outcome: str, detail: str) -> None:
         entry = {**session, "ended_at": time.time(), "outcome": outcome, "detail": detail, "balance_end": self.colab.balance()}
         entry.pop("phase", None)
+        entry.pop("ending", None)
         self.state.data["sessions"].append(entry)
         self.state.data["session"] = None
         self.state.save()
@@ -696,9 +867,18 @@ class Controller:
 
     def grab(self) -> str | None:
         """单账号多路错开重试：服务器把一个分配请求留约 30 秒才回 503，各路起步错开，任何时刻都有请求在等。先抢到的留下，
-        多抢到的当场停掉。授权出错抛 ControlError；作者要求停下时返回 None。"""
+        多抢到的当场停掉。这次的会话名前缀抢之前就记进状态：控制端抢到一半被停了，重启后先认回那个前缀下已经分配到的。
+        授权出错、列不出会话、多抢到的停不掉时抛 ControlError；作者要求停下时返回 None。"""
         config = self.config
+        stale = self.state.data.get("grabbing")
+        if stale:
+            kept = self._settle(stale, take=True)
+            if kept is not None:
+                log(f"认回上次抢到的 {kept}")
+                return kept
         base = f"{config.session_prefix}-{secrets.token_hex(3)}"
+        self.state.data["grabbing"] = base
+        self.state.save()
         won = threading.Event()
         finished = threading.Event()
         single = threading.Event()
@@ -706,6 +886,10 @@ class Controller:
         timeouts = threading.Event()
         auth: list[str] = []
         lock = threading.Lock()
+
+        def ours_exists() -> bool:
+            listed = self.colab.sessions()
+            return bool(listed) and any(name.startswith(f"{base}-") for name in listed)
 
         def lane(number: int) -> None:
             attempt = 0
@@ -729,6 +913,11 @@ class Controller:
                     auth.append(output.strip()[-300:])
                     finished.set()
                     return
+                # 超时的请求可能其实分配到了；到了同时持有的上限也可能是自己这次占着：先看这次的前缀下有没有。
+                if (result == "too_many" or output == "timeout") and ours_exists():
+                    won.set()
+                    finished.set()
+                    return
                 if result == "too_many":
                     single.set()
                 # 每路一个周期约 grab_period_seconds（请求本身约占 30 秒），另加一点抖动。
@@ -750,43 +939,56 @@ class Controller:
                 self.notifier.alert(f"抢了 {config.grab_alert_hours:g} 小时还没抢到 {config.gpu}，接着抢")
             self.notifier.status = f"抢 {config.gpu}：已失败 {len(failures)} 次"
             time.sleep(1)
-        # 各路都返回了，按这次的前缀列一遍，只留一台。超时被杀掉的请求可能稍后才分配成功：等 40 秒再清一遍。
-        ours = [name for name in self.colab.sessions() if name.startswith(f"{base}-")]
-        keep = ours[0] if won.is_set() and ours and not auth else None
-        for name in ours:
-            if name != keep:
-                self.colab.stop(name)
+        # 各路都返回了，按这次的前缀列一遍，只留一台。超时被杀掉的请求可能稍后才分配成功：过一会儿再清一遍。
+        keep = self._settle(base, take=won.is_set() and not auth and not self.stop_requested())
         if timeouts.is_set():
-            time.sleep(40)
-            for name in self.colab.sessions():
-                if name.startswith(f"{base}-") and name != keep:
-                    self.colab.stop(name)
+            time.sleep(self.colab.request_seconds / 3)
+            self._settle(base, keep=keep)
+        if auth or keep is None:
+            self.state.data["grabbing"] = None
+            self.state.save()
         if auth:
             raise ControlError(f"Colab 授权出错，没再重试：{auth[0]}")
         if keep is None:
             return None
-        log(f"抢到 {config.gpu}：{keep}，之前失败 {len(failures)} 次，多抢到的 {len(ours) - 1} 台已停")
+        log(f"抢到 {config.gpu}：{keep}，之前失败 {len(failures)} 次")
         if alerted:
             self.notifier.alert(f"抢到了 {config.gpu}：{keep}")
+        return keep
+
+    def _settle(self, base: str, *, take: bool = False, keep: str | None = None) -> str | None:
+        """这个前缀下的会话只留一台（take 时留列出来的第一台，否则只留 keep），其余停掉；返回留下的那台。"""
+        listed = self._sessions()
+        if listed is None:
+            raise ControlError(f"列不出会话，前缀 {base} 下抢到的运行时可能还在计费：去 Colab 看一眼再 resume")
+        ours = [name for name in listed if name.startswith(f"{base}-")]
+        if take and keep is None and ours:
+            keep = ours[0]
+        for name in ours:
+            if name != keep:
+                if not self._release(name):
+                    raise ControlError(f"多抢到的 {name} 没停掉，还在计费：去 Colab 停掉它再 resume")
+                log(f"多抢到的 {name} 已停")
         return keep
 
     # ---- 一个会话 ----
 
     def _connect(self, connection: Connection) -> bool:
         """连上运行时，reconnect_seconds 内一直连不上算失败。每次连之前先确认会话还在：colab CLI 列会话时会删掉本地
-        记录里服务器上已经没有的会话，之后再按这个名字连，它会当成新会话另开一台。"""
+        记录里服务器上已经没有的会话，之后再按这个名字连，它会当成新会话另开一台。列不出会话时不连，等下一次。"""
         deadline = time.monotonic() + self.config.reconnect_seconds
         while True:
-            if connection.session not in self.colab.sessions():
+            listed = self.colab.sessions()
+            if listed is not None and connection.session not in listed:
                 return False
-            if connection.open(min(60.0, max(1.0, deadline - time.monotonic()))):
+            if listed is not None and connection.open(min(60.0, max(1.0, deadline - time.monotonic()))):
                 return True
             if time.monotonic() >= deadline:
                 return False
             time.sleep(5)
 
     def drive_session(self, session: dict, adopted: bool) -> tuple[str, str]:
-        """管一个会话直到它结束：complete、continue（换一台接着训）、lost、halt；连同说明。"""
+        """管一个会话直到它结束：complete、continue（换一台接着训）、lost、halt、hold（停下等作者，会话留着）；连同说明。"""
         config = self.config
         directory = config.run_directory / "sessions" / session["name"]
         connection = Connection(config, session["name"], directory / "ssh.log")
@@ -802,7 +1004,7 @@ class Controller:
     def _drive(self, connection: Connection, session: dict, adopted: bool, directory: Path) -> tuple[str, str]:
         config = self.config
         try:
-            status = self._poll(connection) if adopted else "absent"
+            status = self._poll(connection)[0] if adopted else "absent"
             if adopted:
                 log(f"认回会话 {session['name']}：训练 {status}")
             if status == "absent":
@@ -823,11 +1025,17 @@ class Controller:
                 if not self._connect(connection):
                     return "lost", "连接断了，重连不上"
             try:
-                status = self._poll(connection)
+                status, newest_segment = self._poll(connection)
                 if status.startswith("exit "):
                     code = int(status.split()[1])
                     self.pull(connection, directory)
-                    outcome, detail = judge_exit(code, newest_record(config.mirror), requested)
+                    left = connection.script(UNARCHIVED_SCRIPT, config.remote_out, timeout=120).split()
+                    if left:
+                        return "hold", (
+                            f"训练命令退出了（退出码 {code}），运行时上还有没归档的 {'、'.join(left)}，它们只在运行时上，会话留着没停："
+                            f"在运行时上补做归档（neowmind.retention archive，设上 NEOWMIND_ARCHIVE_DIR）后 resume"
+                        )
+                    outcome, detail = judge_exit(code, newest_record(config.mirror), requested, reached_steps(config.mirror), config.target_steps)
                     if outcome == "continue" and requested is None:
                         self.notifier.alert(detail)
                     if requested == "author" and outcome == "continue":
@@ -849,7 +1057,9 @@ class Controller:
                 elif stop_deadline and time.monotonic() > stop_deadline:
                     self.pull(connection, directory)
                     return "lost", f"训练程序 {config.stop_timeout_minutes:g} 分钟内没停下，回到拉到的最后一份检查点"
-                if time.monotonic() - last_sync >= config.sync_minutes * 60:
+                # 新的训练段一写下记录就拉一次：会话在第一次定时拉取之前没了，下一台也能把这一段记成意外中断。
+                fresh = SEGMENT_NAME.fullmatch(newest_segment) and not (config.mirror / newest_segment / "segment.json").exists()
+                if fresh or time.monotonic() - last_sync >= config.sync_minutes * 60:
                     self.pull(connection, directory)
                     self.upload_now.set()
                     last_sync = time.monotonic()
@@ -862,8 +1072,10 @@ class Controller:
                 if failures == 3:
                     self.notifier.alert(f"会话 {session['name']} 上的操作连续失败 3 次：{error}")
 
-    def _poll(self, connection: Connection) -> str:
-        return connection.script(POLL_SCRIPT, self.config.remote_root, timeout=60).strip()
+    def _poll(self, connection: Connection) -> tuple[str, str]:
+        """训练命令的状态，和运行时上已经写下记录的最新训练段的目录名（没有是空串）。"""
+        lines = connection.script(POLL_SCRIPT, self.config.remote_root, self.config.remote_out, timeout=60).splitlines()
+        return (lines[0].strip() if lines else ""), (lines[1].strip() if len(lines) > 1 else "")
 
     # ---- 准备运行时 ----
 
@@ -915,10 +1127,13 @@ class Controller:
         self.state.save()
 
     def restore(self, connection: Connection) -> None:
-        """把服务器上的训练目录镜像放回运行时，同一条训练命令就从最新的一份检查点接着训。宿主构建的包放回运行时的存档
-        目录：训练目录里一直留着宿主构建，包在存档里时归档不会重打一份。"""
+        """把服务器上的训练目录镜像放回运行时，同一条训练命令就从最新的一份检查点接着训。上一台在拉存档之前没了时，镜像
+        那次删掉、改掉的旧文件先放回去，再放镜像（同名的以镜像为准）：留存会把它们重新归档。宿主构建的包放回运行时的
+        存档目录：训练目录里一直留着宿主构建，包在存档里时归档不会重打一份。"""
         config = self.config
         connection.run(f"mkdir -p {shlex.quote(config.remote_out)} {shlex.quote(config.remote_archive)}")
+        if config.dropped.is_dir() and any(config.dropped.iterdir()):
+            connection.rsync(f"{config.dropped}/", connection.remote(f"{config.remote_out}/"))
         if any(config.mirror.iterdir()):
             connection.rsync(f"{config.mirror}/", connection.remote(f"{config.remote_out}/"))
         builds = config.stage / HOST_BUILDS
@@ -956,8 +1171,8 @@ class Controller:
         os.replace(partial, self.transfers_path)
 
     def pull(self, connection: Connection, directory: Path) -> None:
-        """先拉训练目录的镜像，再拉存档目录里新的和改过的文件：训练程序清训练目录之前已经把那些东西归进了存档，所以镜像里
-        少了的东西这一轮从存档里一定拉得到。"""
+        """先拉训练目录的镜像，再拉存档目录里新的和改过的文件：训练程序清训练目录之前已经把那些东西归进了存档，所以镜像
+        这一轮少了的东西，随后从存档里一定拉得到。拉存档成功之前，镜像删掉、改掉的旧文件留在 dropped/ 里。"""
         config = self.config
         listing = connection.run(f"ls {shlex.quote(config.remote_out)}/checkpoints 2>/dev/null || true")
         remote = checkpoints(listing.split())
@@ -968,11 +1183,16 @@ class Controller:
             if local_sequence is not None and (not remote or remote[-1][0] < local_sequence):
                 raise ControlError(f"运行时上的训练目录比服务器上的旧（运行时最新 {remote[-1][2] if remote else '没有'}，服务器上 {local}），没拉")
             excludes = [f"--exclude={pattern}" for pattern in MIRROR_EXCLUDES]
-            connection.rsync("--delete", *excludes, connection.remote(f"{config.remote_out}/"), f"{config.mirror}/")
+            connection.rsync(
+                "--delete", "--backup", f"--backup-dir={config.dropped}", *PULL_OPTIONS, *excludes,
+                connection.remote(f"{config.remote_out}/"), f"{config.mirror}/",
+            )  # fmt: skip
         self._pull_archive(connection)
+        if config.dropped.exists():
+            shutil.rmtree(config.dropped)
         directory.mkdir(parents=True, exist_ok=True)
         try:
-            connection.rsync(connection.remote(f"{config.remote_root}/train-*.log"), f"{directory}/", timeout=600)
+            connection.rsync(*PULL_OPTIONS, connection.remote(f"{config.remote_root}/train-*.log"), f"{directory}/", timeout=600)
         except RemoteError as error:
             log(f"训练日志没拉到：{error}")
 
@@ -980,31 +1200,45 @@ class Controller:
         config = self.config
         command = (
             f"d={shlex.quote(config.remote_archive)}; [ -d \"$d\" ] && "
-            "find \"$d\" -type f ! -name '*.tmp' ! -name '.mtime-probe-*' -printf '%P\\t%s\\t%T@\\n' || true"
+            "find \"$d\" -type f ! -name '*.tmp' ! -name '.mtime-probe-*' -printf '%P\\0%s\\0%T@\\0' || true"
         )
-        listing = connection.run(command)
+        fields = connection.run(command).split("\0")[:-1]
+        if len(fields) % 3:
+            raise RemoteError("存档目录的列表不完整")
         wanted: dict[str, str] = {}
+        skipped: list[str] = []
         with self.transfers_lock:
             transfers = self._transfers()
-            for line in listing.splitlines():
-                relative, size, mtime = line.split("\t")
-                signature = f"{size} {int(Decimal(mtime) * 1_000_000_000)}"
-                if transfers["uploaded"].get(relative) != signature and transfers["pulled"].get(relative) != signature:
+            for index in range(0, len(fields), 3):
+                relative, size, mtime = fields[index : index + 3]
+                try:
+                    signature = f"{int(size)} {int(Decimal(mtime) * 1_000_000_000)}"
+                except (ValueError, ArithmeticError):
+                    signature = None
+                if signature is None or not safe_relative(relative):
+                    skipped.append(relative)
+                elif transfers["uploaded"].get(relative) != signature and transfers["pulled"].get(relative) != signature:
                     wanted[relative] = signature
             # 正在拉的文件传 Drive 的线程先不碰：拉完之前，服务器上那一份可能还是旧的。
             self.pulling |= set(wanted)
+        if skipped:
+            log(f"存档目录里有 {len(skipped)} 个名字不对的文件，没拉：{skipped[:3]!r}")
         if not wanted:
             return
         files = config.run_directory / ".pull.txt"
-        files.write_text("".join(f"{relative}\n" for relative in sorted(wanted)), encoding="utf-8")
         size = sum(int(signature.split()[0]) for signature in wanted.values())
         began = time.monotonic()
         try:
-            connection.rsync(f"--files-from={files}", connection.remote(f"{config.remote_archive}/"), f"{config.stage}/")
-            with self.transfers_lock:
-                transfers = self._transfers()
-                transfers["pulled"].update(wanted)
-                self._save_transfers(transfers)
+            files.write_text("".join(f"{relative}\0" for relative in sorted(wanted)), encoding="utf-8")
+            try:
+                connection.rsync(*PULL_OPTIONS, "--from0", f"--files-from={files}", connection.remote(f"{config.remote_archive}/"), f"{config.stage}/")
+            finally:
+                # 拉到一半失败时，已经落下来的照样记下：不然运行时没了，它们就一直躺在服务器上传不到 Drive。
+                landed = {relative: signature for relative, signature in wanted.items() if self._landed(relative, signature)}
+                with self.transfers_lock:
+                    transfers = self._transfers()
+                    transfers["pulled"].update(landed)
+                    self._save_transfers(transfers)
         finally:
             with self.transfers_lock:
                 self.pulling -= set(wanted)
@@ -1013,6 +1247,15 @@ class Controller:
         with self.transfers_lock:
             waiting = [relative for relative in self._transfers()["pulled"] if (config.stage / relative).is_file()]
         self._check_backlog(sum((config.stage / relative).stat().st_size for relative in waiting))
+
+    def _landed(self, relative: str, signature: str) -> bool:
+        """服务器上这个文件是不是列表里那一版（大小一样，修改时刻差不到一秒：rsync 保留修改时刻）。"""
+        size, mtime = (int(part) for part in signature.split())
+        try:
+            status = (self.config.stage / relative).lstat()
+        except OSError:
+            return False
+        return stat.S_ISREG(status.st_mode) and status.st_size == size and abs(status.st_mtime_ns - mtime) < 1_000_000_000
 
     def upload(self) -> bool:
         """拉到服务器还没传的文件传到 Drive 并核对；传完删掉服务器上的，只留宿主构建的包。Drive 上的续训检查点也只留
