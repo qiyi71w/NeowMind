@@ -1,10 +1,10 @@
 """主控：一条命令起采样端、学习端和一组无界面宿主训练，到评测点时停下训练、起评测模式评那一份评测检查点，评完接着训，
 累计模拟步走到目标或者收到停下的命令时停下。
 
-    uv run python -m neowmind.train --host <neowmind-host> --out <目录> --stream <流名> --target-steps <目标>
+    uv run python -m neowmind.train --host <neowmind-host> --out <目录> --stream <流名> --target-steps <目标> [--method ...]
 
 输出目录里已经有检查点时，先把欠着的评测补完，再从最新的一份接着训；没有时从零起。--fork-from 从另一条运行的检查点
-分出这一次运行。
+分出这一次运行。--method 选组别（对照组、候选做法的首选或备选）；--probe 在分出的冻结权重上打候选做法的试跑。
 
 主控只管进程：定这个训练段从哪里起，起、停、认定宿主退出、在采样端或评测端结清之后重启那一台。计步、批位和权重都
 不经过它。进程结构、停下的顺序、检查点和评测模式写在 docs/training-design.md 的"训练程序的进程""停下""检查点"
@@ -34,6 +34,15 @@ from pathlib import Path
 
 import torch
 
+from neowmind.candidate import (
+    METHOD_ALTERNATIVE,
+    METHOD_CONTROL,
+    METHOD_PREFERRED,
+    METHODS,
+    PROBE_PRE_CHECK,
+    PROBES,
+    CandidateSettings,
+)
 from neowmind.checkpoint import (
     CheckpointError,
     CheckpointRefused,
@@ -107,6 +116,7 @@ from neowmind.retention import (
 from neowmind.sampler import (
     RESULT_AMBIGUOUS,
     RESULT_ERROR,
+    RESULT_PROBE,
     RESULT_STOPPED,
     RESULT_TARGET,
     SamplerSettings,
@@ -268,7 +278,9 @@ class _Start:
     interruptions: tuple[dict, ...] = ()  # 之前的训练段里意外中断了、还没记下的：要补记的那几笔
 
 
-def plan_start(out: Path, settings: SamplerSettings, learner_settings: LearnerSettings, fork_from: Path | None) -> _Start:
+def plan_start(
+    out: Path, settings: SamplerSettings, learner_settings: LearnerSettings, candidate: CandidateSettings, fork_from: Path | None
+) -> _Start:
     """看输出目录里有什么，定这个训练段从哪里起。检查点和当前的配置对不上时抛 CheckpointRefused；这里什么都不写。"""
     checkpoints = out / CHECKPOINTS_DIRECTORY
     segments = segment_numbers(out)
@@ -305,7 +317,7 @@ def plan_start(out: Path, settings: SamplerSettings, learner_settings: LearnerSe
         check_run_kind(checkpoint_run_kind(saved["identity"]), settings.run_kind)
     if state["simulation_steps"] >= settings.target_steps:
         raise CheckpointRefused(f"检查点的累计模拟步已经是 {state['simulation_steps']}，不小于目标 {settings.target_steps}")
-    current = {"fixing_list": fixing_list(settings), "method_settings": method_settings(settings, learner_settings)}
+    current = {"fixing_list": fixing_list(settings), "method_settings": method_settings(settings, learner_settings, candidate)}
     changes = settings_changes(saved["identity"]["written"], current, partial=True)
     if changes and settings.formal:
         changed = "；".join(f"{key} 从 {before!r} 变成 {now!r}" for key, (before, now) in changes.items())
@@ -738,6 +750,7 @@ class TrainingSegment(_Processes):
             segment=1,
             target_steps=arguments.target_steps,
             run_kind=arguments.run_kind,
+            method=arguments.method,
             hosts=arguments.hosts,
             gather_wait=arguments.gather_wait_us / 1e6,
             quota_chunk=arguments.quota_chunk,
@@ -754,9 +767,14 @@ class TrainingSegment(_Processes):
             group_size=arguments.group_size,
         )
         self.learner_settings = LearnerSettings(batch_decisions=arguments.batch_decisions)
-        self.start = start = plan_start(out, settings, self.learner_settings, fork_from)
-        # 以最近的评测点或命令给的目标为这个训练段的目标：到评测点时停下，留评测检查点。
-        stop, evaluation_point = next_stop(settings.run_kind, start.simulation_steps, arguments.target_steps, arguments.evaluation_interval_steps)
+        self.candidate = candidate_settings(arguments)
+        self.start = start = plan_start(out, settings, self.learner_settings, self.candidate, fork_from)
+        # 以最近的评测点或命令给的目标为这个训练段的目标：到评测点时停下，留评测检查点。冻结权重的试跑不评，走到命令给的
+        # 目标或者打完排下的局为止。
+        if self.candidate.probe is None:
+            stop, evaluation_point = next_stop(settings.run_kind, start.simulation_steps, arguments.target_steps, arguments.evaluation_interval_steps)
+        else:
+            stop, evaluation_point = arguments.target_steps, False
         self.sampler_settings = replace(
             settings,
             segment=start.segment,
@@ -811,7 +829,7 @@ class TrainingSegment(_Processes):
             "hardware": read_hardware(self.gpu),
             "host_build": host_build,
             "qualification": self.qualification,
-            "settings": {"sampler": asdict(self.sampler_settings), "learner": asdict(self.learner_settings)},
+            "settings": {"sampler": asdict(self.sampler_settings), "learner": asdict(self.learner_settings), "candidate": self.candidate.as_dict()},
         }
         self._create_segment()
         write_run_description(out, read_state(out))
@@ -835,6 +853,7 @@ class TrainingSegment(_Processes):
             "directory": str(self.directory),
             "sampler": asdict(self.sampler_settings),
             "learner": asdict(self.learner_settings),
+            "candidate": self.candidate.as_dict(),
             "checkpoints": {
                 "directory": str(self.checkpoints),
                 "start": None if start.checkpoint is None else str(start.checkpoint.resolve()),
@@ -868,7 +887,7 @@ class TrainingSegment(_Processes):
         record = {**self.opening, **status, "ended_at": time.time(), **self._process_record()}
         write_json(self.directory / SEGMENT_RECORD, record)
         print(json.dumps({key: record.get(key) for key in ("result", "detail", "simulation_steps", "batches_learned", "steps_per_second")}, ensure_ascii=False))
-        if status["result"] in (RESULT_TARGET, RESULT_STOPPED):
+        if status["result"] in (RESULT_TARGET, RESULT_STOPPED, RESULT_PROBE):
             return EXIT_OK
         return EXIT_AMBIGUOUS if status["result"] == RESULT_AMBIGUOUS else EXIT_ERROR
 
@@ -1105,9 +1124,67 @@ def _run_rounds(arguments: argparse.Namespace, signals: StopSignals, out: Path, 
         fork_from = None
         worked = True
         code = segment.run()
+        if arguments.probe is not None:
+            # 冻结权重的试跑只有一个训练段，不评、不接着训。
+            return code
         if code != EXIT_OK or segment.status is None or segment.status["result"] != RESULT_TARGET:
             return code
     return EXIT_OK
+
+
+def candidate_settings(arguments: argparse.Namespace) -> CandidateSettings:
+    return CandidateSettings(
+        perturbation=arguments.perturbation,
+        pair_weight=arguments.pair_weight,
+        pair_weight_target_ratio=arguments.pair_weight_target_ratio,
+        pair_weight_rescale_at=arguments.pair_weight_rescale_at,
+        probe=arguments.probe,
+        probe_seeds=arguments.probe_seeds,
+        probe_perturbations=tuple(arguments.probe_perturbations or ()),
+    )
+
+
+def candidate_problem(arguments: argparse.Namespace) -> str | None:
+    """组别、候选做法的几个数和试跑的打法放在一起对不上时说哪里不对；对得上返回 None。两个数取多少不归这里管。"""
+    method, candidate = arguments.method, candidate_settings(arguments)
+    rescale = (candidate.pair_weight_target_ratio, candidate.pair_weight_rescale_at)
+    if method == METHOD_CONTROL:
+        if candidate != CandidateSettings():
+            return "对照组不带候选做法的几个数，也不做候选做法的试跑"
+        return None
+    if candidate.probe is not None:
+        if method != METHOD_PREFERRED:
+            return "候选做法的试跑打的是首选的镜像对：要 --method preferred"
+        if arguments.run_kind != RUN_TRIAL or arguments.fork_from is None:
+            return "候选做法的试跑是试跑，要 --run-kind trial 和 --fork-from（冻结的那份检查点）"
+        if candidate.probe_seeds is None or candidate.probe_seeds < 1:
+            return "试跑要给 --probe-seeds（正数）：打到训练种子的这个计数为止"
+        if candidate.pair_weight is not None or rescale != (None, None):
+            return "试跑冻结权重，不走整局回报那一步：不给 --pair-weight 和接续试跑的缩放"
+        if candidate.probe == PROBE_PRE_CHECK:
+            if candidate.perturbation is not None or not candidate.probe_perturbations or min(candidate.probe_perturbations) <= 0:
+                return "预查用 --probe-perturbations 给各档扰动幅度（正数），不给 --perturbation"
+            return None
+        if candidate.probe_perturbations:
+            return "信号检查只在 --perturbation 那一档上查，不给 --probe-perturbations"
+    elif candidate.probe_seeds is not None or candidate.probe_perturbations:
+        return "--probe-seeds 和 --probe-perturbations 只给候选做法的试跑"
+    if candidate.perturbation is None or candidate.perturbation <= 0:
+        return "候选做法要给 --perturbation（正数，nat）"
+    if method == METHOD_ALTERNATIVE:
+        if candidate.pair_weight is not None or rescale != (None, None):
+            return "备选只加整局偏好，没有整局回报那一步：不给 --pair-weight 和接续试跑的缩放"
+        return None
+    if candidate.probe is None and (candidate.pair_weight is None or candidate.pair_weight <= 0):
+        return "首选要给 --pair-weight（正数）"
+    if None in rescale and rescale != (None, None):
+        return "--pair-weight-target-ratio 和 --pair-weight-rescale-at 要一起给"
+    if rescale != (None, None):
+        if arguments.run_kind != RUN_TRIAL:
+            return "接续试跑中途缩放整局回报那一项的权重只给试跑"
+        if candidate.pair_weight_target_ratio <= 0 or candidate.pair_weight_rescale_at < 1:
+            return "--pair-weight-target-ratio 和 --pair-weight-rescale-at 都要是正数"
+    return None
 
 
 def add_process_arguments(parser: argparse.ArgumentParser, defaults: SamplerSettings) -> None:
@@ -1143,7 +1220,7 @@ def report_qualification(error: QualificationError) -> int:
 def main(argv: list[str] | None = None) -> int:
     defaults = SamplerSettings(stream="", segment=1, target_steps=0)
     parser = argparse.ArgumentParser(
-        description="起主控、采样端、学习端和一组无界面宿主，用对照组做法训练；到评测点时停下训练、评完接着训。"
+        description="起主控、采样端、学习端和一组无界面宿主，用对照组或候选做法训练；到评测点时停下训练、评完接着训。"
         "输出目录里有检查点时先补完欠着的评测，再从最新的一份接着训"
     )
     add_process_arguments(parser, defaults)
@@ -1160,6 +1237,23 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--fork-from", help="只给试跑：从另一条运行的这份检查点分出这一次运行，要用新的流名和还没有训练段、检查点的输出目录"
     )
+    parser.add_argument("--method", choices=METHODS, default=METHOD_CONTROL, help="组别：control 对照组；preferred 首选；alternative 备选")
+    parser.add_argument("--perturbation", type=float, help="候选做法：扰动幅度 τ，nat")
+    parser.add_argument("--pair-weight", type=float, help="首选：整局回报那一项的权重 η（起始值）")
+    parser.add_argument(
+        "--pair-weight-target-ratio",
+        type=float,
+        help="接续试跑：累计模拟步到 --pair-weight-rescale-at 时，按之前各批整局回报那一步与 PPO 挪动战斗外那组权重的长度之比的"
+        "平均，把权重按比例缩放到这个比值，只缩放一次",
+    )
+    parser.add_argument("--pair-weight-rescale-at", type=int, help="接续试跑：在这个累计模拟步上缩放整局回报那一项的权重")
+    parser.add_argument(
+        "--probe",
+        choices=PROBES,
+        help="候选做法的试跑，在 --fork-from 那份检查点冻结的原始权重上打：signal_check 信号检查；pre_check 预查",
+    )
+    parser.add_argument("--probe-seeds", type=int, help="试跑：打到训练种子的这个计数为止")
+    parser.add_argument("--probe-perturbations", type=float, nargs="+", help="预查：各档扰动幅度")
     parser.add_argument("--gather-wait-us", type=float, default=defaults.gather_wait * 1e6, help="攒批等待，微秒")
     parser.add_argument("--network", default=defaults.network_size, help="网络档位")
     parser.add_argument("--common-length", type=int, default=defaults.common_length, help="采样端前向的常用档")
@@ -1190,8 +1284,10 @@ def main(argv: list[str] | None = None) -> int:
     end = run_end(arguments.run_kind)
     if end is not None and arguments.target_steps > end:
         parser.error(f"{arguments.run_kind} 这种运行最多走到 {end} 模拟步")
-    # 走得到评测点、到点要评的运行：宿主数和每组局数要在开训之前就评得起，不等训到评测点才发现。
-    if arguments.run_kind != RUN_FIXING and arguments.target_steps >= arguments.evaluation_interval_steps:
+    if (problem := candidate_problem(arguments)) is not None:
+        parser.error(problem)
+    # 走得到评测点、到点要评的运行：宿主数和每组局数要在开训之前就评得起，不等训到评测点才发现。冻结权重的试跑不评。
+    if arguments.run_kind != RUN_FIXING and arguments.probe is None and arguments.target_steps >= arguments.evaluation_interval_steps:
         problem = group_size_problem(arguments.run_kind, arguments.hosts, arguments.group_size)
         if problem is not None:
             parser.error(f"这遍训练到评测点时评不了：{problem}")

@@ -9,6 +9,8 @@
   是 "stall" 时不退出，记下完成之后就停住、什么都不再发：这一步已经落账，采样端还不知道。
 - crash_runs：一组局编号。打这一局的宿主回完第一个动作之后自己退出（给不计步的评测局用）。
 - win_on_digit：为真时种子以数字开头的局通关，其余照旧死亡。
+- floors_follow_action：为真时一个网络决策之后到了新的一层，当且仅当选的是第 1 个候选动作：同一个种子上的两局，整局
+  回报随所选动作不同（镜像对的两局分得出高低）。默认是每隔一个网络决策到一层，和选的动作无关。
 - replay_differs：一组局编号。replay 子命令重走这几局时报不同（退出码 10）。
 
 计步的局（开局消息里训练段编号不是 0）照真宿主的规矩把额度、在途标志和完成步序记进计步账本；不计步的局（评测局）
@@ -87,8 +89,9 @@ def frame(step: int, autos_before: int, ascension: int, in_combat: bool, facts: 
         entities.append([HAND_CARD, ALPHA, 1, -1, 0, 2] + [0] * 14)
         candidates = [[2, -1, -1, 0, 0, 0, 0, 0], [1, 2, 1, 6, 0, 0, 0, 0]]
     else:
+        # 两个选项的金额不同：两个候选动作打分头最后一层的输入不同，折算量 r 不是 0。
         entities.append([OPTION, LEAVE, 0, -1, 0] + [0] * 15)
-        entities.append([OPTION, LEAVE, 0, -1, 0] + [0] * 15)
+        entities.append([OPTION, LEAVE, 0, -1, 0, 0, 25] + [0] * 13)
         candidates = [[7, 1, -1, 0, 0, 0, 0, 0], [7, 2, -1, 0, 0, 0, 0, 0]]
     header[0], header[1], header[2], header[7] = step, 1 if in_combat else 2, ascension, int(in_combat)
     header[21] = header[23] = len(entities)
@@ -263,7 +266,10 @@ def play(channel: Channel, meter: Meter | None, start: bytes, config: dict, dire
         record_step("client", 2, candidate)
         steps += 1
         answered += 1
-        facts = [(1, 0, decision + 2)] if decision % 2 else []
+        if config.get("floors_follow_action"):
+            facts = [(1, 0, decision + 2)] if candidate == 1 else []
+        else:
+            facts = [(1, 0, decision + 2)] if decision % 2 else []
         autos_before = 0
         for _ in range(config.get("autos", 1)):
             meter.complete()

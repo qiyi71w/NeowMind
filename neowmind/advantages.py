@@ -64,6 +64,7 @@ class Decision:
     # 小游戏代打的步不是网络决策，它们期间的事实都在这里。
     facts: tuple[tuple[int, int, int], ...] = ()
     end: RunEnd | None = None  # 这一步之后这一局结束了
+    preference: int = 0  # 采样时带的整局偏好在这一批的偏好表里的编号；0 是不带（候选做法，见 neowmind/candidate.py）
 
 
 @dataclass(frozen=True)
@@ -122,6 +123,31 @@ def step_rewards(claimed: int, facts: Sequence[tuple[int, int, int]], end: RunEn
         components[FLOOR_OUTPUTS + VICTORY_EVENT] = 1.0
         claimed |= 1 << VICTORY_EVENT
     return StepRewards(tuple(components), claimed, floors, bool(facts))
+
+
+# 整局回报按奖励表里最小的那一份（第一幕每层）计：表里每一项都是它的整数倍。两局比大小时比整数，不受浮点相加的先后影响。
+_RETURN_UNIT = FLOOR_REWARDS[0]
+_FLOOR_UNITS = tuple(round(reward / _RETURN_UNIT) for reward in FLOOR_REWARDS)
+_EVENT_UNITS = tuple(round(reward / _RETURN_UNIT) for reward in (*BOSS_REWARDS, VICTORY_REWARD))
+
+
+@dataclass
+class RunReturn:
+    """一局的整局回报，按这一局的公开奖励事实和结局逐段加：同一张奖励表，一次性奖励每局只领一次，死亡和触顶不发奖励。"""
+
+    units: int = 0  # 以第一幕每层的奖励为一份
+    claimed: int = 0  # 已领的一次性奖励
+
+    def add(self, facts: Sequence[tuple[int, int, int]], end: RunEnd | None = None) -> None:
+        step = step_rewards(self.claimed, facts, end)
+        self.units += sum(_FLOOR_UNITS[first] for kind, first, _ in facts if kind == FACT_FLOOR)
+        newly = step.claimed & ~self.claimed
+        self.units += sum(units for event, units in enumerate(_EVENT_UNITS) if newly >> event & 1)
+        self.claimed = step.claimed
+
+    @property
+    def value(self) -> float:
+        return self.units * _RETURN_UNIT
 
 
 def combat_restarted(globals_: Sequence[int], next_globals: Sequence[int]) -> bool:

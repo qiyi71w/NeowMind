@@ -33,7 +33,7 @@ from neowmind.checkpoint import KIND_EVALUATION, KIND_MILESTONE, KIND_RESUME, RE
 from neowmind.evaluation import ASCENSIONS, DEVELOPMENT_PREFIX, EVALUATION_INTERVAL, EVALUATIONS, checkpoint_run_kind
 from neowmind.files import PARTIAL_SUFFIX, sync_directory, write_json, write_json_lines
 from neowmind.qualification import ROUND_FILE
-from neowmind.sampler import RESULT_REFUSED, RESULT_STOPPED, RESULT_TARGET
+from neowmind.sampler import RESULT_PROBE, RESULT_REFUSED, RESULT_STOPPED, RESULT_TARGET
 
 REPOSITORY = Path(__file__).resolve().parents[1]
 
@@ -55,8 +55,8 @@ BULK_DIRECTORIES = ("records", "states", "decisions", "ledgers", "logs")
 _BULK_TAR = re.compile(rf"(?:{'|'.join(BULK_DIRECTORIES)})(?:\.\d+)?\.tar\.zst")
 _SEGMENT = re.compile(r"segment-(\d{4})")
 
-# 这三种收场之后不用补记意外中断。
-NORMAL_RESULTS = (RESULT_TARGET, RESULT_STOPPED, RESULT_REFUSED)
+# 这几种收场之后不用补记意外中断。
+NORMAL_RESULTS = (RESULT_TARGET, RESULT_STOPPED, RESULT_REFUSED, RESULT_PROBE)
 DESCRIPTION_FORMAT = 1
 ARCHIVE_FORMAT = 1
 CURVE_WINDOW_STEPS = 1_000_000

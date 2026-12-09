@@ -1,7 +1,9 @@
-"""学习端：一批网络决策走完 32 步权重更新，每次走了的权重更新之后更新滑动平均权重，记下这一批的诊断量。
+"""学习端：一批网络决策走完 32 步权重更新，每次走了的权重更新之后更新滑动平均权重；候选做法的首选另在 32 步之后走整局
+回报那一步；记下这一批的诊断量。
 
 PPO 的损失、一次权重更新的顺序、优化器、学习率和诊断量写在 docs/training-design.md 的"PPO 更新""优化器和
-滑动平均权重""学习端每批记的量"几节；改这里要同时改那里。奖励、优势和价值头的学习目标在 neowmind/advantages.py。
+滑动平均权重""学习端每批记的量"几节，整局偏好和整局回报那一步写在"候选做法"一节；改这里要同时改那里。奖励、优势和
+价值头的学习目标在 neowmind/advantages.py。
 """
 
 from __future__ import annotations
@@ -24,9 +26,18 @@ from neowmind.advantages import (
     decision_frames,
     standardize,
 )
+from neowmind.candidate import (
+    METHOD_CONTROL,
+    METHOD_PREFERRED,
+    PROBE_SIGNAL_CHECK,
+    CandidateSettings,
+    FinishedPair,
+    PreferenceTable,
+    preference_length,
+)
 from neowmind.host_protocol import GLOBAL_CANDIDATE_COUNT, GLOBAL_ENTITY_COUNT
 from neowmind.network_inputs import RawBatch
-from neowmind.policy_network import PolicyNetwork, learner_forward
+from neowmind.policy_network import OUT_OF_COMBAT, PolicyNetwork, learner_forward
 
 
 @dataclass(frozen=True)
@@ -71,10 +82,11 @@ class PreparedBatch(NamedTuple):
 
     frames: RawBatch  # 实体记录和候选动作按帧的上限
     actions: torch.Tensor  # (行,) long
-    log_probs: torch.Tensor  # (行,) float32，采样时所选动作的对数概率
+    log_probs: torch.Tensor  # (行,) float32，采样时所选动作的对数概率（带着这一局的整局偏好）
     in_combat: torch.Tensor  # (行,) bool
     advantages: torch.Tensor  # (行,) 战斗内、战斗外两组各自标准化过
     value_targets: torch.Tensor  # (行, 8)
+    preferences: torch.Tensor  # (行,) long，采样时带的整局偏好在这一批偏好表里的编号；0 是不带
 
     def to(self, device: torch.device | str) -> PreparedBatch:
         return PreparedBatch(self.frames.to(device), *(tensor.to(device) for tensor in self[1:]))
@@ -94,6 +106,7 @@ def prepare_batch(segments: Sequence[Segment], entity_limit: int, candidate_limi
         in_combat=targets.in_combat,
         advantages=standardize(targets.advantages, targets.in_combat),
         value_targets=targets.value_targets,
+        preferences=torch.tensor([decision.preference for decision in decisions]),
     )
 
 
@@ -178,6 +191,15 @@ class BatchReport:
     # 每隔 sparse_report_every 批多记的；其余批是 None。
     trunk_gradient_norms: dict[str, float] | None = None  # 第一步上策略、价值、熵三部分对主干的梯度范数
     weight_norms: dict[str, float] | None = None  # 学完之后加衰减的矩阵和各嵌入表各自的范数
+    # 候选做法组另记的；对照组都是 None。
+    preference_length: float | None = None  # 这一批学完时新算出的整局偏好长度 L = τ√d / r
+    preference_flip_share: float | None = None  # 带偏好的战斗外行里，带偏好和不带偏好时分数最高的候选动作不同的占比
+    # 首选、这一批里有打完的镜像对时才有：
+    pair_weight: float | None = None  # 这一步用的整局回报那一项的权重 η
+    pair_direction_norm: float | None = None  # Σ c ẑ 的长度
+    pair_direction_ratio: float | None = None  # 它除以整局回报不相等的对数的平方根；一对都不相等时是 None
+    pair_step_ratio: float | None = None  # 这一步挪的长度 ÷ 同一批 32 步 PPO 把战斗外那组权重挪的长度
+    pair_step_cosine: float | None = None  # 这两个挪动方向的余弦
 
 
 class _Tally:
@@ -193,11 +215,22 @@ class _Tally:
         self.first_rows = 0
         self.spread = zero.clone()
         self.spread_count = zero.clone()
+        self.flipped = zero.clone()  # 带偏好的战斗外行里，带不带偏好时分数最高的候选动作不同的行数
+        self.carrying = zero.clone()  # 带偏好的战斗外行数
+
+
+class _PairGradient:
+    """信号检查里一个镜像对两局战斗外的行上攒的量，float64：Σ A ρ ∇log π、Σ ρ ∇log π，行数、Σ A、Σ A²。"""
+
+    def __init__(self, width: int) -> None:
+        self.advantage_weighted = torch.zeros(width, dtype=torch.float64)
+        self.weighted = torch.zeros(width, dtype=torch.float64)
+        self.moments = torch.zeros(3, dtype=torch.float64)
 
 
 class Learner:
     """学习端的状态：原始权重（就是传进来的网络）、AdamW 和 GradScaler、float32 的滑动平均权重、打乱用的随机数、
-    学过几批、折算整局偏好长度用的量。"""
+    学过几批、折算整局偏好长度用的量；首选另有整局回报那一项此刻生效的权重和它缩放过没有。"""
 
     def __init__(
         self,
@@ -208,12 +241,16 @@ class Learner:
         shuffle_seed: int,
         settings: LearnerSettings = LearnerSettings(),
         fp16: bool = True,
+        method: str = METHOD_CONTROL,
+        candidate: CandidateSettings = CandidateSettings(),
     ) -> None:
         self.network = network
         self.settings = settings
         self.entity_limit = entity_limit
         self.candidate_limit = candidate_limit
         self.fp16 = fp16
+        self.method = method
+        self.candidate = candidate
         self.device = network.id_embedding.weight.device
         matrices = matrix_weights(network)
         chosen = {id(parameter) for _, parameter in matrices}
@@ -234,6 +271,15 @@ class Learner:
         self.generator = torch.Generator().manual_seed(shuffle_seed)
         self.batches = 0
         self.preference_scale: float | None = None
+        # 整局回报那一项此刻生效的权重；接续试跑缩放之前，攒着各批"这一步挪的长度 ÷ 同批 PPO 挪的长度"。
+        self.pair_weight = candidate.pair_weight
+        self.pair_weight_scaled = False
+        self._ratio_sum = 0.0
+        self._ratio_batches = 0
+        # 信号检查：还没收齐的镜像对，和收齐了的（镜像对，攒的量）。
+        self._gathering: dict[int, _PairGradient] = {}
+        self._gathered: list[tuple[FinishedPair, _PairGradient]] = []
+        self._ratio_deviation = 0.0
 
     def shuffle_state(self) -> torch.Tensor:
         """打乱用的随机数状态。"""
@@ -248,7 +294,8 @@ class Learner:
 
     def state(self) -> dict:
         """学习端这一刻进检查点的几项：原始权重、滑动平均权重、AdamW 的状态（各参数的一阶、二阶矩和步数）、
-        GradScaler 的状态、打乱用的随机数状态、折算整局偏好长度用的量。只在两批之间取。"""
+        GradScaler 的状态、打乱用的随机数状态、折算整局偏好长度用的量；首选另有整局回报那一项此刻生效的权重、它缩放过
+        没有和缩放之前攒的读数（别的组别是 None）。只在两批之间取。"""
         return {
             "weights": {name: tensor.detach().cpu() for name, tensor in self.network.state_dict().items()},
             "averaged_weights": {name: tensor.cpu() for name, tensor in self.average.items()},
@@ -256,10 +303,20 @@ class Learner:
             "grad_scaler": self.scaler.state_dict(),
             "shuffle_state": self.generator.get_state(),
             "preference_scale": self.preference_scale,
+            "pair_weight": None
+            if self.pair_weight is None
+            else {
+                "value": self.pair_weight,
+                "scaled": self.pair_weight_scaled,
+                "ratio_sum": self._ratio_sum,
+                "ratio_batches": self._ratio_batches,
+            },
         }
 
-    def load_state(self, state: dict) -> None:
-        """放回 state() 取出的几项。学习率、权重衰减这些定数不在里面，用的是这个学习端自己的设置。"""
+    def load_state(self, state: dict, *, fork: bool = False) -> None:
+        """放回 state() 取出的几项。学习率、权重衰减这些定数不在里面，用的是这个学习端自己的设置。
+
+        fork 为真是分出另一次运行：整局回报那一项的权重照这次的设置从起始值起，不接检查点里的。"""
         self.network.load_state_dict(state["weights"])
         for name, tensor in state["averaged_weights"].items():
             self.average[name].copy_(tensor)
@@ -269,15 +326,35 @@ class Learner:
             self.scaler.load_state_dict(state["grad_scaler"])
         self.generator.set_state(state["shuffle_state"])
         self.preference_scale = state["preference_scale"]
+        saved = state.get("pair_weight")
+        if saved is not None and not fork and self.pair_weight is not None:
+            self.pair_weight = saved["value"]
+            self.pair_weight_scaled = saved["scaled"]
+            self._ratio_sum = saved["ratio_sum"]
+            self._ratio_batches = saved["ratio_batches"]
 
-    def learn(self, segments: Sequence[Segment], simulation_steps: int) -> BatchReport:
-        """学一批：simulation_steps 是这一批交给学习端时的累计模拟步，只用来定学习率。"""
+    def _preference_table(self, preferences: PreferenceTable | None) -> torch.Tensor | None:
+        """偏好表放到学习端的设备上：(1 + 项数, 宽度)，第 0 行是零。对照组的批不带偏好表，前向不加偏移。"""
+        return None if preferences is None else preferences.tensor(self.network.width).to(self.device)
+
+    def learn(
+        self,
+        segments: Sequence[Segment],
+        simulation_steps: int,
+        *,
+        preferences: PreferenceTable | None = None,
+        pairs: Sequence[FinishedPair] = (),
+    ) -> BatchReport:
+        """学一批：simulation_steps 是这一批交给学习端时的累计模拟步，只用来定学习率。preferences 是这一批的偏好表，
+        各行带的整局偏好照它取，前向时加在战斗外那组权重上；pairs 是后打完那一局的最后一行落在这一批里的镜像对，首选
+        在 32 步之后拿它们走整局回报那一步。"""
         settings = self.settings
         batch = prepare_batch(segments, self.entity_limit, self.candidate_limit, settings)
         rows = batch.actions.shape[0]
         if rows != settings.batch_decisions:
             raise ValueError(f"一批应有 {settings.batch_decisions} 个网络决策，交来的是 {rows} 个")
         batch = batch.to(self.device)
+        table = self._preference_table(preferences)
         expanded = self.network.encoder.expanded(batch.frames)
         rate = learning_rate(simulation_steps, settings)
         for group in self.optimizer.param_groups:
@@ -288,10 +365,11 @@ class Learner:
         tally = _Tally(self.device)
         trunk_norms = None
         steps = []  # 每一步裁剪前的梯度范数，和这一步有没有被 GradScaler 跳过
+        outside_before = self.network.score_weights[OUT_OF_COMBAT].detach().clone()
         for step, parts in enumerate(schedule):
             parts = tuple(part.to(self.device) for part in parts if len(part))
             measured = self.accumulate_gradients(
-                batch, parts, tally, first_step=step == 0, final_pass=step >= final_pass, trunk=sparse and step == 0
+                batch, parts, tally, table=table, first_step=step == 0, final_pass=step >= final_pass, trunk=sparse and step == 0
             )
             if measured is not None:
                 trunk_norms = measured
@@ -305,12 +383,16 @@ class Learner:
             if not skipped:
                 self._update_average()
             steps.append((norm, skipped))
+        # 折算量取这一批学完时新算出的值：整局回报那一步的偏好长度用它。
+        self.preference_scale = float((tally.spread / tally.spread_count).sqrt())
+        candidate = self._pair_step(pairs, rate, outside_before, simulation_steps)
+        if tally.carrying:
+            candidate["preference_flip_share"] = float(tally.flipped / tally.carrying)
         first_rows = tuple(part.to(self.device) for part in schedule[0] if len(part))
-        kl = self._approximate_kl(batch, first_rows)
+        kl = self._approximate_kl(batch, first_rows, table)
 
         taken = ~torch.tensor([skipped for _, skipped in steps])
         norms = torch.stack([norm for norm, _ in steps]).float().cpu()[taken]
-        self.preference_scale = float((tally.spread / tally.spread_count).sqrt())
         entropy = [float(total / count) for total, count in zip(tally.entropy, tally.entropy_rows)]
         report = BatchReport(
             batch=self.batches,
@@ -329,9 +411,58 @@ class Learner:
             preference_scale=self.preference_scale,
             trunk_gradient_norms=trunk_norms,
             weight_norms=self._weight_norms() if sparse else None,
+            **candidate,
         )
         self.batches += 1
         return report
+
+    @torch.no_grad()
+    def _pair_step(self, pairs: Sequence[FinishedPair], rate: float, outside_before: torch.Tensor, simulation_steps: int) -> dict:
+        """整局回报那一步：w外 ← w外 + η · L · (学习率 / 学习率起点) · Σ c ẑ，只取符号、每一对分量固定、直接相加。
+        L 用这一批学完时新算出的折算量，学习率是这一批用的那个（含预热）。直接加在原始权重上，不经 AdamW、不进梯度裁剪、
+        不动 AdamW 的状态；滑动平均权重在下一次权重更新时把它带进去。一对都没有的批不走。返回这一批多记的量。"""
+        fields: dict[str, float | None] = {}
+        if self.method == METHOD_CONTROL:
+            return fields
+        length = preference_length(self.candidate.perturbation, self.network.width, self.preference_scale)
+        fields["preference_length"] = length
+        if self.method != METHOD_PREFERRED:
+            return fields
+        fields["pair_weight"] = self.pair_weight  # 这一批用的 η：接续试跑缩放之后从下一批起换
+        ratio = None
+        if pairs:
+            outside = self.network.score_weights[OUT_OF_COMBAT]
+            ppo = outside.detach() - outside_before
+            directions = torch.tensor([pair.direction for pair in pairs], dtype=torch.float32, device=self.device)
+            outcomes = torch.tensor([float(pair.outcome) for pair in pairs], device=self.device)
+            total = outcomes @ directions
+            step = self.pair_weight * length * (rate / self.settings.learning_rate) * total
+            outside.add_(step)
+            unequal = sum(pair.outcome != 0 for pair in pairs)
+            step_norm, ppo_norm = float(step.norm()), float(ppo.norm())
+            ratio = step_norm / ppo_norm if ppo_norm else None
+            fields.update(
+                pair_direction_norm=float(total.norm()),
+                pair_direction_ratio=float(total.norm()) / math.sqrt(unequal) if unequal else None,
+                pair_step_ratio=ratio,
+                pair_step_cosine=float(torch.dot(step, ppo)) / (step_norm * ppo_norm) if step_norm and ppo_norm else None,
+            )
+        self._rescale_pair_weight(ratio, simulation_steps)
+        return fields
+
+    def _rescale_pair_weight(self, ratio: float | None, simulation_steps: int) -> None:
+        """接续试跑：累计模拟步到 pair_weight_rescale_at 之前，攒各批的比值；到了之后的第一批，按这些比值的平均把 η
+        缩放到目标比值，只缩放一次，之后不动。"""
+        target = self.candidate.pair_weight_target_ratio
+        if target is None or self.pair_weight_scaled:
+            return
+        if simulation_steps < self.candidate.pair_weight_rescale_at:
+            if ratio is not None:
+                self._ratio_sum += ratio
+                self._ratio_batches += 1
+        elif self._ratio_batches:
+            self.pair_weight *= target / (self._ratio_sum / self._ratio_batches)
+            self.pair_weight_scaled = True
 
     def accumulate_gradients(
         self,
@@ -339,19 +470,22 @@ class Learner:
         parts: Sequence[torch.Tensor],
         tally: _Tally | None = None,
         *,
+        table: torch.Tensor | None = None,
         first_step: bool = False,
         final_pass: bool = False,
         trunk: bool = False,
     ) -> dict[str, float] | None:
         """一次权重更新的前向和反向：parts 是这一步的各份行，各做一次前向；损失按这一步的总行数平均，梯度相加，
-        留在参数的 grad 上（乘着 GradScaler 的缩放系数）。trunk 为真时另算三部分对主干的梯度范数并返回。"""
+        留在参数的 grad 上（乘着 GradScaler 的缩放系数）。table 是放到设备上的偏好表：每一行带采样时的整局偏好重算。
+        trunk 为真时另算三部分对主干的梯度范数并返回。"""
         settings = self.settings
         total = sum(len(part) for part in parts)
         self.optimizer.zero_grad(set_to_none=True)
         trunk_parameters = [parameter for module in (*self.network.blocks, self.network.final_norm) for parameter in module.parameters()]
         trunk_grads: dict[str, list[torch.Tensor]] = {}
         for rows in parts:
-            outputs = learner_forward(self.network, take_rows(batch.frames, rows), fp16=self.fp16)
+            offsets = None if table is None else table[batch.preferences[rows]]
+            outputs = learner_forward(self.network, take_rows(batch.frames, rows), offsets, fp16=self.fp16)
             in_combat = batch.in_combat[rows]
             terms = loss_terms(
                 outputs.scores,
@@ -375,7 +509,7 @@ class Learner:
                     trunk_grads[name] = [a + b for a, b in zip(trunk_grads[name], grads)] if name in trunk_grads else list(grads)
             self.scaler.scale(sum(pieces.values())).backward()
             if tally is not None:
-                self._tally(tally, outputs.scores, outputs.score_inputs, terms, in_combat, first_step=first_step, final_pass=final_pass)
+                self._tally(tally, outputs.scores, outputs.score_inputs, offsets, terms, in_combat, first_step=first_step, final_pass=final_pass)
         if not trunk:
             return None
         scale = self.scaler.get_scale()
@@ -387,6 +521,7 @@ class Learner:
         tally: _Tally,
         scores: torch.Tensor,
         score_inputs: torch.Tensor,
+        offsets: torch.Tensor | None,
         terms: LossTerms,
         in_combat: torch.Tensor,
         *,
@@ -410,13 +545,22 @@ class Learner:
             mean = (inputs * valid[..., None]).sum(dim=1, keepdim=True) / count.clamp(min=1)[..., None]
             tally.spread += ((inputs - mean).square().sum(dim=-1) * valid).sum()
             tally.spread_count += valid.sum()
+            if offsets is not None:
+                # 同一次前向顺带：带偏好的战斗外行上，分数减去偏好那一项就是不带偏好时的分数。
+                carrying = ~in_combat & offsets.ne(0).any(dim=1)
+                shift = torch.einsum("bcd,bd->bc", inputs[carrying], offsets[carrying])
+                plain = scores[carrying] - shift
+                tally.flipped += (scores[carrying].argmax(dim=1) != plain.argmax(dim=1)).sum()
+                tally.carrying += carrying.sum()
 
     @torch.no_grad()
-    def _approximate_kl(self, batch: PreparedBatch, parts: Sequence[torch.Tensor]) -> float:
-        """学完之后在第一步那些行上的近似 KL：(r − 1) − log r 的平均，r 是现在的概率除以采样时的。"""
+    def _approximate_kl(self, batch: PreparedBatch, parts: Sequence[torch.Tensor], table: torch.Tensor | None) -> float:
+        """学完之后在第一步那些行上的近似 KL：(r − 1) − log r 的平均，r 是现在的概率（带采样时的整局偏好）除以采样时的。
+        首选的整局回报那一步已经走了：它也算在"学完之后"里。"""
         log_ratios = []
         for rows in parts:
-            outputs = learner_forward(self.network, take_rows(batch.frames, rows), fp16=self.fp16)
+            offsets = None if table is None else table[batch.preferences[rows]]
+            outputs = learner_forward(self.network, take_rows(batch.frames, rows), offsets, fp16=self.fp16)
             log_p = torch.log_softmax(outputs.scores, dim=1).gather(1, batch.actions[rows, None]).squeeze(1)
             log_ratios.append(log_p - batch.log_probs[rows])
         log_ratio = torch.cat(log_ratios)
@@ -435,3 +579,94 @@ class Learner:
             if isinstance(module, nn.Embedding):
                 norms[f"{name}.weight"] = float(module.weight.norm())
         return norms
+
+    # ---- 冻结权重的试跑 ----
+
+    @torch.no_grad()
+    def observe(
+        self,
+        segments: Sequence[Segment],
+        *,
+        preferences: PreferenceTable | None = None,
+        pairs: Sequence[FinishedPair] = (),
+    ) -> dict:
+        """冻结权重的试跑（预查、信号检查）交来的一批：不走权重更新，原始权重、优化器、滑动平均权重和折算量都不动；
+        批可以不满。信号检查另在两局战斗外、带着镜像对偏好的行上，用采样时的同一份权重带同一个偏好重算，按镜像对攒下
+        损失里策略那一部分（不含熵）对战斗外那组权重的梯度的两块，见 signal_check_result；pairs 里的镜像对就此收齐。
+        返回这一批记的量。"""
+        decisions = [decision for segment in segments for decision in segment.decisions]
+        report: dict[str, object] = {"batch": self.batches, "rows": len(decisions)}
+        self.batches += 1
+        if self.candidate.probe != PROBE_SIGNAL_CHECK:
+            return report
+        settings = self.settings
+        frames = decision_frames(segments, self.entity_limit, self.candidate_limit)
+        # 优势照训练时的两条链算，先不标准化：全部镜像对收齐之后才统一标准化一次。
+        targets = compute_targets(
+            segments, frames, lambda_in_combat=settings.lambda_in_combat, lambda_out_of_combat=settings.lambda_out_of_combat
+        )
+        ids = torch.tensor([decision.preference for decision in decisions])
+        owners = torch.tensor([-1, *(-1 if key is None else key for key in (preferences.pairs if preferences else ()))])[ids]
+        chosen = torch.nonzero(~targets.in_combat & (owners >= 0)).flatten()
+        table = self._preference_table(preferences)
+        actions = torch.tensor([decision.action for decision in decisions])
+        log_probs = torch.tensor([decision.log_prob for decision in decisions], dtype=torch.float32)
+        width = self.network.width
+        for part in chosen.split(settings.batch_decisions // (settings.passes * settings.steps_per_pass)):
+            outputs = learner_forward(self.network, take_rows(frames, part).to(self.device), table[ids[part].to(self.device)], fp16=self.fp16)
+            log_p = torch.log_softmax(outputs.scores, dim=1).double()
+            action = actions[part].to(self.device)
+            ratio = (log_p.gather(1, action[:, None]).squeeze(1) - log_probs[part].to(self.device)).exp()
+            self._ratio_deviation = max(self._ratio_deviation, float((ratio - 1).abs().max()))
+            # ∇ log π(a) 对战斗外那组权重 = φ_a − Σ_b π(b) φ_b；无效的候选动作概率是 0。
+            phi = outputs.score_inputs.double()
+            grad = phi[torch.arange(len(part), device=self.device), action] - (log_p.exp()[..., None] * phi).sum(dim=1)
+            weighted = ratio[:, None] * grad
+            advantage = targets.advantages[part].double().to(self.device)
+            keys, inverse = torch.unique(owners[part], return_inverse=True)
+            inverse = inverse.to(self.device)
+            sums = [torch.zeros(len(keys), size, dtype=torch.float64, device=self.device) for size in (width, width, 3)]
+            sums[0].index_add_(0, inverse, advantage[:, None] * weighted)
+            sums[1].index_add_(0, inverse, weighted)
+            sums[2].index_add_(0, inverse, torch.stack((torch.ones_like(advantage), advantage, advantage.square()), dim=1))
+            for index, key in enumerate(keys.tolist()):
+                gathered = self._gathering.setdefault(key, _PairGradient(width))
+                gathered.advantage_weighted += sums[0][index].cpu()
+                gathered.weighted += sums[1][index].cpu()
+                gathered.moments += sums[2][index].cpu()
+        for pair in pairs:
+            self._gathered.append((pair, self._gathering.pop(pair.key, None) or _PairGradient(width)))
+        report.update(pairs=len(pairs), ratio_deviation_max=self._ratio_deviation if chosen.numel() else None)
+        return report
+
+    def signal_check_result(self) -> dict[str, object]:
+        """信号检查按对存下的，按镜像对的编号排：训练种子的计数、扰动幅度、方向 ẑ、符号 c、两局的整局回报；这一对两局
+        战斗外的行上，Σ A ρ ∇log π、Σ ρ ∇log π（∇ 对战斗外那组权重，A 是没标准化的战斗外优势，ρ 是重算的概率比），
+        行数、Σ A、Σ A²；以及损失里策略那一部分（不含熵）对战斗外那组权重的梯度：优势在全部这些镜像对的行上统一标准化一次，
+        μ、σ 是合起来的均值和总体标准差，每一对的梯度是 −(Σ A ρ ∇log π − μ Σ ρ ∇log π) / (σ + 1e-8)。另记折算量 r 和
+        重算的概率比离 1 最远差多少（同一份权重，应当只差在前向的舍入上）。"""
+        finished = sorted(self._gathered, key=lambda item: item[0].key)
+        width = self.network.width
+        pairs = [pair for pair, _ in finished]
+        advantage_weighted = torch.stack([gathered.advantage_weighted for _, gathered in finished]) if finished else torch.zeros(0, width, dtype=torch.float64)
+        weighted = torch.stack([gathered.weighted for _, gathered in finished]) if finished else torch.zeros(0, width, dtype=torch.float64)
+        moments = torch.stack([gathered.moments for _, gathered in finished]) if finished else torch.zeros(0, 3, dtype=torch.float64)
+        rows, total, squares = moments.sum(dim=0).tolist()
+        mean = total / rows if rows else 0.0
+        deviation = math.sqrt(max(squares / rows - mean * mean, 0.0)) if rows else 0.0
+        return {
+            "keys": torch.tensor([pair.key for pair in pairs], dtype=torch.long),
+            "seed_indexes": torch.tensor([pair.seed_index for pair in pairs], dtype=torch.long),
+            "perturbations": torch.tensor([pair.perturbation for pair in pairs], dtype=torch.float64),
+            "directions": torch.tensor([pair.direction for pair in pairs], dtype=torch.float32).reshape(-1, width),
+            "outcomes": torch.tensor([pair.outcome for pair in pairs], dtype=torch.long),
+            "returns": torch.tensor([pair.returns for pair in pairs], dtype=torch.float64).reshape(-1, 2),
+            "advantage_weighted_sums": advantage_weighted,
+            "weighted_sums": weighted,
+            "advantage_moments": moments,
+            "advantage_mean": mean,
+            "advantage_std": deviation,
+            "gradients": -(advantage_weighted - mean * weighted) / (deviation + 1e-8),
+            "preference_scale": self.preference_scale,
+            "ratio_deviation_max": self._ratio_deviation,
+        }

@@ -5,6 +5,7 @@
 """
 
 import copy
+import math
 import shutil
 import socket
 import struct
@@ -21,6 +22,7 @@ import torch
 import fake_host
 import neowmind.sampler as sampler_module
 from neowmind.batch_slots import BatchSlot
+from neowmind.candidate import CandidateSettings
 from neowmind.checkpoint import list_checkpoints, read_checkpoint, write_checkpoint
 from neowmind.host_protocol import EndReason
 from neowmind.learner import LearnerSettings
@@ -29,6 +31,7 @@ from neowmind.network_inputs import build_static_inputs
 from neowmind.policy_network import PolicyNetwork
 from neowmind.sampler import CheckpointPlan, Sampler, SamplerSettings, launch_id, ledger_name
 from neowmind.step_account import LedgerState, write_ledger
+from neowmind.training_seeds import training_seed
 from test_learner import learner_for
 
 WAIT = 20.0  # 等一条该来的消息最多等这么久
@@ -41,6 +44,7 @@ class Row:
     host: int
     values: tuple[float, ...]
     end: EndReason | None
+    preference: int = 0  # 这一行带的整局偏好在这一批偏好表里的编号
 
 
 class Host:
@@ -56,6 +60,7 @@ class Host:
         self.channel.sock.settimeout(WAIT)
         self.channel.send(fake_host.HELLO, fake_host.hello())
         self.run_id = -1
+        self.seed = ""
         self.ascension = 0
         self.step = 0  # 这一局已经完成的模拟步数
 
@@ -63,7 +68,8 @@ class Host:
         """等开局消息，返回它带来的额度。"""
         kind, payload = self.channel.receive()
         assert kind == fake_host.START_RUN
-        _seed, self.ascension, _character, _limit, self.run_id, grant, _segment, _launch = struct.unpack("<16s3i4xQi4xQQ", payload)
+        seed, self.ascension, _character, _limit, self.run_id, grant, _segment, _launch = struct.unpack("<16s3i4xQi4xQQ", payload)
+        self.seed = seed.rstrip(b"\0").decode()
         self.step = 0
         return grant
 
@@ -110,7 +116,16 @@ class Host:
 
 class Bench:
     def __init__(
-        self, directory: Path, *, hosts: int, batch: int, target: int = 10**6, gather_wait: float = 0.05, start: Path | None = None, **settings
+        self,
+        directory: Path,
+        *,
+        hosts: int,
+        batch: int,
+        target: int = 10**6,
+        gather_wait: float = 0.05,
+        start: Path | None = None,
+        candidate: CandidateSettings = CandidateSettings(),
+        **settings,
     ) -> None:
         self.directory = directory
         (directory / "ledgers").mkdir(parents=True)
@@ -131,7 +146,7 @@ class Bench:
             **settings,
         )
         plan = CheckpointPlan(directory / "checkpoints", start)
-        self.sampler = Sampler(sampler_settings, LearnerSettings(batch_decisions=batch), directory, self.sockets, plan)
+        self.sampler = Sampler(sampler_settings, LearnerSettings(batch_decisions=batch), directory, self.sockets, plan, candidate=candidate)
         self.status: dict | None = None
         self.error: BaseException | None = None
         self.thread = threading.Thread(target=self._run, daemon=True)
@@ -152,8 +167,8 @@ class Bench:
         except BaseException as error:  # 留给 close 报出来
             self.error = error
 
-    def open(self, count: int) -> list[Host]:
-        """count 台宿主连上来，学习端发初始权重，各台开局。"""
+    def open(self, count: int, scale: float | None = None) -> list[Host]:
+        """count 台宿主连上来，学习端发初始权重（随带折算量 scale），各台开局。"""
         self.hosts = [Host(self, slot) for slot in range(count)]
         kind, start = self.receive(self.learner)
         assert kind == "init"
@@ -161,7 +176,7 @@ class Bench:
         self.slots = [BatchSlot.attach(name, rows, start["hosts"], start["step_bytes"]) for name in start["slots"]]
         torch.manual_seed(0)
         self.network = PolicyNetwork(start["network_size"], build_static_inputs(start["vocabulary"], start["content_table"]))
-        self.learner.send(("weights", {"version": 0}))
+        self.learner.send(("weights", {"version": 0, "preference_scale": scale}))
         self.learner.send_bytes(weights_message(self.network))
         for host in self.hosts:
             host.started()
@@ -193,21 +208,22 @@ class Bench:
     def rows(self, batch: dict) -> list[Row]:
         """这一批的各行，按写入的先后。"""
         slot = self.slots[batch["slot"]]
-        owners = [slot.host_of(row) for row in range(slot.rows)]
-        segments = dict(zip(sorted(set(owners)), slot.segments(slot.rows)))
+        owners = [slot.host_of(row) for row in range(batch["rows"])]
+        segments = dict(zip(sorted(set(owners)), slot.segments(batch["rows"])))
         taken = dict.fromkeys(segments, 0)
         rows = []
         for owner in owners:
             decision = segments[owner].decisions[taken[owner]]
             taken[owner] += 1
-            rows.append(Row(owner, decision.values, decision.end.reason if decision.end else None))
+            rows.append(Row(owner, decision.values, decision.end.reason if decision.end else None, decision.preference))
         return rows
 
-    def learned(self, batch: dict, network: PolicyNetwork | None = None) -> None:
-        """学习端学完了这一批，发回权重；等采样端收到。"""
+    def learned(self, batch: dict, network: PolicyNetwork | None = None, scale: float | None = None) -> None:
+        """学习端学完了这一批，发回权重和这一批算出的折算量；等采样端收到。"""
         log = self.directory / "batches.jsonl"
         before = len(log.read_text().splitlines())
-        report = {"slot": batch["slot"], "batch": batch["batch"], "version": batch["batch"] + 1, "report": {"batch": batch["batch"]}, "seconds": 0.0}
+        learned = {"batch": batch["batch"], "preference_scale": scale}
+        report = {"slot": batch["slot"], "batch": batch["batch"], "version": batch["batch"] + 1, "report": learned, "seconds": 0.0}
         self.learner.send(("learned", report))
         self.learner.send_bytes(weights_message(network or self.network))
         deadline = time.monotonic() + WAIT
@@ -779,3 +795,134 @@ def test_every_milestone_is_kept_and_only_the_last_three_resume_checkpoints(benc
     ]  # fmt: skip
     marks = [int(read_checkpoint(path)["state"]["training_seconds"] // 100) for _, kind, path in found if kind == "milestone"]
     assert marks == [1, 2, 3, 4]
+
+
+# ---------------------------------------------------------------------------
+# 候选做法：镜像对、整局偏好、作废和试跑的收场
+# ---------------------------------------------------------------------------
+
+PREFERRED = CandidateSettings(perturbation=0.5, pair_weight=0.01)
+SCALE = 2.0  # 学习端发来的折算量 r
+
+
+def test_a_mirror_pair_shares_its_seed_and_opposite_preferences_and_a_freed_host_takes_the_missing_half_first(bench):
+    table = bench(hosts=3, batch=2, method="preferred", candidate=PREFERRED)
+    first, second, third = table.open(3, scale=SCALE)
+    # 训练段启动时成对开：前两台是第 0 个训练种子的两局，第三台开第 1 个种子的第一局，另一半挂着。
+    assert [host.run_id for host in (first, second, third)] == [0, 1, 2]
+    assert first.seed == second.seed == training_seed("bench", 0) and third.seed == training_seed("bench", 1)
+    first.decide()
+    first.end()
+    # 空出来的宿主先接还缺另一半的镜像对，用同一个种子。
+    first.started()
+    assert (first.run_id, first.seed, first.ascension) == (3, third.seed, third.ascension)
+    second.decide()
+    second.end()
+    second.started()
+    assert (second.run_id, second.seed) == (4, training_seed("bench", 2))
+
+    batch = table.handed_over()
+    preferences = batch["preferences"]
+    assert [row.preference for row in table.rows(batch)] == [1, 2] and preferences.pairs == (0, 0)
+    plus, minus = (torch.tensor(vector) for vector in preferences.vectors)
+    # 两局的整局偏好相反，长度是 τ√d / r。
+    assert torch.equal(plus, -minus)
+    assert float(plus.norm()) == pytest.approx(0.5 * math.sqrt(128) / SCALE, rel=1e-5)
+    (pair,) = batch["pairs"]
+    assert (pair.key, pair.seed_index, pair.perturbation, pair.outcome, pair.returns) == (0, 0, 0.5, 0, (0.0, 0.0))
+    assert torch.allclose(torch.tensor(pair.direction).abs(), plus.abs() / plus.norm())
+
+
+def test_a_finished_pair_goes_with_the_batch_holding_the_last_row_of_its_later_run(bench):
+    table = bench(hosts=2, batch=2, method="preferred", candidate=PREFERRED)
+    early, late = table.open(2, scale=SCALE)
+    early.decide()
+    early.decide()
+    early.end(fake_host.VICTORY)
+    first = table.handed_over()
+    # 先打完的那一局的行都在第一批里，另一局还没打完：这一对不在第一批里。
+    assert first["pairs"] == ()
+    table.learned(first, scale=SCALE)
+    early.started()
+    late.decide()
+    late.end()
+    early.decide()
+    early.decide()
+
+    second = table.handed_over()
+    (pair,) = second["pairs"]
+    # 符号是带 +ẑ 的那一局的整局回报减另一局的：通关的那一局（1.0）高。
+    early_positive = float(torch.dot(torch.tensor(first["preferences"].vectors[0]), torch.tensor(pair.direction))) > 0
+    assert pair.returns == ((1.0, 0.0) if early_positive else (0.0, 1.0))
+    assert pair.outcome == (1 if early_positive else -1)
+
+
+def test_a_crash_voids_the_pair_while_the_other_run_still_reaches_the_learner(bench):
+    table = bench(hosts=2, batch=2, method="preferred", candidate=PREFERRED)
+    survivor, crashing = table.open(2, scale=SCALE)
+    crashing.decide()
+    table.exited(crashing)
+    assert table.verdict() == ("settled", crashing.slot, 1)
+    survivor.decide()
+    survivor.decide()
+    survivor.end(fake_host.VICTORY)
+
+    batch = table.handed_over()
+    rows = table.rows(batch)
+    assert [row.host for row in rows] == [survivor.slot] * 2 and all(row.preference == 1 for row in rows)
+    assert batch["pairs"] == ()
+    table.learned(batch, scale=SCALE)
+    status = table.stop()
+    assert status["runs_discarded_by_crash"] == 1
+    assert (status["candidate"]["pairs_voided"], status["candidate"]["pairs_finished"]) == (1, 0)
+
+
+def test_pairs_opened_before_the_first_r_carry_no_preference_and_never_reach_the_pair_step(bench):
+    table = bench(hosts=2, batch=2, method="preferred", candidate=PREFERRED)
+    first, second = table.open(2)
+    first.decide()
+    first.end()
+    second.decide()
+    second.end()
+    batch = table.handed_over()
+    assert [row.preference for row in table.rows(batch)] == [0, 0]
+    assert batch["preferences"].vectors == () and batch["pairs"] == ()
+    # 第 1 个种子的两局也是在 r 到之前开的。学完第一批带回 r，之后开出第一局的镜像对才带偏好。
+    first.started()
+    second.started()
+    table.learned(batch, scale=SCALE)
+    first.decide()
+    first.end()
+    first.started()
+    assert first.run_id == 4
+    first.decide()
+    first.decide()
+
+    later = table.handed_over()
+    assert [row.preference for row in table.rows(later)] == [0, 1]
+    table.learned(later, scale=SCALE)
+    status = table.stop()
+    assert (status["candidate"]["pairs_without_preference"], status["candidate"]["pairs_finished"]) == (1, 0)
+
+
+def test_a_probe_stops_once_its_seeds_are_played_and_hands_over_the_last_partial_batch(bench):
+    probe = CandidateSettings(perturbation=0.5, probe="signal_check", probe_seeds=1)
+    table = bench(hosts=2, batch=8, method="preferred", candidate=probe)
+    first, second = table.open(2, scale=SCALE)
+    first.decide()
+    first.end(fake_host.VICTORY)
+    second.decide()
+    second.end()
+
+    # 排到的局都打完了，没有新的局可开：没攒满的那一批也交给学习端，带着打完的这一对。
+    batch = table.handed_over()
+    assert batch["rows"] == 2 and [pair.key for pair in batch["pairs"]] == [0] and batch["pairs"][0].outcome != 0
+    assert first.silent() and second.silent()
+    report = {"slot": batch["slot"], "batch": batch["batch"], "report": {"batch": 0, "rows": 2, "pairs": 1}, "seconds": 0.0}
+    table.learner.send(("observed", report))
+    # 冻结权重的试跑停下时不写检查点。
+    kind, message = table.receive(table.learner)
+    assert kind == "stop" and message["checkpoint"] is None
+    table.learner.send(("stopped", {"batches": 1, "checkpoint": None}))
+    kind, status = table.verdict()
+    assert (kind, status["result"], status["checkpoints_written"], status["candidate"]["pairs_finished"]) == ("finished", "probe_finished", 0, 1)
