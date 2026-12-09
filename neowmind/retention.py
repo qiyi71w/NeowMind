@@ -32,6 +32,7 @@ from pathlib import Path, PurePosixPath
 from neowmind.checkpoint import KIND_EVALUATION, KIND_MILESTONE, KIND_RESUME, RESUME_KEPT, CheckpointError, list_checkpoints, read_checkpoint
 from neowmind.evaluation import ASCENSIONS, DEVELOPMENT_PREFIX, EVALUATION_INTERVAL, EVALUATIONS, checkpoint_run_kind
 from neowmind.files import PARTIAL_SUFFIX, sync_directory, write_json, write_json_lines
+from neowmind.qualification import ROUND_FILE
 from neowmind.sampler import RESULT_REFUSED, RESULT_STOPPED, RESULT_TARGET
 
 REPOSITORY = Path(__file__).resolve().parents[1]
@@ -937,9 +938,10 @@ def _roll_resume_checkpoints(out: Path, destination: Path, state: dict) -> None:
 
 
 def backup_selection(destination: Path, state: dict) -> list[str]:
-    """往 Google Drive 放的：各遍的说明、意外中断的记录、曲线数字、作者给的几项；每个训练段的记录、每局摘要、每批的统计、
-    曲线的计数；评测结果（一个文件一局的那几种打的包不放）；累计训练时间每 24 小时的里程碑检查点和末尾的一份。"""
-    chosen = [name for name in (RUN_DESCRIPTION, INTERRUPTIONS_FILE, CURVES_FILE, ANNOTATIONS_FILE) if (destination / name).is_file()]
+    """往 Google Drive 放的：各遍的说明、意外中断的记录、曲线数字、作者给的几项、正式训练用的那一轮资格；每个训练段的
+    记录、每局摘要、每批的统计、曲线的计数；评测结果（一个文件一局的那几种打的包不放）；累计训练时间每 24 小时的里程碑
+    检查点和末尾的一份。"""
+    chosen = [name for name in (RUN_DESCRIPTION, INTERRUPTIONS_FILE, CURVES_FILE, ANNOTATIONS_FILE, ROUND_FILE) if (destination / name).is_file()]
     for directory in sorted(path for path in destination.iterdir() if _SEGMENT.fullmatch(path.name)):
         for name in (SEGMENT_RECORD, SUMMARIES_FILE, BATCHES_FILE, SEGMENT_CURVE):
             if (directory / name).is_file():

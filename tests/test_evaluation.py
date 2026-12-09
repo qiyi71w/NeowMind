@@ -46,6 +46,7 @@ from neowmind.evaluation_pools import (
     pool_file,
 )
 from neowmind.host_protocol import SEED_ALPHABET
+from neowmind.qualification import keep_round
 from neowmind.step_account import read_ledger
 from neowmind.training_seeds import TrainingSeeds, training_seed
 
@@ -409,7 +410,8 @@ def test_a_step_that_cannot_be_settled_at_an_evaluation_point_leaves_no_evaluati
 
 def as_final_stage_end(out: Path, *, victories: int, missing: str | None = None) -> Path:
     """把评测检查点改写成最终那一遍第 1 段终点（5 亿步）的评测检查点，评测结果照写：封存池进阶 10 上 victories 局通关，
-    其余的局和别的池都是死亡。missing 给的那一组不写，当作还没评完。"""
+    其余的局和别的池都是死亡。missing 给的那一组不写，当作还没评完。最终那一遍开训时记下的那一轮资格也照写。"""
+    keep_round(out, json.loads(next(QUALIFIED.records.glob("*/*.json")).read_bytes()), first=True)
     saved = read_checkpoint(out / "checkpoints" / "checkpoint-000001-evaluation.pt")
     del saved["format"]
     saved["identity"]["structure"]["run_kind"] = RUN_FINAL

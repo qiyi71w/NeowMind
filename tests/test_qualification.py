@@ -5,6 +5,7 @@ CPU 上：只对进程和文件这一层算证据，G4 上的显卡和固定版�
 """
 
 import base64
+import hashlib
 import json
 import shutil
 import subprocess
@@ -151,7 +152,7 @@ def test_a_publication_killed_before_the_rename_counts_as_no_record(qualified, c
     process = subprocess.Popen(arguments, cwd=REPO_ROOT, env=qualified.environment(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         deadline = time.monotonic() + 300
-        # 临时文件写完、落了盘（最后一个字节是换行）才杀：停在发布之前。
+        # 临时文件写完（最后一个字节是换行；之后停在发布之前）才杀。
         while not any(path.read_bytes().endswith(b"\n") for path in records.glob("*/*.tmp")):
             assert process.poll() is None and time.monotonic() < deadline, "没等到临时文件写完"
             time.sleep(0.05)
@@ -194,11 +195,11 @@ def flip_a_score(work: Path) -> None:
 
 
 def change_a_host_action(work: Path) -> None:
-    """改宿主自己走的那一步（模拟步序 3，对局记录第 8 行）：网络决策和分数都不动。"""
+    """改宿主自己走的那一步选的下标（模拟步序 3，对局记录第 8 行的第 5 列）：网络决策、分数和结局都不动。"""
     path = work / "pass-2" / "records" / f"{run_name(CHANGED)}.record"
     lines = path.read_text().splitlines(keepends=True)
-    assert lines[7].startswith("step 3 auto ")
-    lines[7] = lines[7].replace(" fake", " another")
+    assert lines[7].startswith("step 3 auto 1 0 ")
+    lines[7] = lines[7].replace("step 3 auto 1 0 ", "step 3 auto 1 1 ", 1)
     path.write_text("".join(lines))
 
 
@@ -209,12 +210,26 @@ def drop_a_run(work: Path) -> None:
     path.write_text(json.dumps(found))
 
 
+def drop_both_records(work: Path) -> None:
+    """两遍里这一局都没有对局记录，网络决策和分数都在。"""
+    for number in (1, 2):
+        (work / f"pass-{number}" / "records" / f"{run_name(CHANGED)}.record").unlink()
+
+
+def truncate_decisions(work: Path) -> None:
+    path = work / "pass-2" / "decisions" / f"{run_name(CHANGED)}.decisions"
+    data = path.read_bytes()
+    path.write_bytes(data[: len(data) // 2])
+
+
 @pytest.mark.parametrize(
     "change, reported",
     [
         (flip_a_score, f"种子 {SEEDS[7]}（开发池第 7 个）、进阶 0、第 3 个网络决策"),
         (change_a_host_action, f"种子 {SEEDS[7]}（开发池第 7 个）、进阶 0、模拟步序 3：对局记录第 8 行不同"),
         (drop_a_run, f"第二遍的 development-a00-g0001 里逐局的结果和这一组的 {GROUP} 局对不上"),
+        (drop_both_records, f"种子 {SEEDS[7]}（开发池第 7 个）、进阶 0：第 1 遍没有对局记录"),
+        (truncate_decisions, "决策细节读不出"),
     ],
 )
 def test_a_change_between_the_two_passes_is_reported_and_nothing_is_published(qualified, tmp_path, monkeypatch, capsys, change, reported):
@@ -296,6 +311,23 @@ def test_a_bit_flipped_in_the_scores_kept_by_the_last_evaluation_stops_the_next_
     assert done.returncode == 5, done.stderr
     where = f"种子 {SEEDS[1]}（开发池第 1 个）、进阶 0、第 4 个网络决策"
     assert f"复评和上一个评测检查点 {FIRST} 存下的第一组不同，第一处：{where}" in done.stderr
+    assert not (results(copied, SECOND) / "groups").exists()
+
+
+@pytest.mark.parametrize("damage", ["surplus_score_row", "short_actions"])
+def test_damaged_scores_kept_by_the_last_evaluation_stop_the_next_one(qualified, copied, damage):
+    path = results(copied, FIRST) / "first-group" / "development-a00-g0000.pt"
+    kept = torch.load(path)
+    run = kept[run_id(DEVELOPMENT, 0, 1)]
+    if damage == "surplus_score_row":
+        run["scores"] = torch.cat([run["scores"], run["scores"][-1:]])
+    else:
+        run["actions"] = run["actions"][:-1]
+    torch.save(kept, path)
+
+    done = train(qualified, copied, 2 * INTERVAL)
+
+    assert done.returncode == 5 and "存下的第一组分数读不出" in done.stderr, done.stderr
     assert not (results(copied, SECOND) / "groups").exists()
 
 
@@ -421,3 +453,32 @@ def test_a_game_that_replays_differently_in_a_new_process_fails_the_qualificatio
 
     assert done.returncode == 5 and f"重走核对：种子 {SEEDS[250]}（开发池第 250 个）、进阶 0" in done.stderr
     assert not records.exists()
+
+
+def test_a_host_crash_in_both_passes_fails_the_qualification(qualified, tmp_path):
+    # 两遍里同一局都在第一个网络决策之后、下一帧之前宿主崩溃：步序还记着 0，宿主没写出对局记录，动作比不全。
+    records = tmp_path / "records"
+
+    done = qualified.qualify(records, tmp_path / "work", crash_runs=[CHANGED])
+
+    assert done.returncode == 5 and f"种子 {SEEDS[7]}（开发池第 7 个）、进阶 0：第 1 遍宿主崩溃" in done.stderr, done.stderr
+    assert not records.exists()
+
+
+def test_a_qualification_started_elsewhere_with_relative_paths_uses_the_checkpoint_and_work_directory_given(qualified, tmp_path):
+    shutil.copy(qualified.checkpoint, tmp_path / "qualifier.pt")
+    relative = ["--qualification-records", "records", "--qualification-checkpoint", "qualifier.pt", "--work", "work"]
+
+    done = subprocess.run(
+        [sys.executable, "-m", "neowmind.qualify", "--host", str(qualified.host), *PROCESS, *relative],
+        cwd=tmp_path,
+        env={**qualified.environment(), "PYTHONPATH": str(REPO_ROOT)},
+        timeout=600,
+        capture_output=True,
+        text=True,
+    )
+
+    assert done.returncode == 0, done.stderr
+    record = json.loads(published(tmp_path / "records").read_bytes())
+    assert record["qualification_checkpoint"] == {"name": "qualifier.pt", "sha256": hashlib.sha256((tmp_path / "qualifier.pt").read_bytes()).hexdigest()}
+    assert all((tmp_path / "work" / f"pass-{number}" / "groups").is_dir() for number in (1, 2))
