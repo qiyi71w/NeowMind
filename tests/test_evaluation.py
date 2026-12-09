@@ -411,7 +411,7 @@ def test_a_step_that_cannot_be_settled_at_an_evaluation_point_leaves_no_evaluati
 def as_final_stage_end(out: Path, *, victories: int, missing: str | None = None) -> Path:
     """把评测检查点改写成最终那一遍第 1 段终点（5 亿步）的评测检查点，评测结果照写：封存池进阶 10 上 victories 局通关，
     其余的局和别的池都是死亡。missing 给的那一组不写，当作还没评完。最终那一遍开训时记下的那一轮资格也照写。"""
-    keep_round(out, json.loads(next(QUALIFIED.records.glob("*/*.json")).read_bytes()), first=True)
+    keep_round(out, json.loads(next(QUALIFIED.records.glob("*/*.json")).read_bytes()))
     saved = read_checkpoint(out / "checkpoints" / "checkpoint-000001-evaluation.pt")
     del saved["format"]
     saved["identity"]["structure"]["run_kind"] = RUN_FINAL
@@ -511,6 +511,8 @@ def test_a_formal_evaluation_checkpoint_is_only_evaluated_with_the_settings_it_w
     saved["identity"]["written"]["fixing_list"].update(written)
     saved["state"]["simulation_steps"] = 50_000_000
     write_checkpoint(copied / "checkpoints", "checkpoint-000002-evaluation.pt", saved)
+    # 正式训练开训时记下的那一轮资格也照写：只看定数清单这一道。
+    keep_round(copied, json.loads(next(QUALIFIED.records.glob("*/*.json")).read_bytes()))
     if key == "step_limit":
         # 单局步数上限 9 那把钥匙另有完好的通过记录，也不能豁免。
         extra = (*extra, "--qualification-records", str(short_run_records))

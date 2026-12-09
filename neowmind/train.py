@@ -75,6 +75,7 @@ from neowmind.learner import LearnerSettings
 from neowmind.qualification import (
     QualificationError,
     admit,
+    check_round_kept,
     compare_recheck,
     environment_key,
     expected_host,
@@ -768,10 +769,12 @@ class TrainingSegment(_Processes):
         self.qualification: str | None = None
         self.expected_host: dict | None = None
         if settings.formal:
-            # 正式训练的每个训练段都要过准入：没有与当前环境钥匙对应、完好的通过记录就不启动。一遍只用一份资格检查点。
+            # 正式训练的每个训练段都要过准入：没有与当前环境钥匙对应、完好的通过记录就不启动。一遍只用一份资格检查点：
+            # 已经有训练段却没有记下那一轮资格，在准入之前就停下。
+            check_round_kept(out, first=start.segment == 1)
             key = current_key(arguments, self.environment, settings.network_size)
             path, record = admit(arguments.qualification_records, arguments.qualification_checkpoint, key)
-            keep_round(out, record, first=start.segment == 1)
+            keep_round(out, record)
             self.qualification, self.expected_host = path.name, expected_host(key)
         # 意外中断记在检查点之外：存在检查点里，回退时会跟着一起退回去。先记下再建新的训练段，中间被杀时下次启动照样补记，
         # 已经记过的训练段不重记。
@@ -1003,11 +1006,14 @@ def evaluate_checkpoint(arguments: argparse.Namespace, signals: StopSignals, out
         session = EvaluationSession(arguments, signals, checkpoint)
         return session.run(), session.status
     identity = read_checkpoint(checkpoint)["identity"]
+    formal = is_formal(entry["run_kind"])
+    if formal:
+        check_round_kept(out, first=False)
     key = current_key(arguments, read_environment(arguments.device != "cpu"), identity["structure"]["network_size"])
     check_formal_evaluation(entry["run_kind"], identity, key)
     path, record = admit(arguments.qualification_records, arguments.qualification_checkpoint, key)
-    if is_formal(entry["run_kind"]):
-        keep_round(out, record, first=False)
+    if formal:
+        keep_round(out, record)
     host = expected_host(key)
     stopped = recheck(arguments, signals, out, index, entry, record, host)
     if stopped is not None:

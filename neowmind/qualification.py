@@ -19,7 +19,7 @@ import hashlib
 import json
 import os
 import pickle
-import tempfile
+import secrets
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -435,12 +435,12 @@ def publish(current: Round, key: dict, record: dict, *, pause: float = 0.0) -> P
     改名之前被杀只留下临时文件，准入时按"没有"处理。pause 只给验收和测试：临时文件写完之后停这么久再发布。"""
     current.directory.mkdir(parents=True, exist_ok=True)
     final = current.record_path(key)
-    # 每次发布独占地建自己的临时文件（名字里有随机的一段）：同一把钥匙同时有两次发布，谁也写不到对方要链接的那一个。
-    descriptor, name = tempfile.mkstemp(prefix=final.name + ".", suffix=PARTIAL_SUFFIX, dir=current.directory)
-    partial = Path(name)
+    # 每次发布独占地建自己的临时文件（名字里有随机的一段），权限照操作者的 umask：同一把钥匙同时有两次发布，谁也写不到
+    # 对方要链接的那一个。
+    partial = current.directory / f"{final.name}.{secrets.token_hex(8)}{PARTIAL_SUFFIX}"
+    descriptor = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
     try:
         with os.fdopen(descriptor, "wb") as file:
-            os.fchmod(file.fileno(), 0o644)
             file.write(_canonical(record) + b"\n")
             file.flush()
             os.fsync(file.fileno())
@@ -559,16 +559,22 @@ def compare_recheck(rechecked: Path, groups: list[Group], reference: dict[int, T
         raise Different(f"复评：{source}里有 {left} 局这次没有重评（每组局数和存下时不同），比不全")
 
 
-def keep_round(out: Path, record: dict, *, first: bool) -> None:
+def check_round_kept(out: Path, *, first: bool) -> None:
+    """准入之前查：正式训练这一遍已经有训练段（first 为假），却没有记下用的是哪一轮资格（例如从备份恢复时没放回），抛
+    QualificationError（停下找作者）。在准入之前查，环境同时换了、新钥匙还没有通过记录时，报的也是这个原因。"""
+    path = out / ROUND_FILE
+    if not first and not path.exists():
+        raise QualificationError(f"这一遍已经开训过，却没有记下用的是哪一轮资格（{path}）：从备份或存档放回这份文件再接着训")
+
+
+def keep_round(out: Path, record: dict) -> None:
     """正式训练的一遍只用一份资格检查点（和开发池的种子文件）：第一个训练段（输出目录里还没有训练段时）建之前把它们的
-    哈希记在输出目录里，所以有训练段就一定有这份记录；之后换 commit、换环境，也要在这一份上按新钥匙重做资格。这次
-    放行的通过记录是另一轮资格的，或者已经有训练段却没有这份记录（例如从备份恢复时没放回），抛 QualificationError
-    （停下找作者）。换资格检查点只有整套定数重做，那是新的一遍。"""
+    哈希记在输出目录里，所以有训练段就一定有这份记录（准入之前由 check_round_kept 查）；之后换 commit、换环境，也要
+    在这一份上按新钥匙重做资格。这次放行的通过记录是另一轮资格的，抛 QualificationError（停下找作者）。换资格检查点
+    只有整套定数重做，那是新的一遍。"""
     current = {"qualification_checkpoint_sha256": record["qualification_checkpoint"]["sha256"], "development_seeds_sha256": record["development_seeds_sha256"]}
     path = out / ROUND_FILE
     if not path.exists():
-        if not first:
-            raise QualificationError(f"这一遍已经开训过，却没有记下用的是哪一轮资格（{path}）：从备份或存档放回这份文件再接着训")
         write_json(path, current)
         return
     try:
