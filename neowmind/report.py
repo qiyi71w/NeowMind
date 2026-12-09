@@ -79,9 +79,14 @@ RUNS_PER_GROUP = 3
 # 对照组的 8% 线：已跑完各遍对照组终点的开发池前 500 个种子、进阶 10 胜率的平均低于它，停下查程序缺陷。
 CONTROL_LINE = Fraction(8, 100)
 
-# 实测比例和进阶比例只算这两种收场的训练段：它们真的训练过、收完了账。意外中断的训练段在检查点之后走的作废了，
-# 被拒绝的训练段什么都没做。
-TRAINED_RESULTS = (RESULT_TARGET, RESULT_STOPPED)
+# 训练段正常走到目标或停下时，收场记录里一定有走的模拟步、网络决策数和进阶 0 的步数占比；缺了就是读数缺了。别的收场
+# 记下了就照算（意外中断的训练段在最后一份检查点之后走的作废了，但走过的步和做过的网络决策照样是实测的比），被杀没留下
+# 收场记录的训练段没有这几个数，不算。
+NORMAL_RESULTS = (RESULT_TARGET, RESULT_STOPPED)
+
+# 评测模式一开始就写下的记录里，这种收场是还没开评就被拒绝：一局都没打，没读过池。
+EVALUATION_REFUSED = "evaluation_refused"
+SESSION_PATTERN = "session-*.json"
 
 # 正态分布的 0.975 分位点（名义差值区间），和自由度 4 的 t 分布的 0.975 分位点（两组平均之差的区间）。
 Z_975 = 1.959963984540054
@@ -181,7 +186,7 @@ class Tally:
 
 @dataclass
 class Point:
-    """一遍训练的一个评测点上已评完的组。tallies 只有评完了的池和进阶。"""
+    """一遍训练的一个评测点：已评完的组，和评完了的池与进阶的读数。开过评、一组都还没评完的点也在这里，groups_done 是 0。"""
 
     steps: int
     checkpoint: str
@@ -193,10 +198,16 @@ class Point:
     evaluation_seconds: float
     checkpoints_named: set[str]
     qualifications: set[str]
+    unnamed_groups: int  # 评完的组里没有 checkpoint 的
+    unadmitted_groups: int  # 评完的组里没有放行它的通过记录的
 
     @property
     def complete(self) -> bool:
         return self.groups_done == self.groups
+
+    def has(self, pool: str, ascension: int) -> bool:
+        """这个池这个进阶的组都评完了。"""
+        return (pool, ascension) in self.tallies
 
     def reading(self, pool: str, ascension: int) -> Tally:
         return self.tallies[(pool, ascension)]
@@ -204,7 +215,7 @@ class Point:
 
 @dataclass
 class Run:
-    """清单里的一遍：它的说明、训练过且正常收场的训练段的记录和读过的评测点。"""
+    """清单里的一遍：它的说明、各训练段的记录和读过池的评测点。"""
 
     group: str
     order: int
@@ -221,36 +232,63 @@ class Run:
     def name(self) -> str:
         return f"{GROUP_NAMES[self.group]}第 {self.order} 遍"
 
-    def steps_per_decision(self, upto: int) -> Fraction | None:
-        """到累计模拟步 upto 为止实测的模拟步与网络决策数之比：只算训练过且正常收场、收场时累计模拟步不超过 upto 的
-        训练段，网络决策数是写进批位的加停下时丢掉的。读不出时是 None。"""
-        steps = decisions = 0
+    def _counted(self, keys: tuple[str, ...], upto: int | None = None) -> list[dict] | None:
+        """记下了 keys 这几个数的训练段（收场时累计模拟步不超过 upto）；正常收场的训练段缺了其中一个时是 None。"""
+        counted = []
         for record in self.segments:
-            if record.get("simulation_steps") is None or record["simulation_steps"] > upto:
+            if upto is not None and (record.get("simulation_steps") is None or record["simulation_steps"] > upto):
                 continue
-            values = [record.get(key) for key in ("segment_steps", "network_decisions", "discarded_decisions")]
-            if any(value is None for value in values):
+            if all(record.get(key) is not None for key in keys):
+                counted.append(record)
+            elif record.get("result") in NORMAL_RESULTS:
                 return None
-            steps += values[0]
-            decisions += values[1] + values[2]
+        return counted
+
+    def steps_per_decision(self, upto: int) -> Fraction | None:
+        """到累计模拟步 upto 为止实测的模拟步与网络决策数之比：各训练段走的模拟步之和除以写进批位的网络决策数之和。
+        停下时丢掉的那一批里的行已经算在写进批位的里面，不再加；各台宿主待定的那一行（每个训练段至多宿主数那么多）
+        不在里面。读不出时是 None。"""
+        counted = self._counted(("segment_steps", "network_decisions"), upto)
+        if counted is None:
+            return None
+        steps = sum(record["segment_steps"] for record in counted)
+        decisions = sum(record["network_decisions"] for record in counted)
         return Fraction(steps, decisions) if steps and decisions else None
 
     def low_ascension_step_share(self) -> float | None:
-        """训练过且正常收场的训练段里进阶 0 的局占的模拟步比例，按各段走的模拟步加权。读不出时是 None。"""
-        steps = weighted = 0.0
+        """各训练段里进阶 0 的局占的模拟步比例，按各段走的模拟步加权。读不出时是 None。"""
+        counted = self._counted(("segment_steps", "low_ascension_step_share"))
+        steps = sum(record["segment_steps"] for record in counted or [])
+        return None if not steps else sum(record["low_ascension_step_share"] * record["segment_steps"] for record in counted) / steps
+
+    def host_commits(self) -> set[str] | None:
+        """各训练段用的宿主构建的 commit；有训练段读不出时是 None。被杀、没留下这一项的训练段不算。"""
+        commits = set()
         for record in self.segments:
-            share, walked = record.get("low_ascension_step_share"), record.get("segment_steps")
-            if share is None or walked is None:
+            build = record.get("host_build")
+            if build and build.get("commit"):
+                commits.add(build["commit"])
+            elif record.get("result") in NORMAL_RESULTS:
                 return None
-            steps += walked
-            weighted += share * walked
-        return weighted / steps if steps else None
+        return commits or None
+
+
+def _started_size(results: Path) -> int | None:
+    """一组都还没评完的评测点：开过评、没被拒绝的那次评测模式的每组局数；没开过评时是 None。"""
+    for path in sorted(results.glob(SESSION_PATTERN)):
+        try:
+            session = json.loads(path.read_text(encoding="utf-8"))
+            if session.get("result") != EVALUATION_REFUSED:
+                return int(session["settings"]["group_size"])
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+            raise ReportError(f"读不了评测模式的记录 {path.name}：{error}") from error
+    return None
 
 
 def _read_point(directory: Path, run_kind: str, entry: dict) -> Point | None:
-    """评测检查点 entry 上已评完的组；一组都还没评完时是 None（没读过任何池）。"""
+    """评测检查点 entry 上已评完的组。一组都还没评完、也没开过评时是 None（没读过任何池）。"""
     results = results_directory(directory, entry["name"])
-    size = recorded_group_size(results)
+    size = recorded_group_size(results) or _started_size(results)
     if size is None:
         return None
     tallies: dict[tuple[str, int], Tally] = {}
@@ -258,19 +296,25 @@ def _read_point(directory: Path, run_kind: str, entry: dict) -> Point | None:
     found_groups: list[dict] = []
     for pool, count in evaluation_pools(run_kind, entry["simulation_steps"]):
         for ascension in ASCENSIONS:
-            found = [read_group(results, Group(pool, ascension, index, size)) for index in range(count // size)]
-            present = [group for group in found if group is not None]
-            groups += len(found)
+            members = [Group(pool, ascension, index, size) for index in range(count // size)]
+            present = [(member, group) for member in members if (group := read_group(results, member)) is not None]
+            groups += len(members)
             done += len(present)
-            found_groups += present
-            if len(present) == len(found):
+            found_groups += [group for _, group in present]
+            if len(present) == len(members):
                 tally = Tally()
-                for group in present:
-                    for run in group["runs"]:
-                        tally.add_run(run)
+                for member, group in present:
+                    try:
+                        for run in group["runs"]:
+                            tally.add_run(run)
+                    except (KeyError, TypeError) as error:
+                        raise ReportError(f"{entry['name']} 的评测组结果 {member.name}.json 读不出每局的结局：缺 {error}") from error
                 tallies[(pool, ascension)] = tally
-    for group in found_groups:
-        evaluation_steps += group["evaluation_steps"]
+    try:
+        evaluation_steps = sum(group["evaluation_steps"] for group in found_groups)
+        seconds = wall_seconds(found_groups)
+    except (KeyError, TypeError) as error:
+        raise ReportError(f"{entry['name']} 的评测组结果读不出评测走的模拟步和墙钟：缺 {error}") from error
     return Point(
         steps=entry["simulation_steps"],
         checkpoint=entry["name"],
@@ -279,9 +323,11 @@ def _read_point(directory: Path, run_kind: str, entry: dict) -> Point | None:
         groups_done=done,
         tallies=tallies,
         evaluation_steps=evaluation_steps,
-        evaluation_seconds=wall_seconds(found_groups),
-        checkpoints_named={group.get("checkpoint") for group in found_groups},
+        evaluation_seconds=seconds,
+        checkpoints_named={group["checkpoint"] for group in found_groups if group.get("checkpoint")},
         qualifications={group[ADMITTED_BY] for group in found_groups if group.get(ADMITTED_BY)},
+        unnamed_groups=sum(not group.get("checkpoint") for group in found_groups),
+        unadmitted_groups=sum(not group.get(ADMITTED_BY) for group in found_groups),
     )
 
 
@@ -319,7 +365,7 @@ def load_runs(base: Path, labels: list[str]) -> list[Run]:
             void=description.get("void"),
             has_void_field="void" in description,
             latest=description.get("latest_checkpoint"),
-            segments=[record for number in segment_numbers(directory) if (record := read_record(directory, number) or {}).get("result") in TRAINED_RESULTS],
+            segments=[record for number in segment_numbers(directory) if (record := read_record(directory, number)) is not None],
         )
         for entry in description.get("evaluation_checkpoints", []):
             point = _read_point(directory, run_kind, entry)
@@ -367,6 +413,16 @@ def _hours(seconds: float | None) -> str:
     return "—" if seconds is None else _number(Fraction(seconds) / 3600, places=1)
 
 
+def _one_line(text: str) -> str:
+    """作者写的一段（例如作废的原因）放进一句话里：换行和连着的空白合成一个空格。"""
+    return " ".join(text.split())
+
+
+def _cell(text: str) -> str:
+    """放进 Markdown 表格的一格：一行，竖线转义。"""
+    return _one_line(text).replace("|", "\\|")
+
+
 # ---- 读过封存池的点 ----
 
 
@@ -379,16 +435,16 @@ def nominal_interval(victories: int, runs: int, reference: Reference) -> tuple[f
     return difference - half, difference + half
 
 
-def point_sentence(steps: int, victories: int, runs: int, reference: Reference, passed: bool | None) -> str:
-    """一个读过封存池的点上要写的那句话。只说这一点的观测读数比参照值高或低多少；过了放行线只写"过了放行线"；
-    名义区间跨 0 只写"未分出高低"。passed 为 None 的点（7.5 亿步那次）没有放行线。"""
+def point_sentence(victories: int, runs: int, reference: Reference, passed: bool | None) -> str:
+    """一个读过封存池的点上要写的那句话。只说这一点的观测读数比参照值高或低多少；passed 不是 None 时接着写"过了放行线"或
+    "没过放行线"（前三段的终点才给：第 4 段之后没有下一段，7.5 亿步那次没有放行线）；名义区间跨 0 只写"未分出高低"。"""
     difference = Fraction(victories * 100, runs) - reference.win_rate * 100
     if difference > 0:
-        head = f"{_steps(steps)}步的读数高过参照值 {_number(difference)} 点"
+        head = f"这一点的读数高过参照值 {_number(difference)} 点"
     elif difference < 0:
-        head = f"{_steps(steps)}步的读数低于参照值 {_number(-difference)} 点"
+        head = f"这一点的读数低于参照值 {_number(-difference)} 点"
     else:
-        head = f"{_steps(steps)}步的读数和参照值相同（差 0 点）"
+        head = "这一点的读数和参照值相同（差 0 点）"
     parts = [head]
     if passed is not None:
         parts.append("过了放行线" if passed else "没过放行线")
@@ -402,8 +458,17 @@ def _stage(steps: int) -> int | None:
     return FINAL_STAGE_ENDS.index(steps) + 1 if steps in FINAL_STAGE_ENDS else None
 
 
+def _released(point: Point | None) -> bool:
+    """这一点的放行读数（封存池进阶 10）评完了。"""
+    return point is not None and point.has(SEALED, RELEASE_ASCENSION)
+
+
 def _passed(point: Point, stage: int) -> bool:
     return point.reading(SEALED, RELEASE_ASCENSION).win_rate >= RELEASE_LINES[stage - 1]
+
+
+def _reads_sealed(run: Run) -> bool:
+    return any(steps in run.points for steps in SEALED_POINTS)
 
 
 def final_status(run: Run) -> str:
@@ -412,7 +477,7 @@ def final_status(run: Run) -> str:
     last = None
     for stage, end in enumerate(FINAL_STAGE_ENDS, start=1):
         point = run.points.get(end)
-        if point is None or not point.complete:
+        if not _released(point):
             break
         if stage == len(FINAL_STAGE_ENDS):
             text = f"走完了第 {stage} 段（{_steps(end)}）"
@@ -423,28 +488,30 @@ def final_status(run: Run) -> str:
     if text is None:
         text = "还没有评完的放行评测" if last is None else f"评完的放行评测到第 {last} 段（{_steps(FINAL_STAGE_ENDS[last - 1])}），都过了放行线"
     if run.void:
-        text += f"；这一遍作废，原因：{run.void['reason']}"
+        text += f"；这一遍作废，原因：{_one_line(run.void['reason'])}"
     return text
 
 
 def _history(final_runs: list[Run], run: Run, steps: int) -> list[str]:
-    """这一点之前的选停和重开史：之前各遍停在哪、有没有作废；这一遍之前各段过没过放行线；这一遍停在哪；封存池被读了几遍。"""
+    """这一点之前的选停和重开史：之前各遍停在哪、有没有作废；这一遍之前各段过没过放行线；这一遍停在哪；封存池被几遍训练
+    读过（只数真读过封存池的遍）。"""
     position = final_runs.index(run)
     lines = [f"{earlier.name}（流名 {earlier.stream}）：{final_status(earlier)}" for earlier in final_runs[:position]]
     for stage, end in enumerate(FINAL_STAGE_ENDS, start=1):
         point = run.points.get(end)
-        if end >= steps or point is None or not point.complete:
+        if end >= steps or not _released(point):
             break
         rate = point.reading(SEALED, RELEASE_ASCENSION).win_rate
         verdict = "过了放行线" if _passed(point, stage) else "没过放行线"
         lines.append(f"这一遍第 {stage} 段（{_steps(end)}）：读数 {_percent(rate)}，{verdict} {_percent(RELEASE_LINES[stage - 1])}")
     lines.append(f"这一遍：{final_status(run)}")
-    lines.append(f"封存池到这一点为止被 {position + 1} 遍训练读过")
+    reads = sum(_reads_sealed(earlier) for earlier in final_runs[: position + 1])
+    lines.append(f"封存池到这一点为止被 {reads} 遍训练读过")
     return lines
 
 
 def sealed_rows(final_runs: list[Run], missing: list[str]) -> list[dict]:
-    """每个读过封存池的点一行：各段的放行评测、7.5 亿步那次只报告的评测、作废那一遍的各段。"""
+    """每个读过封存池的点一行：各段的放行评测、7.5 亿步那次只报告的评测、作废那一遍的各段；开过评还没评完的点也列。"""
     rows = []
     for run in final_runs:
         for steps in SEALED_POINTS:
@@ -469,6 +536,7 @@ def sealed_rows(final_runs: list[Run], missing: list[str]) -> list[dict]:
                 "checkpoint": point.checkpoint,
                 "weights": "averaged",
                 "complete": point.complete,
+                "sealed_complete": _released(point),
                 "groups": point.groups,
                 "groups_done": point.groups_done,
                 "reference_curve": {
@@ -479,10 +547,14 @@ def sealed_rows(final_runs: list[Run], missing: list[str]) -> list[dict]:
                 },
                 "history": _history(final_runs, run, steps),
             }
-            if point.complete:
+            if _released(point):
                 reading = point.reading(SEALED, RELEASE_ASCENSION)
                 passed = None if stage is None else _passed(point, stage)
                 difference = Fraction(reading.victories * 100, reading.runs) - reference.win_rate * 100
+                decides = stage is not None and stage < len(FINAL_STAGE_ENDS)
+                sentence = point_sentence(reading.victories, reading.runs, reference, passed if decides else None)
+                if not point.complete:
+                    sentence += f"（这个评测点还有别的组没评完：评完 {point.groups_done} 组，共 {point.groups} 组）"
                 row.update(
                     {
                         "victories": reading.victories,
@@ -492,12 +564,12 @@ def sealed_rows(final_runs: list[Run], missing: list[str]) -> list[dict]:
                         "nominal_interval_points": list(nominal_interval(reading.victories, reading.runs, reference)),
                         "release": None
                         if stage is None
-                        else {"line": float(RELEASE_LINES[stage - 1]), "passed": passed, "decides_next_stage": stage < len(FINAL_STAGE_ENDS)},
-                        "sentence": point_sentence(steps, reading.victories, reading.runs, reference, passed),
+                        else {"line": float(RELEASE_LINES[stage - 1]), "passed": passed, "decides_next_stage": decides},
+                        "sentence": sentence,
                     }
                 )
             else:
-                row["sentence"] = f"{_steps(steps)}步的评测没评完：评完 {point.groups_done} 组，共 {point.groups} 组"
+                row["sentence"] = f"这一点的封存池评测开了评、没评完：评完 {point.groups_done} 组，共 {point.groups} 组"
             rows.append(row)
     return rows
 
@@ -506,12 +578,12 @@ def sealed_rows(final_runs: list[Run], missing: list[str]) -> list[dict]:
 
 
 def _table_point(run: Run) -> tuple[Point | None, str]:
-    """成绩表里这一遍取哪个评测点、哪个池：探索阶段的一遍取终点的探索池；最终那一遍取评完了的最后一段终点的封存池。"""
-    if run.group == GROUP_FINAL:
-        done = [run.points[end] for end in FINAL_STAGE_ENDS if end in run.points and run.points[end].complete]
-        return (done[-1] if done else None), SEALED
-    point = run.points.get(EXPLORATION_END)
-    return (point if point is not None and point.complete else None), EXPLORATION
+    """成绩表里这一遍取哪个评测点、哪个池：探索阶段的一遍取终点的探索池；最终那一遍取放行读数评完了的最后一段终点的
+    封存池。这个池两个进阶都评完了才算有读数。"""
+    pool = SEALED if run.group == GROUP_FINAL else EXPLORATION
+    ends = FINAL_STAGE_ENDS if run.group == GROUP_FINAL else (EXPLORATION_END,)
+    done = [run.points[end] for end in ends if end in run.points and all(run.points[end].has(pool, ascension) for ascension in ASCENSIONS)]
+    return (done[-1] if done else None), pool
 
 
 def results_table(runs: list[Run], missing: list[str]) -> list[dict]:
@@ -533,7 +605,7 @@ def results_table(runs: list[Run], missing: list[str]) -> list[dict]:
                     "simulation_steps": point.steps,
                     "network_decision_position": None if ratio is None else round(point.steps / ratio),
                     "training_seconds": point.training_seconds,
-                    "ascensions": {str(ascension): point.reading(pool, ascension).quantities() for ascension in ASCENSIONS},
+                    "ascensions": {f"ascension_{ascension}": point.reading(pool, ascension).quantities() for ascension in ASCENSIONS},
                     "evaluation_steps": point.evaluation_steps,
                     "evaluation_seconds": point.evaluation_seconds,
                 }
@@ -550,9 +622,10 @@ def _primary(run: Run, metric: str) -> Fraction:
     return reading.win_rate if metric == METRIC_WIN_RATE else reading.mean_floor
 
 
-def _finished(run: Run) -> bool:
+def _finished(run: Run, pool: str = EXPLORATION) -> bool:
+    """没作废、终点上这个池的进阶 10 评完了的遍。"""
     point = run.points.get(EXPLORATION_END)
-    return not run.void and point is not None and point.complete
+    return not run.void and point is not None and point.has(pool, PRIMARY_ASCENSION)
 
 
 def judgment(control: list[Run], candidate: list[Run]) -> dict:
@@ -594,7 +667,7 @@ def verdict_phrase(verdict: str, metric: str) -> str:
 
 def control_line(control: list[Run]) -> dict | None:
     """对照组的 8% 线：已跑完的各遍对照组终点的开发池前 500 个种子、进阶 10 胜率的平均。还没有跑完的对照组时是 None。"""
-    done = [run for run in control if _finished(run)]
+    done = [run for run in control if _finished(run, DEVELOPMENT)]
     if not done:
         return None
     rates = [run.points[EXPLORATION_END].reading(DEVELOPMENT, PRIMARY_ASCENSION).win_rate for run in done]
@@ -628,6 +701,7 @@ def exploration(runs: list[Run], trial: str | None) -> dict | None:
     for group, members in valid.items():
         if len(members) > RUNS_PER_GROUP:
             raise ReportError(f"{GROUP_NAMES[group]}没作废、跑完了的有 {len(members)} 遍，多于 {RUNS_PER_GROUP} 遍：作废的遍要在它的说明里标明")
+    readers = [run for run in control + candidate if EXPLORATION_END in run.points]
     section: dict = {
         "candidate_trial": trial,
         "judgment": None,
@@ -635,12 +709,14 @@ def exploration(runs: list[Run], trial: str | None) -> dict | None:
             {"group": run.group, "order": run.order, "stream": run.stream, "void": run.void}
             | (
                 {"primary_readings": run.points[EXPLORATION_END].reading(EXPLORATION, PRIMARY_ASCENSION).quantities()}
-                if EXPLORATION_END in run.points and run.points[EXPLORATION_END].complete
+                if EXPLORATION_END in run.points and run.points[EXPLORATION_END].has(EXPLORATION, PRIMARY_ASCENSION)
                 else {}
             )
             for run in control + candidate
             if run.void
         ],
+        # 读过探索池的遍（终点开过评的）和其中作废的：探索阶段有遍作废重跑时，探索池被重读过。
+        "exploration_pool_reads": {"runs": len(readers), "voided": sum(bool(run.void) for run in readers)},
         "control_line": control_line(control),
     }
     if trial in TRIAL_NOT_ADOPTED:
@@ -664,6 +740,23 @@ def exploration(runs: list[Run], trial: str | None) -> dict | None:
     return section
 
 
+def check_final_method(section: dict | None, final_runs: list[Run]) -> None:
+    """最终那一遍的组别要照探索阶段的判定：判"有效"才带候选做法（用候选做法组的组别），否则用对照组的做法。清单里没有
+    探索阶段的遍时不核对。"""
+    if section is None or not final_runs:
+        return
+    trial = section["candidate_trial"]
+    if trial in TRIAL_METHODS:
+        if section["judgment"] is None:
+            raise ReportError("清单里有最终那一遍，探索阶段却还没有判定")
+        expected = TRIAL_METHODS[trial] if section["judgment"]["carried_into_final_run"] else METHOD_CONTROL
+    else:
+        expected = METHOD_CONTROL
+    wrong = [f"{run.stream}（{run.method}）" for run in final_runs if run.method != expected]
+    if wrong:
+        raise ReportError(f"照探索阶段的判定，最终那一遍要用 {expected}，这几遍不是：{'、'.join(wrong)}")
+
+
 # ---- 成绩旁的说明 ----
 
 NOTE_TITLES = {
@@ -682,40 +775,82 @@ NOTE_TITLES = {
 
 
 def _reported_points(runs: list[Run]) -> list[tuple[Run, Point]]:
-    """成绩用到的评完了的评测点：探索阶段各遍的终点，最终那一遍各个读封存池的点。"""
+    """成绩用到的评测点（有评完了的池和进阶的）：探索阶段各遍的终点，最终那一遍各个读封存池的点。"""
     chosen = []
     for run in runs:
         steps = SEALED_POINTS if run.group == GROUP_FINAL else (EXPLORATION_END,)
-        chosen += [(run, run.points[step]) for step in steps if step in run.points and run.points[step].complete]
+        chosen += [(run, run.points[step]) for step in steps if step in run.points and run.points[step].tallies]
     return chosen
 
 
-def _lockstep_reading(path: Path | None) -> tuple[str | None, str]:
-    if path is None:
-        return None, "清单里没有 lockstep_record"
-    try:
-        passed = json.loads(path.read_text(encoding="utf-8"))
-        coverage, floor = passed["coverage"]["unverified"], passed["hard_floor"]
-        records = passed["records"]
-    except (OSError, ValueError, KeyError, TypeError) as error:
-        return None, f"读不了对拍的通过记录：{error}"
-    if passed.get("check") != "lockstep" or not passed.get("passed"):
-        return None, "lockstep_record 不是一份对拍的通过记录"
-    formal = sum(record.get("role") == "formal" for record in records)
+def _lockstep_record(path: Path) -> dict:
+    """读一份对拍的通过记录（neowmind.lockstep_all 写的）。不是通过记录、缺项或类型不对时抛 ValueError。"""
+    passed = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(passed, dict) or passed.get("check") != "lockstep" or passed.get("passed") is not True:
+        raise ValueError("不是一份对拍的通过记录")
+    coverage = passed.get("coverage")
+    unverified = coverage.get("unverified") if isinstance(coverage, dict) else None
+    if not isinstance(passed.get("source_commit"), str) or not passed["source_commit"]:
+        raise ValueError("缺 source_commit")
+    if not isinstance(passed.get("hard_floor"), dict) or not isinstance(passed["hard_floor"].get("met"), bool):
+        raise ValueError("缺 hard_floor.met")
+    if not isinstance(passed.get("records"), list):
+        raise ValueError("缺 records")
+    for key in ("rooms", "decisions", "situations"):
+        if not isinstance(coverage, dict) or not isinstance(coverage.get(key), dict):
+            raise ValueError(f"缺 coverage.{key}")
+    for key in ("rooms", "occasions", "situations", "unjudged"):
+        if not isinstance(unverified, dict) or not isinstance(unverified.get(key), list):
+            raise ValueError(f"缺 coverage.unverified.{key}")
+    return passed
+
+
+def _lockstep_text(passed: dict, users: list[str]) -> str:
+    """一份对拍通过记录的读数：比到了哪些，没比到、列为未验证的是哪些。"""
+    coverage, unverified = passed["coverage"], passed["coverage"]["unverified"]
+    formal = sum(isinstance(record, dict) and record.get("role") == "formal" for record in passed["records"])
 
     def listed(names: list[str]) -> str:
         return "、".join(names) or "无"
 
+    def counted(counts: dict) -> str:
+        return "、".join(f"{name} {count:,}" for name, count in sorted(counts.items()) if count > 0) or "无"
+
+    decisions = "、".join(f"{room} 的 {label} {count:,}" for room, row in sorted(coverage["decisions"].items()) for label, count in sorted(row.items()) if count > 0)
     return (
-        f"重比的 commit {passed.get('source_commit')}，比了 {len(records)} 份记录（正式记录 {formal} 份），全部逐点通过；"
-        f"硬下限{'达到' if floor.get('met') else '没达到'}。未验证：没比到的房间 {listed(coverage['rooms'])}；"
-        f"没比到的场合 {listed(coverage['occasions'])}；没走到的情形 {listed(coverage['situations'])}；"
-        f"比对程序判断不了、按未验证算的情形 {listed(coverage['unjudged'])}"
-    ), ""
+        f"宿主 commit {passed['source_commit']}（{'、'.join(users)}）：比了 {len(passed['records'])} 份记录（正式记录 {formal} 份），全部逐点通过；"
+        f"硬下限{'达到' if passed['hard_floor']['met'] else '没达到'}。比到的房间：{counted(coverage['rooms'])}；比到的决策：{decisions or '无'}；"
+        f"比到的情形：{counted(coverage['situations'])}。未验证：没比到的房间 {listed(unverified['rooms'])}；"
+        f"没比到的场合 {listed(unverified['occasions'])}；没走到的情形 {listed(unverified['situations'])}；"
+        f"比对程序判断不了、按未验证算的情形 {listed(unverified['unjudged'])}"
+    )
 
 
-def notes(runs: list[Run], lockstep_record: Path | None, missing: list[str]) -> list[dict]:
-    """成绩旁的说明，每项带读数和来源。缺读数的项记进 missing（"项号:原因"）。"""
+def _lockstep_reading(paths: list[Path], runs: list[Run]) -> tuple[str | None, str]:
+    """第 8 项的读数：每一遍用的宿主构建的 commit 都要有一份在那个 commit 上重比通过的对拍记录。"""
+    if not paths:
+        return None, "清单里没有 lockstep_records"
+    by_commit: dict[str, dict] = {}
+    for path in paths:
+        try:
+            passed = _lockstep_record(path)
+        except (OSError, ValueError) as error:
+            return None, f"读不了对拍的通过记录 {path.name}：{error}"
+        by_commit[passed["source_commit"]] = passed
+    users: dict[str, list[str]] = {}
+    for run in runs:
+        commits = run.host_commits()
+        if commits is None:
+            return None, f"{run.name} 的训练段记录里读不出宿主构建的 commit"
+        for commit in sorted(commits):
+            if commit not in by_commit:
+                return None, f"{run.name} 的宿主构建 commit {commit} 没有对应的对拍通过记录"
+            users.setdefault(commit, []).append(run.name)
+    return "；".join(_lockstep_text(by_commit[commit], names) for commit, names in users.items()), ""
+
+
+def notes(runs: list[Run], lockstep_records: list[Path], missing: list[str]) -> list[dict]:
+    """成绩旁的说明，每项带读数和来源。缺读数的项记进 missing（"项号:原因"）；一处缺了不拿别处的读数补。"""
     points = _reported_points(runs)
     readings: dict[int, str | None] = {}
 
@@ -732,9 +867,9 @@ def notes(runs: list[Run], lockstep_record: Path | None, missing: list[str]) -> 
     )
     need(1, references, "")
 
-    ratios = []
-    for run in [run for run in runs if any(point.complete for point in run.points.values())]:
-        upto = max(step for step, point in run.points.items() if point.complete)
+    ratios: list[str] | None = []
+    for run in [run for run in runs if any(point.tallies for point in run.points.values())]:
+        upto = max(step for step, point in run.points.items() if point.tallies)
         ratio = run.steps_per_decision(upto)
         if ratio is None:
             ratios = None
@@ -744,8 +879,9 @@ def notes(runs: list[Run], lockstep_record: Path | None, missing: list[str]) -> 
 
     need(3, "作者自述：前 0.8 亿决策由两个旧网络示范，0.8–5 亿带一项逐渐衰减的模仿拉力；1 亿到 7.5 亿的点在 1,000 个开发种子上读，10 亿起在 2,000 个上读", "")
 
-    named = sorted({name for _, point in points for name in point.checkpoints_named if name})
-    need(4, "、".join(named) or None, no_points if not points else "评测组结果里没有 checkpoint")
+    unnamed = [f"{run.name} 在 {_steps(point.steps)}" for run, point in points if point.unnamed_groups]
+    named = sorted({name for _, point in points for name in point.checkpoints_named})
+    need(4, None if unnamed or not named else "、".join(named), no_points if not points else f"这几处的评测组结果里没有 checkpoint：{'、'.join(unnamed)}")
 
     need(5, "不给敌人当前招式的内部编号、下下招的概率、试走一步的后果", "")
 
@@ -753,27 +889,37 @@ def notes(runs: list[Run], lockstep_record: Path | None, missing: list[str]) -> 
     for _, point in points:
         for tally in point.tallies.values():
             total.add(tally)
-    crystal = None if not points or total.crystal_sphere_encounters is None else f"报告用到的评测局里遇到 Crystal Sphere {total.crystal_sphere_encounters:,} 次"
+    crashed = "" if not total.host_crashes else f"；宿主崩溃的 {total.host_crashes:,} 局没有结局消息，不计在内"
+    crystal = None if not points or total.crystal_sphere_encounters is None else f"报告用到的评测局里遇到 Crystal Sphere {total.crystal_sphere_encounters:,} 次{crashed}"
     need(6, crystal, no_points if not points else "评测局的结局里缺 crystal_sphere_encounters")
     overflow = (
         None
         if not points or total.overflow_frames is None
-        else f"报告用到的评测局共 {total.runs:,} 局：实体记录或候选动作溢出的帧 {total.overflow_frames:,} 帧（在 {total.overflow_runs:,} 局里），"
-        f"宿主崩溃 {total.host_crashes:,} 局，触到单局步数上限 {total.step_limit_runs:,} 局；崩溃和触顶都计为输"
+        else f"报告用到的评测局共 {total.runs:,} 局：宿主崩溃 {total.host_crashes:,} 局，触到单局步数上限 {total.step_limit_runs:,} 局，都计为输；"
+        f"其余 {total.runs - total.host_crashes:,} 局里实体记录或候选动作溢出的帧 {total.overflow_frames:,} 帧（在 {total.overflow_runs:,} 局里）"
+        + ("；宿主崩溃的局没有结局消息，溢出帧数不计它" if total.host_crashes else "")
     )
     need(7, overflow, no_points if not points else "评测局的结局里缺 overflow_frames")
 
-    lockstep, why = _lockstep_reading(lockstep_record)
+    lockstep, why = _lockstep_reading(lockstep_records, runs)
     need(8, lockstep, why)
 
-    if all(run.has_void_field for run in runs):
-        voided = [run for run in runs if run.void]
-        need(9, f"作废 {len(voided)} 遍" + ("：" + "；".join(f"{run.name}（流名 {run.stream}）：{run.void['reason']}" for run in voided) if voided else ""), "")
-    else:
+    voided = [run for run in runs if run.void]
+    unexplained = [run.name for run in voided if not _one_line(str(run.void.get("reason") or ""))]
+    if not all(run.has_void_field for run in runs):
         need(9, None, "有的遍的说明里没有 void 这一项")
+    elif unexplained:
+        need(9, None, f"这几遍作废了却没写原因：{'、'.join(unexplained)}")
+    else:
+        need(9, f"作废 {len(voided)} 遍" + ("：" + "；".join(f"{run.name}（流名 {run.stream}）：{_one_line(run.void['reason'])}" for run in voided) if voided else ""), "")
 
+    unadmitted = [f"{run.name} 在 {_steps(point.steps)}" for run, point in points if point.unadmitted_groups]
     qualifications = sorted({name for _, point in points for name in point.qualifications})
-    need(10, None if not qualifications else "放行这些评测的通过记录：" + "、".join(qualifications), no_points if not points else "评测组结果里没有放行它的通过记录")
+    need(
+        10,
+        None if unadmitted or not qualifications else "放行这些评测的通过记录：" + "、".join(qualifications),
+        no_points if not points else f"这几处的评测组结果里没有放行它的通过记录：{'、'.join(unadmitted)}",
+    )
 
     shares = [(run, run.low_ascension_step_share()) for run in runs if run.segments]
     need(
@@ -798,16 +944,16 @@ def notes(runs: list[Run], lockstep_record: Path | None, missing: list[str]) -> 
     }
     sources = {
         1: "评测协议\"成绩报告\"一节的参照值表",
-        2: "各遍训练段的记录 segment.json 的 segment_steps、network_decisions、discarded_decisions（只算正常收场的训练段）",
+        2: "各遍训练段的记录 segment.json 的 segment_steps、network_decisions（记下了这两个数的训练段；被杀、没留下收场记录的不算）",
         3: "spire-mentor 作者的自述",
         4: "评测组结果的 checkpoint；评测协议\"打法\"一节",
         5: "ADR 0002（信息边界）",
         6: "评测组结果里每局的 crystal_sphere_encounters",
         7: "评测组结果里每局的 overflow_frames 和 end_reason",
-        8: "对拍的通过记录（neowmind.lockstep_all 写的）",
+        8: "对拍的通过记录（neowmind.lockstep_all 写的），按各遍训练段记下的宿主构建的 commit 对上",
         9: "各遍的说明 run.json 的 void",
         10: "评测组结果的 qualification（放行它的通过记录的名字）",
-        11: "各遍训练段的记录 segment.json 的 low_ascension_step_share（按 segment_steps 加权）",
+        11: "各遍训练段的记录 segment.json 的 low_ascension_step_share（按 segment_steps 加权；被杀、没留下收场记录的训练段不算）",
     }
     return [{"item": item, "title": NOTE_TITLES[item], "text": texts[item], "reading": readings[item], "source": sources[item]} for item in NOTE_TITLES]
 
@@ -828,14 +974,18 @@ def build(manifest_path: Path) -> dict:
     runs = load_runs(base, labels)
     missing: list[str] = []
     final_runs = [run for run in runs if run.group == GROUP_FINAL]
+    section = exploration(runs, manifest.get("candidate_trial"))
+    check_final_method(section, final_runs)
     report = {
         "format": REPORT_FORMAT,
         "results_table": results_table(runs, missing),
-        "exploration": exploration(runs, manifest.get("candidate_trial")),
+        "exploration": section,
         "sealed_pool_points": sealed_rows(final_runs, missing),
     }
-    record = manifest.get("lockstep_record")
-    report["notes"] = notes(runs, None if record is None else base / record, missing)
+    records = manifest.get("lockstep_records") or []
+    if not isinstance(records, list):
+        raise ReportError("清单里的 lockstep_records 要是一串对拍通过记录的路径")
+    report["notes"] = notes(runs, [base / record for record in records], missing)
     if missing:
         items: dict[int, list[str]] = {}
         for entry in missing:
@@ -861,7 +1011,7 @@ def _table(header: list[str], rows: list[list[str]]) -> str:
 
 
 def _void_cell(void: dict | None) -> str:
-    return "否" if not void else f"作废：{void['reason']}"
+    return "否" if not void else _cell(f"作废：{void['reason']}")
 
 
 def markdown(report: dict) -> str:
@@ -871,8 +1021,9 @@ def markdown(report: dict) -> str:
         "本报告只作描述：读数是本项目各遍在固定种子池上的观测值，参照值是对方作者自报的数字。报告不对总体胜率下结论；"
         "名义区间只作描述，不用来放行，也不用来挑报哪一点。成绩旁的说明见末尾。",
         "## 成绩表",
-        "每遍一行，作废的遍也列。探索阶段的一遍取终点的探索池，最终那一遍取评完了的最后一段终点的封存池。"
-        "五个量依次是通关（胜率）、进第二幕、进第三幕、打到最终 Boss 的占比和平均到达层数；累计训练时间不含评测。",
+        "每遍一行，作废的遍也列。探索阶段的一遍取终点的探索池，最终那一遍取放行读数评完了的最后一段终点的封存池。"
+        "五个量依次是通关（胜率）、进第二幕、进第三幕、打到最终 Boss 的占比和平均到达层数；按网络决策算的位置是模拟步除以这一遍"
+        "实测的模拟步与网络决策数之比；累计训练时间不含评测。",
     ]
     quantity_header = ["通关", "进第二幕", "进第三幕", "打到最终 Boss", "平均到达层数"]
     rows = []
@@ -881,15 +1032,19 @@ def markdown(report: dict) -> str:
         steps = "—" if row["simulation_steps"] is None else _steps(row["simulation_steps"])
         if row["evaluated"]:
             pool = {EXPLORATION: "探索池", SEALED: "封存池"}[row["pool"]]
-            cells = [pool, steps, _hours(row["training_seconds"])]
-            for ascension in ("10", "0"):
-                cells += _quantity_cells(row["ascensions"][ascension])
+            position = "—" if row["network_decision_position"] is None else f"约 {_steps(row['network_decision_position'])}"
+            cells = [pool, steps, position, _hours(row["training_seconds"])]
+            for ascension in ASCENSIONS:
+                cells += _quantity_cells(row["ascensions"][f"ascension_{ascension}"])
         else:
-            cells = ["还没有评完的终点读数", steps, _hours(row["training_seconds"])] + ["—"] * 10
+            cells = ["还没有评完的终点读数", steps, "—", _hours(row["training_seconds"])] + ["—"] * 10
         rows.append(head + cells)
     parts.append(
         _table(
-            ["组", "第几遍", "流名", "作废", "池", "模拟步", "累计训练时间（小时）", *(f"进阶 10 {name}" for name in quantity_header), *(f"进阶 0 {name}" for name in quantity_header)],
+            [
+                "组", "第几遍", "流名", "作废", "池", "模拟步", "按网络决策算的位置", "累计训练时间（小时）",
+                *(f"进阶 10 {name}" for name in quantity_header), *(f"进阶 0 {name}" for name in quantity_header),
+            ],
             rows,
         )
     )
@@ -917,7 +1072,13 @@ def markdown(report: dict) -> str:
         for voided in section["voided_runs"]:
             reading = voided.get("primary_readings")
             detail = "" if reading is None else f"，终点探索池进阶 10 胜率 {_percent(reading['win_rate'])}、平均到达层数 {_number(reading['mean_total_floor'], places=2)}"
-            lines.append(f"- 作废的遍另列：{GROUP_NAMES[voided['group']]}第 {voided['order']} 遍（流名 {voided['stream']}），原因：{voided['void']['reason']}{detail}；不进判定")
+            lines.append(
+                f"- 作废的遍另列：{GROUP_NAMES[voided['group']]}第 {voided['order']} 遍（流名 {voided['stream']}），原因：{_one_line(voided['void']['reason'])}{detail}；不进判定"
+            )
+        reads = section["exploration_pool_reads"]
+        if reads["runs"]:
+            again = f"，其中 {reads['voided']} 遍已作废，探索池被重读过" if reads["voided"] else ""
+            lines.append(f"- 探索池被 {reads['runs']} 遍训练读过{again}")
         if section["control_line"] is not None:
             lines.append(f"- 对照组的 8% 线：{section['control_line']['statement']}")
         parts.append("\n".join(lines))
@@ -925,8 +1086,9 @@ def markdown(report: dict) -> str:
     if points:
         parts.append("## 读过封存池的点")
         parts.append(
-            "每个读过封存池的点一行：各段的放行评测、7.5 亿步那次只报告的评测、作废那一遍的各段。本项目的读数是封存池上进阶 10 的胜率；"
-            "差值是本项目减参照值；名义区间只作描述。过了放行线只说明可以跑下一段，放行线比参照值低 10 或 3 点。"
+            "每个读过封存池的点一行：各段的放行评测、7.5 亿步那次只报告的评测、作废那一遍的各段，开了评还没评完的点也列。本项目的读数是"
+            "封存池上进阶 10 的胜率；差值是本项目减参照值；名义区间只作描述。前三段过了放行线只说明可以跑下一段，放行线比参照值低 10 或 3 点；"
+            "第 4 段之后没有下一段，它的线只说明读数落在哪一侧。"
         )
         rows = []
         for row in points:
@@ -935,9 +1097,14 @@ def markdown(report: dict) -> str:
             stage = "只报告" if row["report_only"] else f"第 {row['stage']} 段"
             head = [f"第 {row['order']} 遍", _void_cell(row["void"]), stage, _steps(row["simulation_steps"]), position, f"{row['checkpoint']}（滑动平均权重）"]
             reference_cell = f"{reference['source']} {_steps(reference['decisions'])}决策处 {_percent(reference['win_rate'])}（{reference['games']:,} 局）"
-            if row["complete"]:
+            if row["sealed_complete"]:
                 release = row["release"]
-                release_cell = "—" if release is None else f"{_percent(release['line'])}，{'过了' if release['passed'] else '没过'}"
+                if release is None:
+                    release_cell = "—"
+                elif release["decides_next_stage"]:
+                    release_cell = f"{_percent(release['line'])}，{'过了' if release['passed'] else '没过'}"
+                else:
+                    release_cell = f"{_percent(release['line'])}，读数落在线的{'上' if release['passed'] else '下'}侧（第 4 段之后没有下一段）"
                 cells = [
                     f"{_percent(Fraction(row['victories'], row['runs']))}（{row['victories']:,}/{row['runs']:,}）",
                     reference_cell,
@@ -962,7 +1129,7 @@ def markdown(report: dict) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="从各遍正式训练的评测结果生成成绩报告：report.json 和 report.md")
-    parser.add_argument("--manifest", required=True, type=Path, help="清单（JSON）：runs 列各遍的输出目录，candidate_trial、lockstep_record 见评测协议")
+    parser.add_argument("--manifest", required=True, type=Path, help="清单（JSON）：runs 列各遍的输出目录，candidate_trial、lockstep_records 见评测协议")
     parser.add_argument("--out", required=True, type=Path, help="写报告的目录")
     arguments = parser.parse_args(argv)
     try:

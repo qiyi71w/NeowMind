@@ -38,9 +38,14 @@ def game(index: int, pool: str, won: bool, floor: int, *, crash: bool = False, o
 
 
 def write_point(out: Path, name: str, kind: str, steps: int, readings: dict, *, groups_done: int | None = None, drop: str | None = None,
-                crashes: int = 0, overflow: int = 0) -> None:
-    """一个评测点的组结果。readings[(池, 进阶)] = (通关局数, 没通关的局的到达层数)，没给的是 (0, 10)。通关的局排在前面。"""
+                crashes: int = 0, overflow: int = 0, session: dict | None = None, unadmitted: bool = False) -> None:
+    """一个评测点的组结果。readings[(池, 进阶)] = (通关局数, 没通关的局的到达层数)，没给的是 (0, 10)。通关的局排在前面。
+    组按评测端评的先后写：groups_done 给了时只写前这么多组。session 给了时另写一份起评测模式的记录；unadmitted 时组结果
+    里没有放行它的通过记录。"""
     results = results_directory(out, name)
+    if session is not None:
+        results.mkdir(parents=True, exist_ok=True)
+        (results / "session-0001.json").write_text(json.dumps(session), encoding="utf-8")
     written = 0
     for pool, count in evaluation_pools(kind, steps):
         for ascension in (10, 0):
@@ -56,17 +61,22 @@ def write_point(out: Path, name: str, kind: str, steps: int, readings: dict, *, 
                     runs.append(run)
                 path = group_path(results, Group(pool, ascension, index, G))
                 path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(json.dumps({
+                group = {
                     "checkpoint": name, "run_kind": kind, "simulation_steps": steps, "pool": pool, "ascension": ascension, "group": index,
                     "settings": {"group_size": G}, "session": 1, "started_at": float(written), "seconds": 1.0, "forwards": 1,
-                    "evaluation_steps": sum(run["steps"] for run in runs), "qualification": "0123abcd.json", "runs": runs,
-                }), encoding="utf-8")
+                    "evaluation_steps": sum(run["steps"] for run in runs), "runs": runs,
+                }
+                if not unadmitted:
+                    group["qualification"] = "0123abcd.json"
+                path.write_text(json.dumps(group), encoding="utf-8")
                 written += 1
 
 
-def write_run(base: Path, stream: str, kind: str, method: str, points: dict[int, dict], *, void: str | None = None, options: dict | None = None) -> str:
+def write_run(base: Path, stream: str, kind: str, method: str, points: dict[int, dict], *, void: str | None = None, options: dict | None = None,
+              host_commit: str = "c0ffee") -> str:
     """一遍训练的输出目录：说明、各评测点的组结果（options[累计模拟步] 是给 write_point 的另几项），和训练段的记录：
-    同训练程序一样，每个训练段走到下一个评测点就收场。返回相对 base 的目录名。"""
+    同训练程序一样，每个训练段走到下一个评测点就收场。网络决策数照采样端的口径：没攒满的那一批里的行已经算在
+    network_decisions 里，停下时又算进 discarded_decisions。返回相对 base 的目录名。"""
     out = base / stream
     out.mkdir()
     entries = []
@@ -80,7 +90,8 @@ def write_run(base: Path, stream: str, kind: str, method: str, points: dict[int,
         walked = steps - previous
         (segment / "segment.json").write_text(json.dumps({
             "result": "target_reached", "simulation_steps": steps, "segment_steps": walked,
-            "network_decisions": int(walked / STEPS_PER_DECISION) - 1000, "discarded_decisions": 1000, "low_ascension_step_share": 0.04,
+            "network_decisions": int(walked / STEPS_PER_DECISION), "discarded_decisions": 1000, "low_ascension_step_share": 0.04,
+            "host_build": {"directory": "host-builds/0123456789abcdef", "digest": "0123456789abcdef", "commit": host_commit, "dirty": False},
         }), encoding="utf-8")
         previous = steps
     description = {
@@ -92,21 +103,30 @@ def write_run(base: Path, stream: str, kind: str, method: str, points: dict[int,
     return stream
 
 
-def lockstep_record(base: Path) -> str:
-    (base / "lockstep.json").write_text(json.dumps({
-        "check": "lockstep", "passed": True, "source_commit": "c0ffee", "records": [{"role": "trial"}] + [{"role": "formal"}] * 4,
+def lockstep_record(base: Path, commit: str = "c0ffee", **changes) -> str:
+    record = {
+        "check": "lockstep", "passed": True, "source_commit": commit, "records": [{"role": "trial"}] + [{"role": "formal"}] * 4,
         "hard_floor": {"met": True, "conditions": []},
-        "coverage": {"unverified": {"rooms": [], "occasions": ["potion_discard"], "situations": [], "unjudged": ["选牌时取消"]}},
-    }), encoding="utf-8")
-    return "lockstep.json"
+        "coverage": {
+            "rooms": {"shop": 2, "monster": 9}, "decisions": {"shop": {"buy_card": 3}}, "situations": {"连击": 1},
+            "unverified": {"rooms": [], "occasions": ["potion_discard"], "situations": [], "unjudged": ["选牌时取消"]},
+        },
+    }
+    record.update(changes)
+    name = f"lockstep-{commit}.json"
+    (base / name).write_text(json.dumps(record), encoding="utf-8")
+    return name
 
 
-def generate(base: Path, runs: list[str], trial: str | None = None, *, lockstep: bool = True) -> tuple[int, dict | None, str | None]:
+def generate(base: Path, runs: list[str], trial: str | None = None, *, lockstep: tuple[str, ...] | None = ("c0ffee",),
+             records: list[str] | None = None) -> tuple[int, dict | None, str | None]:
     manifest = {"runs": runs}
     if trial is not None:
         manifest["candidate_trial"] = trial
-    if lockstep:
-        manifest["lockstep_record"] = lockstep_record(base)
+    if records is not None:
+        manifest["lockstep_records"] = records
+    elif lockstep:
+        manifest["lockstep_records"] = [lockstep_record(base, commit) for commit in lockstep]
     (base / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     out = base / "report"
     code = report.main(["--manifest", str(base / "manifest.json"), "--out", str(out)])
@@ -136,9 +156,9 @@ def test_the_three_example_points_get_the_prescribed_sentences_and_none_of_the_f
     assert code == 0
     rows = {row["simulation_steps"]: row for row in result["sealed_pool_points"]}
     assert list(rows) == [FIVE, FINAL_REPORT_POINT, TEN, TWENTY, THIRTY]
-    assert rows[TEN]["sentence"] == "10 亿步的读数低于参照值 2.45 点；过了放行线；名义区间跨 0，这一点和参照值未分出高低"
-    assert rows[THIRTY]["sentence"] == "30 亿步的读数高过参照值 1.4 点；过了放行线；名义区间跨 0，这一点和参照值未分出高低"
-    assert rows[TWENTY]["sentence"] == "20 亿步的读数高过参照值 3.5 点；过了放行线"
+    assert rows[TEN]["sentence"] == "这一点的读数低于参照值 2.45 点；过了放行线；名义区间跨 0，这一点和参照值未分出高低"
+    assert rows[THIRTY]["sentence"] == "这一点的读数高过参照值 1.4 点；名义区间跨 0，这一点和参照值未分出高低"
+    assert rows[TWENTY]["sentence"] == "这一点的读数高过参照值 3.5 点；过了放行线"
     for steps, (low, high) in {TEN: (-5.1, 0.2), THIRTY: (-1.2, 4.0), TWENTY: (0.9, 6.1)}.items():
         assert rows[steps]["nominal_interval_points"] == pytest.approx([low, high], abs=0.06)
     assert rows[TEN]["difference_points"] == pytest.approx(-2.45)
@@ -158,8 +178,10 @@ def test_the_three_example_points_get_the_prescribed_sentences_and_none_of_the_f
     assert "这一遍：走完了第 4 段（30 亿）" in rows[TEN]["history"]
     for word in FORBIDDEN:
         assert word not in text
-    assert "10 亿步的读数低于参照值 2.45 点；过了放行线；名义区间跨 0，这一点和参照值未分出高低" in text
+    assert "**第 1 遍第 2 段（10 亿）**：这一点的读数低于参照值 2.45 点；过了放行线；名义区间跨 0，这一点和参照值未分出高低" in text
     assert "实测的模拟步与网络决策数之比 2.5" in text
+    # 第 4 段之后没有下一段：它的线只说明读数落在哪一侧。
+    assert "| 58.6%，读数落在线的上侧（第 4 段之后没有下一段） |" in text
 
 
 def test_a_voided_final_run_keeps_its_rows_and_the_restart_reports_the_history(tmp_path):
@@ -172,7 +194,7 @@ def test_a_voided_final_run_keeps_its_rows_and_the_restart_reports_the_history(t
     assert rows == [("final-1", FIVE), ("final-1", FINAL_REPORT_POINT), ("final-1", TEN), ("final-2", FIVE)]
     failed = result["sealed_pool_points"][2]
     assert failed["void"]["reason"] == "评测端的打分头读错了一列"
-    assert failed["sentence"] == "10 亿步的读数低于参照值 9.45 点；没过放行线"
+    assert failed["sentence"] == "这一点的读数低于参照值 9.45 点；没过放行线"
     restart = result["sealed_pool_points"][3]
     assert restart["order"] == 2
     assert restart["history"] == [
@@ -205,13 +227,13 @@ def test_the_results_table_has_a_row_per_run_with_both_ascensions_steps_and_wall
     first, second = result["results_table"]
     assert (first["group"], first["order"], first["void"]["reason"]) == ("control", 1, "数据损坏，没法续训")
     assert (second["simulation_steps"], second["training_seconds"], second["pool"]) == (EXPLORATION_END, EXPLORATION_END / 5000, EXPLORATION)
-    assert second["ascensions"]["10"] == {
+    assert second["ascensions"]["ascension_10"] == {
         "runs": 2000, "victories": 200, "win_rate": 0.1, "second_act_share": 0.1, "third_act_share": 0.1, "final_boss_share": 0.1,
         "mean_total_floor": (200 * 48 + 1800 * 10) / 2000, "host_crashes": 0, "step_limit_runs": 0,
     }
-    assert second["ascensions"]["0"]["victories"] == 0
+    assert second["ascensions"]["ascension_0"]["victories"] == 0
     assert second["network_decision_position"] == 172_000_000
-    assert "| 对照组 | 第 1 遍 | control-1 | 作废：数据损坏，没法续训 | 探索池 | 4.3 亿 | 23.9 |" in text
+    assert "| 对照组 | 第 1 遍 | control-1 | 作废：数据损坏，没法续训 | 探索池 | 4.3 亿 | 约 1.72 亿 | 23.9 |" in text
 
 
 @pytest.mark.parametrize(
@@ -238,8 +260,11 @@ def test_the_judgment_needs_all_three_strictly_above_or_below(tmp_path, control,
     # 两组平均的差和它的区间另报：单位是点。
     expected = (sum(candidate) - sum(control)) / 3 / 2000 * 100
     assert judged["mean_difference"] == pytest.approx(expected)
-    low, high = judged["mean_difference_interval"]
-    assert low < expected < high
+    # 合并方差的 t 区间，自由度 4。
+    ours, theirs = [value / 20 for value in candidate], [value / 20 for value in control]
+    squares = sum((x - sum(ours) / 3) ** 2 for x in ours) + sum((x - sum(theirs) / 3) ** 2 for x in theirs)
+    half = 2.7764451051977987 * (squares / 4 * (2 / 3)) ** 0.5
+    assert judged["mean_difference_interval"] == pytest.approx([expected - half, expected + half])
     assert "只作说明，不参与判定" in text
 
 
@@ -341,8 +366,13 @@ def test_every_note_carries_its_reading_and_source(tmp_path):
     assert "最终那一遍第 1 遍（到 5 亿）2.5" in notes[2]["reading"]
     assert notes[4]["reading"] == "checkpoint-000001-evaluation.pt"
     # 封存池两个进阶各 4,000 局加开发池两个进阶各 500 局；每个进阶的最后 2 局是宿主崩溃，第 2 局有 3 帧溢出。
-    assert notes[6]["reading"] == "报告用到的评测局里遇到 Crystal Sphere 4 次"
-    assert notes[7]["reading"].startswith("报告用到的评测局共 9,000 局：实体记录或候选动作溢出的帧 12 帧（在 4 局里），宿主崩溃 8 局，触到单局步数上限 0 局")
+    assert notes[6]["reading"] == "报告用到的评测局里遇到 Crystal Sphere 4 次；宿主崩溃的 8 局没有结局消息，不计在内"
+    assert notes[7]["reading"] == (
+        "报告用到的评测局共 9,000 局：宿主崩溃 8 局，触到单局步数上限 0 局，都计为输；"
+        "其余 8,992 局里实体记录或候选动作溢出的帧 12 帧（在 4 局里）；宿主崩溃的局没有结局消息，溢出帧数不计它"
+    )
+    assert "比到的房间：monster 9、shop 2" in notes[8]["reading"]
+    assert "比到的决策：shop 的 buy_card 3" in notes[8]["reading"]
     assert "没比到的场合 potion_discard" in notes[8]["reading"]
     assert notes[9]["reading"] == "作废 0 遍"
     assert notes[10]["reading"] == "放行这些评测的通过记录：0123abcd.json"
@@ -357,7 +387,7 @@ def test_every_note_carries_its_reading_and_source(tmp_path):
 def test_a_note_without_its_reading_fails_the_report_and_names_the_item(tmp_path, capsys, missing, item):
     options = {} if missing == "lockstep" else {FIVE: {"drop": missing}}
     run = write_run(tmp_path, "final-1", "final", "control", {FIVE: sealed(1200)}, options=options)
-    code, result, _ = generate(tmp_path, [run], lockstep=missing != "lockstep")
+    code, result, _ = generate(tmp_path, [run], lockstep=None if missing == "lockstep" else ("c0ffee",))
     assert (code, result) == (1, None)
     assert item in capsys.readouterr().err
     assert not (tmp_path / "report").exists()
@@ -372,3 +402,139 @@ def test_a_note_without_its_reading_from_the_training_segments_fails_the_report(
     code, _, _ = generate(tmp_path, [run])
     assert code == 1
     assert "第 2 项（横轴口径）" in capsys.readouterr().err
+
+
+def test_each_network_decision_counts_once_and_segments_that_ended_badly_but_recorded_their_counts_count(tmp_path):
+    run = write_run(tmp_path, "final-1", "final", "control", {FIVE: sealed(1200)})
+    # 第 1 段出错收场，记下了它走的步和网络决策；第 2 段被杀，没有收场的记录；第 3 段正常走到 5 亿。
+    records = [
+        {"result": "error", "simulation_steps": 100_000_000, "segment_steps": 100_000_000, "network_decisions": 50_000_000, "discarded_decisions": 700,
+         "low_ascension_step_share": 0.1},
+        {"result": None, "simulation_steps": None},
+        {"result": "target_reached", "simulation_steps": FIVE, "segment_steps": 400_000_000, "network_decisions": 160_000_000,
+         "discarded_decisions": 900, "low_ascension_step_share": 0.05},
+    ]
+    for number, record in enumerate(records, start=1):
+        directory = tmp_path / run / f"segment-{number:04d}"
+        directory.mkdir(exist_ok=True)
+        build = {"host_build": {"commit": "c0ffee"}} if record["result"] else {}
+        (directory / "segment.json").write_text(json.dumps(record | build), encoding="utf-8")
+    code, result, _ = generate(tmp_path, [run])
+    assert code == 0
+    row = result["sealed_pool_points"][0]
+    assert row["steps_per_network_decision"] == pytest.approx(500_000_000 / 210_000_000)
+    assert row["network_decision_position"] == 210_000_000
+    notes = {note["item"]: note for note in result["notes"]}
+    assert notes[11]["reading"] == "进阶 0 的局占的模拟步：最终那一遍第 1 遍 6.0%"
+
+
+def test_a_sealed_reading_that_is_complete_is_reported_while_other_groups_of_the_point_are_owed(tmp_path):
+    # 封存池两个进阶的 16 组和开发池进阶 10 那一组都评完了，只欠开发池进阶 0 那一组。
+    run = write_run(tmp_path, "final-1", "final", "control", {FIVE: sealed(1200)}, options={FIVE: {"groups_done": 17}})
+    code, result, text = generate(tmp_path, [run])
+    assert code == 0
+    row = result["sealed_pool_points"][0]
+    assert (row["complete"], row["sealed_complete"], row["victories"], row["release"]["passed"]) == (False, True, 1200, True)
+    assert row["sentence"].startswith("这一点的读数高过参照值 2.2 点；过了放行线")
+    assert result["results_table"][0]["evaluated"] is True
+
+
+def test_the_8_percent_line_uses_a_development_reading_even_when_other_groups_are_owed(tmp_path):
+    runs = [exploration_run(tmp_path, "control-1", "control", 200, development=50)]
+    # 第 2 遍的探索池和开发池进阶 10 都评完了，只欠开发池进阶 0 那一组（共 10 组，先探索池 8 组，再开发池两组）。
+    runs.append(write_run(tmp_path, "control-2", "exploration", "control", {EXPLORATION_END: explored(200, development=20)},
+                          options={EXPLORATION_END: {"groups_done": 9}}))
+    code, result, _ = generate(tmp_path, runs, report.TRIAL_ALTERNATIVE_FAILED)
+    assert code == 0
+    line = result["exploration"]["control_line"]
+    assert (line["runs"], line["mean"], line["stop_to_look_for_defects"]) == (2, pytest.approx(0.07), True)
+
+
+@pytest.mark.parametrize(("result", "listed"), [(None, True), ("stopped", True), ("evaluation_refused", False)])
+def test_a_sealed_pool_evaluation_that_started_but_finished_no_group_still_gets_a_row(tmp_path, result, listed):
+    session = {"result": result, "settings": {"group_size": G}}
+    run = write_run(tmp_path, "final-1", "final", "control", {FIVE: sealed(1200), FINAL_REPORT_POINT: sealed(2400)},
+                    options={FINAL_REPORT_POINT: {"groups_done": 0, "session": session}})
+    code, report_json, _ = generate(tmp_path, [run])
+    assert code == 0
+    rows = [(row["simulation_steps"], row["groups_done"], row["groups"]) for row in report_json["sealed_pool_points"]]
+    assert rows == [(FIVE, 18, 18)] + ([(FINAL_REPORT_POINT, 0, 18)] if listed else [])
+
+
+def test_the_count_of_runs_that_read_the_sealed_pool_skips_a_voided_run_that_never_read_it(tmp_path):
+    first = write_run(tmp_path, "final-1", "final", "control", {50_000_000: {}}, void="数据损坏，没法续训")
+    second = write_run(tmp_path, "final-2", "final", "control", {FIVE: sealed(1200)})
+    code, result, _ = generate(tmp_path, [first, second])
+    assert code == 0
+    assert result["sealed_pool_points"][0]["history"][-1] == "封存池到这一点为止被 1 遍训练读过"
+
+
+def test_a_restarted_exploration_phase_says_the_exploration_pool_was_read_again(tmp_path):
+    runs = [exploration_run(tmp_path, "control-1", "control", 200, void="两组共用的代码有缺陷")]
+    runs.append(write_run(tmp_path, "candidate-1", "exploration", "preferred", {50_000_000: {}}, void="两组共用的代码有缺陷"))
+    runs.append(exploration_run(tmp_path, "control-2", "control", 210))
+    code, result, text = generate(tmp_path, runs, report.TRIAL_PREFERRED)
+    assert code == 0
+    assert result["exploration"]["exploration_pool_reads"] == {"runs": 2, "voided": 1}
+    assert "探索池被 2 遍训练读过，其中 1 遍已作废，探索池被重读过" in text
+
+
+@pytest.mark.parametrize(
+    ("case", "item"),
+    [
+        ("unadmitted", "第 10 项（可复现的范围）"),
+        ("empty-void", "第 9 项（作废的遍）"),
+        ("no-commit", "第 8 项（实机对拍的覆盖面）"),
+        ("no-floor", "第 8 项（实机对拍的覆盖面）"),
+        ("other-host", "第 8 项（实机对拍的覆盖面）"),
+    ],
+)
+def test_a_reading_missing_at_one_point_or_record_is_not_covered_by_another(tmp_path, capsys, case, item):
+    first = write_run(tmp_path, "final-1", "final", "control", {FIVE: sealed(1000)}, void="" if case == "empty-void" else "缺陷")
+    second = write_run(tmp_path, "final-2", "final", "control", {FIVE: sealed(1200)}, options={FIVE: {"unadmitted": case == "unadmitted"}},
+                       host_commit="beef" if case == "other-host" else "c0ffee")
+    records = [lockstep_record(tmp_path)]
+    if case == "no-commit":
+        records = [lockstep_record(tmp_path, source_commit=None)]
+    if case == "no-floor":
+        records = [lockstep_record(tmp_path, hard_floor={"conditions": []})]
+    code, result, _ = generate(tmp_path, [first, second], records=records)
+    assert (code, result) == (1, None)
+    assert item in capsys.readouterr().err
+
+
+def test_runs_built_from_two_host_commits_each_need_their_own_lockstep_record(tmp_path):
+    first = write_run(tmp_path, "final-1", "final", "control", {FIVE: sealed(1000)}, void="宿主的缺陷，修好后重来")
+    second = write_run(tmp_path, "final-2", "final", "control", {FIVE: sealed(1200)}, host_commit="beef")
+    code, result, _ = generate(tmp_path, [first, second], lockstep=("c0ffee", "beef"))
+    assert code == 0
+    reading = {note["item"]: note for note in result["notes"]}[8]["reading"]
+    assert "宿主 commit c0ffee（最终那一遍第 1 遍）" in reading and "宿主 commit beef（最终那一遍第 2 遍）" in reading
+
+
+def test_a_group_result_without_its_fields_fails_the_report_with_its_file(tmp_path, capsys):
+    run = write_run(tmp_path, "final-1", "final", "control", {FIVE: sealed(1200)}, options={FIVE: {"drop": "end_reason"}})
+    code, _, _ = generate(tmp_path, [run])
+    assert code == 1
+    assert "sealed-a10-g0000.json" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(("verdict_wins", "method"), [(300, "control"), (100, "preferred")], ids=["effective-but-control", "worse-but-candidate"])
+def test_a_final_run_whose_method_does_not_follow_the_judgment_is_refused(tmp_path, capsys, verdict_wins, method):
+    runs = []
+    for index in range(1, 4):
+        runs.append(exploration_run(tmp_path, f"control-{index}", "control", 200))
+        runs.append(exploration_run(tmp_path, f"candidate-{index}", "preferred", verdict_wins))
+    runs.append(write_run(tmp_path, "final-1", "final", method, {FIVE: sealed(1200)}))
+    code, result, _ = generate(tmp_path, runs, report.TRIAL_PREFERRED)
+    assert (code, result) == (1, None)
+    assert "最终那一遍" in capsys.readouterr().err
+
+
+def test_a_void_reason_with_a_bar_or_a_line_break_stays_in_its_cell(tmp_path):
+    run = write_run(tmp_path, "final-1", "final", "control", {FIVE: sealed(1200)}, void="打分头 | 读错了\n一列")
+    code, _, text = generate(tmp_path, [run])
+    assert code == 0
+    row = next(line for line in text.splitlines() if line.startswith("| 最终那一遍 | 第 1 遍 |"))
+    assert "作废：打分头 \\| 读错了 一列" in row
+    assert row.replace("\\|", "").count("|") == 19
