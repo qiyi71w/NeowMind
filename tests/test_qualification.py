@@ -7,7 +7,9 @@ CPU 上：只对进程和文件这一层算证据，G4 上的显卡和固定版�
 import base64
 import hashlib
 import json
+import os
 import shutil
+import stat
 import subprocess
 import sys
 import threading
@@ -444,6 +446,19 @@ def test_two_publications_of_one_key_at_once_leave_one_complete_record_that_does
     assert outcome == {"slow": "exists"}
     assert json.loads(first_seen) == {"digest": "fast"}
     assert files(tmp_path) == {current.record_path(key).name: first_seen}
+
+
+def test_a_published_record_follows_the_operators_umask(tmp_path):
+    current = Round("checkpoint", "seeds", tmp_path)
+    key = {"group_size": GROUP}
+    previous = os.umask(0o077)
+    try:
+        path = publish(current, key, {"digest": "only mine"})
+    finally:
+        os.umask(previous)
+
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert files(tmp_path) == {path.name: path.read_bytes()} and json.loads(path.read_bytes()) == {"digest": "only mine"}
 
 
 def test_a_game_that_replays_differently_in_a_new_process_fails_the_qualification(qualified, tmp_path):

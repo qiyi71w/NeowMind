@@ -537,12 +537,14 @@ def test_formal_training_keeps_to_the_qualification_checkpoint_it_started_with(t
     assert not (out / "segment-0002").exists()
 
 
-def test_formal_training_that_lost_its_qualification_round_does_not_go_on(tmp_path, fake_host, qualified):
+def test_formal_training_that_lost_its_qualification_round_does_not_go_on(tmp_path, fake_host, qualified, monkeypatch):
+    monkeypatch.delenv("COLAB_RELEASE_TAG", raising=False)
     out = tmp_path / "out"
     formal = ("--run-kind", "exploration", *qualified.arguments())
     assert run(fake_host, out, 1_500, *formal, game=qualified.game).returncode == 0
-    # 像是从备份恢复时没放回这一份：续训不能把这次给的资格当成第一次记下。
+    # 像是从备份恢复时没放回这一份，新会话又换了镜像、新钥匙还没有通过记录：报的仍是丢了这份文件，不是没有通过记录。
     (out / "qualification-round.json").unlink()
+    monkeypatch.setenv("COLAB_RELEASE_TAG", "release-colab_next")
 
     done = run(fake_host, out, 2_500, *formal, game=qualified.game)
 
