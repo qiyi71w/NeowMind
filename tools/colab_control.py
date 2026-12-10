@@ -925,8 +925,8 @@ class Controller:
 
         - 旧格式（账本不记目标）：账本记为已传、按轮换规则此刻仍应在 Drive 上的文件，逐个核对在这个目标上、大小一样，
           都在才补写目标；已经按规则轮换删掉的续训检查点不核对。
-        - 账本记的是别的目标（配置里的 drive 换了）：在那里传过的不算在这里。服务器上还在的（宿主构建的包）改记为待传，
-          传到这里；已经从服务器上删了的补不到这里，停下。"""
+        - 账本记的是别的目标（配置里的 drive 换了）：在那里传过的不算在这里。服务器上还在的（宿主构建的包，以及训练目录
+          镜像里还留着同一版的单个文件）改记为待传，传到这里；服务器上一份都没有的补不到这里，停下。"""
         target = self.config.drive_run
         with self.transfers_lock:
             transfers = self._transfers()
@@ -949,19 +949,31 @@ class Controller:
             log(f"旧格式的上传账本核对过了：此刻应在 Drive 上的 {len(expected)} 个文件都在 {target} 上，补写了目标")
             return None
 
-        def on_server(relative: str) -> bool:
-            return self._landed(relative, expected[relative]) or (relative in pulled and self._landed(relative, pulled[relative]))
+        def on_server(relative: str) -> Path | None:
+            """服务器上这个文件和传过的那一版一样的一份：存档的暂存，或者训练目录的镜像。"""
+            for base in (self.config.stage, self.config.mirror):
+                for signature in (expected[relative], pulled.get(relative)):
+                    if signature is not None and self._landed(relative, signature, base):
+                        return base
+            return None
 
-        gone = sorted(relative for relative in expected if not on_server(relative))
+        found = {relative: on_server(relative) for relative in expected}
+        gone = sorted(relative for relative, base in found.items() if base is None)
         if gone:
             return (
                 f"drive 从 {bound} 换成了 {target}：传到 {bound} 的 {len(gone)} 个文件服务器上已经删了，补不到新目标"
                 f"（{'、'.join(gone[:3])}）：改回原来的目标再 resume，或者换个流名"
             )
+        for relative, base in found.items():
+            if base != self.config.stage:
+                staged = self.config.stage / relative
+                staged.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(base / relative, staged)
         with self.transfers_lock:
             transfers = self._transfers()
-            for relative, signature in expected.items():
-                transfers["pulled"].setdefault(relative, signature)
+            for relative in expected:
+                status = (self.config.stage / relative).stat()
+                transfers["pulled"][relative] = f"{status.st_size} {status.st_mtime_ns}"
             transfers["uploaded"] = {}
             transfers["drive"] = target
             self._save_transfers(transfers)
@@ -1699,11 +1711,11 @@ class Controller:
             waiting = [relative for relative in self._transfers()["pulled"] if (config.stage / relative).is_file()]
         self._check_backlog(sum((config.stage / relative).stat().st_size for relative in waiting))
 
-    def _landed(self, relative: str, signature: str) -> bool:
-        """服务器上这个文件就是列表里那一版：大小和修改时刻（到纳秒，rsync 保留）都一样。"""
+    def _landed(self, relative: str, signature: str, base: Path | None = None) -> bool:
+        """服务器上（base 下，默认存档的暂存）这个文件就是列表里那一版：大小和修改时刻（到纳秒，rsync 保留）都一样。"""
         size, mtime = (int(part) for part in signature.split())
         try:
-            status = (self.config.stage / relative).lstat()
+            status = ((base or self.config.stage) / relative).lstat()
         except OSError:
             return False
         return stat.S_ISREG(status.st_mode) and status.st_size == size and status.st_mtime_ns == mtime

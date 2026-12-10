@@ -1782,7 +1782,8 @@ def test_an_old_state_whose_uploaded_files_are_missing_from_the_target_halts_wit
     assert (config.run_directory / "drive-owned").read_text() == ""
 
 
-def test_switching_to_an_empty_target_with_files_that_exist_only_on_the_old_one_halts_without_writing(world, tmp_path):
+def test_switching_to_an_empty_target_with_files_no_server_copy_matches_halts_without_writing(world, tmp_path):
+    # 传到 A 的那一版服务器上一份都没有了：暂存传完就删了，镜像里那份是另一版（修改时刻不同）。
     a = world.config()
     record = first_segment(a, a.mirror)
     first_segment(a, a.stage)
@@ -1822,6 +1823,27 @@ def test_switching_to_an_empty_target_when_the_server_still_has_every_uploaded_f
 
     assert (b_root / "runs" / b.stream / "host-builds" / "0123.tar.zst").read_text() == "build"
     assert controller._transfers()["drive"] == b.drive_run
+
+
+def test_switching_to_an_empty_target_uploads_a_file_whose_uploaded_version_is_only_in_the_mirror(world, tmp_path):
+    a = world.config()
+    first_segment(a, a.mirror)
+    staged = a.stage / "segment-0001" / "segment.json"
+    staged.parent.mkdir(parents=True)
+    shutil.copy2(a.mirror / "segment-0001" / "segment.json", staged)
+    status = staged.stat()
+    first = colab_control.Controller(a)
+    first._save_transfers({"pulled": {"segment-0001/segment.json": f"{status.st_size} {status.st_mtime_ns}"}, "uploaded": {}})
+    # 传到 A 之后暂存里的删了，同一版只剩训练目录的镜像里那份。
+    assert first.upload() is True and not staged.exists()
+    b_root = tmp_path / "drive-b"
+    b = world.config(drive=str(b_root))
+    controller = colab_control.Controller(b)
+
+    assert controller.upload() is True
+
+    assert (b_root / "runs" / b.stream / "segment-0001" / "segment.json").read_bytes() == (a.mirror / "segment-0001" / "segment.json").read_bytes()
+    assert controller._transfers()["drive"] == b.drive_run and controller.drive_conflict is None
 
 
 @pytest.mark.parametrize("b_after_start", [0.8, 2.0], ids=["same-second", "later"])
