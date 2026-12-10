@@ -29,6 +29,7 @@ import time
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
+from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
 
@@ -811,8 +812,17 @@ class Controller:
             log(message)
             self.notifier.halt(message)
             return 0
+        if state.get("finishing"):
+            # 上一次走完了、却停在最终索引的核对上：作者处理完 resume 之后只重新核对，不再起训练（训练程序会拒绝已到目标
+            # 的启动）。
+            self.config.stage.mkdir(parents=True, exist_ok=True)
+            problem = self._finish_upload()
+            if problem:
+                return self._halt(problem, upload=False)
+            if self._complete(state["finishing"]["detail"], state["finishing"]["target_steps"]):
+                return 0
         if state["completed"]:
-            finished = self._completed_target(state["completed"])
+            finished = self._finished_target(state["completed"])
             if self.config.target_steps <= finished:
                 log(f"这一遍已经走完：{state['completed']['detail']}")
                 return 0
@@ -839,12 +849,26 @@ class Controller:
             self.upload_now.set()
             uploader.join()
 
-    def _completed_target(self, completed: dict) -> int:
-        """走完时的目标。旧的完成记录不记目标：按镜像里检查点已经走到的步数算；一份检查点都没有（信号检查、预查走完了，
-        不写检查点）时当作目标没变。"""
-        if completed.get("target_steps") is not None:
-            return completed["target_steps"]
+    def _finished_target(self, record: dict) -> int:
+        """走完时（完成记录）或者收场时（会话的 ending）的目标。旧格式不记目标：按镜像里检查点已经走到的步数算；一份
+        检查点都没有（信号检查、预查走完了，不写检查点）时当作目标没变。"""
+        if record.get("target_steps") is not None:
+            return record["target_steps"]
         return reached_steps(self.config.mirror) or self.config.target_steps
+
+    def _complete(self, detail: str, target: int) -> bool:
+        """最终索引核对过了：记下走完（连同走完时的目标）。配置里的目标比 target 大时不记走完，返回 False，接着训。"""
+        state = self.state.data
+        state["finishing"] = None
+        if self.config.target_steps > target:
+            log(f"走完的是目标 {target}，配置里的目标已经调高到 {self.config.target_steps}：从镜像接着训")
+            state["completed"] = None
+            self.state.save()
+            return False
+        state["completed"] = {"at": time.time(), "detail": detail, "target_steps": target}
+        self.state.save()
+        self.notifier.halt(f"这一遍走完了：{detail}")
+        return True
 
     def _drive_owned(self) -> bool:
         """这一遍能不能往 Drive 上的 runs/<流名>/ 写：写 Drive、删 Drive 的每条路都先过这一关。
@@ -860,7 +884,8 @@ class Controller:
         target = self.config.drive_run
         with self.transfers_lock:
             transfers = self._transfers()
-        if self._owned_target() == target and (transfers.get("drive") == target or not transfers["uploaded"]):
+        bound = transfers.get("drive")
+        if self._owned_target() == target and (bound == target or (bound is None and not transfers["uploaded"])):
             self.drive_owner_checked = True
             return True
         try:
@@ -1028,21 +1053,23 @@ class Controller:
             self.state.save()
         if session.get("ending") is None:
             outcome, detail = self.drive_session(session, adopted)
-            session["ending"] = {"outcome": outcome, "detail": detail}
+            # 收场时的目标跟着 ending 记下：停会话没确认、作者之后改了目标再恢复，走完的仍是那时的目标。
+            session["ending"] = {"outcome": outcome, "detail": detail, "target_steps": self.config.target_steps}
             self.state.save()
-        outcome, detail = session["ending"]["outcome"], session["ending"]["detail"]
+        ending = session["ending"]
+        outcome, detail = ending["outcome"], ending["detail"]
         if not self._release(session["name"]):
             return self._halt(f"会话 {session['name']} 没停掉，还在计费：去 Colab 停掉它再 resume")
         self._record_end(session, outcome, detail)
         if outcome == "complete":
+            # 先记下"走完了、等最终索引核对"：核对停下之后作者 resume，只重新核对（见 _run_locked）。
+            target = self._finished_target(ending)
+            self.state.data["finishing"] = {"detail": detail, "target_steps": target}
+            self.state.save()
             problem = self._finish_upload()
             if problem:
                 return self._halt(problem, upload=False)
-            # 记下走完时的目标：同一个流名之后调高目标时从镜像接着训（见 _run_locked）。
-            self.state.data["completed"] = {"at": time.time(), "detail": detail, "target_steps": self.config.target_steps}
-            self.state.save()
-            self.notifier.halt(f"这一遍走完了：{detail}")
-            return 0
+            return 0 if self._complete(detail, target) else None
         if outcome == "halt":
             return self._halt(detail)
         if outcome == "lost":
@@ -1061,8 +1088,10 @@ class Controller:
 
     def _finish_upload(self) -> str | None:
         """走完时：拉来的都传到 Drive，再核对 Drive 上的最终索引（archive.json）和镜像里的一样；不一样就从镜像补传一次
-        （照样先过目标绑定判定）再核对。返回停下的原因：Drive 上的目录不能写，或者补传之后最终索引还是不齐。"""
+        （照样先过目标绑定判定）再核对。返回停下的原因：Drive 上的目录不能写，镜像里没有最终索引，或者补传之后最终索引
+        还是不齐。"""
         repaired = False
+        ours = self.config.mirror / "archive.json"
         while True:
             while not self.upload():
                 if self.drive_conflict:
@@ -1076,22 +1105,26 @@ class Controller:
                 continue
             if complete:
                 return None
+            if not ours.is_file():
+                return (
+                    f"存档不完整：镜像里没有最终索引 {ours}（训练程序收场时没把归档做完），Drive 上的存档没法核对；"
+                    f"把最终索引补到 Drive 上的 {self.config.drive_run}/archive.json、镜像里放一份同样的，再 resume：控制端只重新核对，不再起训练"
+                )
             if repaired:
                 return (
                     f"存档不完整：Drive 上 {self.config.drive_run}/archive.json（最终索引）和服务器上镜像里的不一样，从镜像补传了"
-                    f"一次还是不齐；把 {self.config.mirror / 'archive.json'} 传上去核对过再 resume"
+                    f"一次还是不齐；查明原因、把 {ours} 传到那里之后 resume：控制端只重新核对，不再起训练"
                 )
             log("Drive 上的最终索引 archive.json 和镜像里的不一样，从镜像补传一次")
             self._stage_final_index()
             repaired = True
 
     def _final_index_on_drive(self) -> bool:
-        """Drive 上的 archive.json 和镜像里的那份内容一样。镜像里没有（训练程序没归档过）时没什么要核对的。读不了 Drive
-        抛 RemoteError。"""
+        """Drive 上的 archive.json 和镜像里的那份内容一样。镜像里没有时核对不了，算不一样。读不了 Drive 抛 RemoteError。"""
         try:
             ours = (self.config.mirror / "archive.json").read_text(encoding="utf-8")
         except FileNotFoundError:
-            return True
+            return False
         theirs = self.drive.read("archive.json")
         try:
             return theirs is not None and json.loads(theirs) == json.loads(ours)
@@ -1466,20 +1499,20 @@ class Controller:
             connection.rsync(f"{builds}", connection.remote(f"{config.remote_archive}/"))
 
     def _drop_groups_without_records(self) -> None:
-        """逐组核对镜像（和 dropped/）里的评测结果：一组评完时评测端写下的每局文件（见 run_files），都要能按训练目录的
-        归档索引（archive.json 的 packed 里每个包记的文件名）在已经拉到服务器或传到 Drive 的包里找到。找不到的组（会话在
-        归档之前没了，那些文件只在运行时上）删掉组的结果，下一会话按欠着的组重评；同一个评测点的汇总一起作废。镜像和
-        dropped/ 里的都删，放回时不会带回去。"""
+        """逐组核对镜像（和 dropped/）里的评测结果：一组评完时评测端写下的每局文件（见 run_files），都要能在这一组的结果
+        写下之后打的、已经拉到服务器或传到 Drive 的包里找到（见 _archive_evidence）。同一组重评时文件名不变，之前那次评测
+        打的包里的同名文件是上一次的，不算。找不到的组（会话在归档之前没了，那些文件只在运行时上）删掉组的结果，下一会话
+        按欠着的组重评；同一个评测点的汇总一起作废。镜像和 dropped/ 里的都删，放回时不会带回去。"""
         config = self.config
         bases = (config.mirror, config.dropped)
         groups = sorted({path.relative_to(base).as_posix() for base in bases for path in base.glob(EVALUATION_GROUPS)})
         if not groups:
             return
-        archived = self._archived_run_files()
+        files, directories = self._archive_evidence()
         dropped: dict[str, list[str]] = {}
         for relative in groups:
             point = relative.rsplit("/", 2)[0]
-            if all(self._group_archived(base / relative, point, archived) for base in bases if (base / relative).is_file()):
+            if all(self._group_archived(base / relative, point, files, directories) for base in bases if (base / relative).is_file()):
                 continue
             for base in bases:
                 (base / relative).unlink(missing_ok=True)
@@ -1489,37 +1522,56 @@ class Controller:
                 (base / point / EVALUATION_SUMMARY).unlink(missing_ok=True)
             log(f"{point} 的组 {'、'.join(names)} 的每局文件没进存档，删掉组的结果和这个评测点的汇总，下一会话重评")
 
-    def _archived_run_files(self) -> set[str]:
-        """按归档索引，已经拉到服务器或传到 Drive 的包里的评测每局文件（相对训练目录）。这里只看文件在不在存档里，不写
-        Drive：传到哪个目标都算，目标对不对由 _drive_owned 管。训练程序早于"包里记文件名"时写下的索引条目只能按目录看：
-        这个目录打过的包都拉到或传过了，就把整个目录（相对训练目录）算进去；不然训练用的 commit 比控制端旧时，每个会话都会
-        把评过的组全删掉重评。"""
+    def _archive_evidence(self) -> tuple[dict[str, float], dict[str, float]]:
+        """按训练目录的归档索引，评测的每局文件进了哪些已经拉到服务器或传到 Drive 的包。这里只看文件在不在存档里，不写
+        Drive：传到哪个目标都算，目标对不对由 _drive_owned 管。
+
+        - files：每局文件（相对训练目录）→ 装着它的这些包里最晚的打包时刻。包里记了文件名和打包时刻（members）时用。
+        - directories：训练程序早于"包里记文件名"时打的目录（整个目录的索引条目都没有 members）→ 最近一次归档成功的
+          开始时刻（秒）。每次归档都把目录里当时有的文件打进包，这个目录打过的包又都拉到或传过了，那时已经写下的每局
+          文件就都在存档里。"""
         try:
-            packed = json.loads((self.config.mirror / "archive.json").read_text(encoding="utf-8")).get("packed", {})
+            index = json.loads((self.config.mirror / "archive.json").read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            packed = {}
+            index = {}
+        last = index.get("last_archive") or {}
+        try:
+            archived_at = datetime.fromisoformat(last["at"]).timestamp() if last.get("archived") else None
+        except (KeyError, TypeError, ValueError):
+            archived_at = None
         with self.transfers_lock:
             transfers = self._transfers()
         landed = transfers["pulled"].keys() | transfers["uploaded"].keys()
-        archived: set[str] = set()
-        for directory, entry in packed.items():
+        files: dict[str, float] = {}
+        directories: dict[str, float] = {}
+        for directory, entry in (index.get("packed") or {}).items():
             if not directory.startswith("evaluations/"):
                 continue
             members = entry.get("members")
             if members is None:
-                if set(entry.get("tars") or [entry.get("tar")]) <= landed:
-                    archived.add(directory)
-            else:
-                archived.update(f"{directory}/{name}" for tar, names in members.items() if tar in landed for name in names)
-        return archived
+                if archived_at is not None and set(entry.get("tars") or [entry.get("tar")]) <= landed:
+                    directories[directory] = archived_at
+                continue
+            for tar, member in members.items():
+                if tar in landed:
+                    for name in member["files"]:
+                        key = f"{directory}/{name}"
+                        files[key] = max(files.get(key, member["packed_at"]), member["packed_at"])
+        return files, directories
 
     @staticmethod
-    def _group_archived(path: Path, point: str, archived: set[str]) -> bool:
+    def _group_archived(path: Path, point: str, files: dict[str, float], directories: dict[str, float]) -> bool:
+        """这一组的结果（path）写下之后，它的每局文件都打进了已经拉到或传过的包。旧格式的目录只记到秒：组的结果写在归档
+        开始的那一秒里也算。"""
         try:
-            files = run_files(json.loads(path.read_text(encoding="utf-8")))
+            written = path.stat().st_mtime
+            names = run_files(json.loads(path.read_text(encoding="utf-8")))
         except (OSError, ValueError, KeyError, TypeError):
             return False
-        return all(f"{point}/{name}" in archived or f"{point}/{name.split('/')[0]}" in archived for name in files)
+        return all(
+            files.get(f"{point}/{name}", -1.0) >= written or directories.get(f"{point}/{name.split('/')[0]}", -1.0) >= int(written)
+            for name in names
+        )
 
     def launch(self, connection: Connection, session: dict) -> None:
         config = self.config

@@ -129,12 +129,14 @@ def test_a_second_batch_of_evaluation_games_of_the_same_size_is_archived_before_
     archive_run(out, Storage(archive=archive))
 
     assert {"records/c.json", "records/d.json"} <= packed_names(archive / "runs" / "s" / "evaluations" / "point-1")
-    # 归档索引记着评测的每个包里有哪些文件：Colab 控制端换会话时按它逐组核对。
+    # 归档索引记着评测的每个包里有哪些文件、什么时候打的：Colab 控制端换会话时按它逐组核对。
     packed = json.loads((out / "archive.json").read_text())["packed"]["evaluations/point-1/records"]
-    assert {tar: sorted(names) for tar, names in packed["members"].items()} == {
+    members = packed["members"]
+    assert {tar: sorted(member["files"]) for tar, member in members.items()} == {
         "evaluations/point-1/records.tar.zst": ["a.json", "b.json"],
         "evaluations/point-1/records.2.tar.zst": ["c.json", "d.json"],
     }
+    assert members["evaluations/point-1/records.tar.zst"]["packed_at"] <= members["evaluations/point-1/records.2.tar.zst"]["packed_at"]
 
 
 def test_records_whose_pack_is_gone_from_the_archive_are_packed_again_before_they_are_cleared(tmp_path):

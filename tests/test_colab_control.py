@@ -21,6 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import colab_control  # noqa: E402
 
 from neowmind.evaluation import RUN_TRIAL, evaluation_groups, group_path, owed_groups, results_directory, run_id, run_name  # noqa: E402
+from neowmind.retention import Storage, archive_run  # noqa: E402
 
 
 REMOTE_ROOT = "/nwm-fake-colab-root"
@@ -1445,8 +1446,12 @@ def evaluated_group(results, group, *, crashed=(), undecided=()):
 
 
 def write_index(config, packs):
-    """训练目录镜像里的 archive.json：packs 是 {目录: {包: [包里的文件名]}}。"""
-    packed = {directory: {"tar": sorted(members)[-1], "tars": sorted(members), "members": members} for directory, members in packs.items()}
+    """训练目录镜像里的 archive.json：packs 是 {目录: {包: [包里的文件名]}}，包都按现在打的算。"""
+    packed_at = time.time()
+    packed = {
+        directory: {"tar": sorted(members)[-1], "tars": sorted(members), "members": {tar: {"packed_at": packed_at, "files": files} for tar, files in members.items()}}
+        for directory, members in packs.items()
+    }
     (config.mirror / "archive.json").write_text(json.dumps({"checkpoints": {}, "packed": packed}))
 
 
@@ -1535,6 +1540,40 @@ def test_a_run_without_network_decisions_or_whose_host_crashed_needs_only_the_fi
     out = restore_on_a_fresh_runtime(world, config, controller)
 
     assert group not in owed_groups(results_directory(out, CHECKPOINT), RUN_TRIAL, 1_000_000, 10)
+
+
+def test_a_group_evaluated_again_is_not_credited_with_the_pack_of_its_earlier_evaluation(world):
+    config = world.config()
+    controller = colab_control.Controller(config)
+    group = evaluation_groups(RUN_TRIAL, 1_000_000, 1)[0]  # 每组 1 局：这一局就是整组
+    results = results_directory(config.mirror, CHECKPOINT)
+    # 第一次评测：这局正常打完；归档后只有决策细节的包拉到了服务器，对局记录和状态摘要的包没拉到，于是重评。
+    (name,) = evaluated_group(results, group)
+    write_index(config, {f"{POINT}/decisions": {f"{POINT}/decisions.tar.zst": [f"{name}.decisions"]}})
+    controller._save_transfers({"pulled": {f"{POINT}/decisions.tar.zst": "5 1"}, "uploaded": {}})
+    restore_on_a_fresh_runtime(world, config, controller)
+    assert group in owed_groups(results, RUN_TRIAL, 1_000_000, 1)
+    # 第二次评测：这局做过网络决策后宿主崩溃，评测端只写决策细节（名字和第一次的一样）；组的结果进了镜像，这次的决策
+    # 细节还没归档会话就丢了。
+    evaluated_group(results, group, crashed={group.seed_indexes[0]})
+
+    out = restore_on_a_fresh_runtime(world, config, controller)
+
+    assert group in owed_groups(results_directory(out, CHECKPOINT), RUN_TRIAL, 1_000_000, 1)
+
+
+def test_a_crashed_run_whose_decisions_were_archived_after_its_group_ended_is_kept(world):
+    config = world.config()
+    controller = colab_control.Controller(config)
+    group = evaluation_groups(RUN_TRIAL, 1_000_000, 1)[0]
+    results = results_directory(config.mirror, CHECKPOINT)
+    (name,) = evaluated_group(results, group, crashed={group.seed_indexes[0]})
+    write_index(config, {f"{POINT}/decisions": {f"{POINT}/decisions.tar.zst": [f"{name}.decisions"]}})
+    controller._save_transfers({"pulled": {f"{POINT}/decisions.tar.zst": "5 1"}, "uploaded": {}})
+
+    out = restore_on_a_fresh_runtime(world, config, controller)
+
+    assert group not in owed_groups(results_directory(out, CHECKPOINT), RUN_TRIAL, 1_000_000, 1)
 
 
 def test_a_final_archive_index_that_did_not_reach_the_archive_is_uploaded_from_the_mirror_before_completing(world, monkeypatch, tmp_path):
@@ -1698,16 +1737,201 @@ def test_switching_to_an_empty_target_when_the_server_still_has_every_uploaded_f
     assert controller._transfers()["drive"] == b.drive_run
 
 
-def test_groups_packed_by_an_older_training_program_are_checked_by_directory_and_not_evaluated_again(world):
+def test_a_group_ended_after_the_last_archive_by_an_older_training_program_is_owed_again(world, tmp_path):
     config = world.config()
     controller = colab_control.Controller(config)
-    group = evaluation_groups(RUN_TRIAL, 1_000_000, 10)[0]
-    evaluated_group(results_directory(config.mirror, CHECKPOINT), group)
-    # 早于"包里记文件名"的训练程序写的索引：只有每个目录打在哪个包里。
-    packed = {f"{POINT}/{directory}": {"tar": f"{POINT}/{directory}.tar.zst", "tars": [f"{POINT}/{directory}.tar.zst"]} for directory in ("records", "states", "decisions")}
-    (config.mirror / "archive.json").write_text(json.dumps({"checkpoints": {}, "packed": packed}))
-    controller._save_transfers({"pulled": {}, "uploaded": {entry["tar"]: "5 1" for entry in packed.values()}})
+    first_segment(config, config.mirror)
+    a, b = evaluation_groups(RUN_TRIAL, 1_000_000, 10)[:2]
+    results = results_directory(config.mirror, CHECKPOINT)
+    for name in evaluated_group(results, a):
+        for directory, suffix in (("records", "record"), ("states", "states"), ("decisions", "decisions")):
+            (results / directory).mkdir(exist_ok=True)
+            (results / directory / f"{name}.{suffix}").write_text("bytes")
+    # 早于"包里记文件名"的训练程序归档：包里是 A 的每局文件，索引只记每个目录打在哪个包里。
+    archive_run(config.mirror, Storage(archive=tmp_path / "archive"))
+    index = json.loads((config.mirror / "archive.json").read_text())
+    for entry in index["packed"].values():
+        entry.pop("members", None)
+    (config.mirror / "archive.json").write_text(json.dumps(index))
+    tars = [tar for directory, entry in index["packed"].items() if directory.startswith("evaluations/") for tar in entry["tars"]]
+    assert len(tars) == 3
+    controller._save_transfers({"pulled": {}, "uploaded": {tar: "5 1" for tar in tars}})
+    # B 在那次归档之后才评完，它的每局文件只在丢掉的运行时上。
+    evaluated_group(results, b)
+    later = time.time() + 2
+    os.utime(group_path(results, b), (later, later))
+    (results / "summary.json").write_text("{}")
 
     out = restore_on_a_fresh_runtime(world, config, controller)
 
-    assert group not in owed_groups(results_directory(out, CHECKPOINT), RUN_TRIAL, 1_000_000, 10)
+    restored = results_directory(out, CHECKPOINT)
+    owed = owed_groups(restored, RUN_TRIAL, 1_000_000, 10)
+    assert b in owed and a not in owed
+    assert not (restored / "summary.json").exists() and not (results / "summary.json").exists()
+
+
+# 照 neowmind/train.py 的信号检查：一个训练段，不写检查点；没有检查点时 archive.json 只由收场的归档写，归档在写下它之前
+# 失败时就没有。宿主写的对局记录在训练段的 records/ 下。控制端补做归档也失败。
+PROBE_TRAINER = r'''#!/usr/bin/env python3
+import json, os, shutil, sys, time
+from pathlib import Path
+if sys.argv[1:3] == ["-m", "neowmind.retention"]:
+    sys.exit(1)
+a = sys.argv[3:]
+out = Path(a[a.index("--out") + 1]); stream = a[a.index("--stream") + 1]
+archive = Path(os.environ["NEOWMIND_ARCHIVE_DIR"]) / "runs" / stream
+segment = out / "segment-0001"
+(segment / "records").mkdir(parents=True, exist_ok=True)
+for index in range(GAMES):
+    (segment / "records" / f"run-{index:016x}.record").write_text("r")
+now = time.time()
+(segment / "segment.json").write_text(json.dumps({"segment": 1, "stream": stream, "result": "probe_finished", "simulation_steps": 0, "started_at": now, "ended_at": now}))
+if INDEX:
+    (archive / "segment-0001").mkdir(parents=True, exist_ok=True)
+    shutil.copy2(segment / "segment.json", archive / "segment-0001" / "segment.json")
+    (out / "archive.json").write_text(json.dumps({"checkpoints": {}, "packed": {}}))
+    shutil.copy2(out / "archive.json", archive / "archive.json")
+'''
+
+
+def run_probe(world, monkeypatch, tmp_path, *, games, index):
+    trainer = tmp_path / "probe-trainer"
+    trainer.write_text(PROBE_TRAINER.replace("GAMES", str(games)).replace("INDEX", str(index)))
+    trainer.chmod(0o755)
+    install_trainer(monkeypatch, trainer)
+    config = world.config()
+    assert colab_control.Controller(config).run() == 0
+    return config, control_state(config)
+
+
+def test_a_probe_that_left_no_final_index_anywhere_is_not_completed(world, monkeypatch, tmp_path):
+    # 排下的局都崩溃（宿主不写记录），归档在写下最终索引之前失败。
+    config, state = run_probe(world, monkeypatch, tmp_path, games=0, index=False)
+
+    assert state["completed"] is None and "存档不完整" in state["halted"]["reason"]
+    assert len(world.colab()["attempts"]) == 1
+
+
+def test_a_probe_whose_records_were_not_archived_halts_with_them_copied_to_the_server(world, monkeypatch, tmp_path):
+    config, state = run_probe(world, monkeypatch, tmp_path, games=3, index=False)
+
+    assert state["completed"] is None and "没归档" in state["halted"]["reason"]
+
+
+def test_a_probe_with_its_final_index_on_drive_completes(world, monkeypatch, tmp_path):
+    config, state = run_probe(world, monkeypatch, tmp_path, games=0, index=True)
+
+    assert state["completed"] and not state["halted"]
+    assert json.loads((world.drive / "runs" / config.stream / "archive.json").read_text()) == json.loads((config.mirror / "archive.json").read_text())
+
+
+# 照 neowmind/train.py：没有欠评、最新检查点的累计模拟步不小于目标时拒绝启动、退出码 1，不建训练段的目录。
+REFUSING_TRAINER = r'''#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+trainer = TRAINER_PATH
+a = sys.argv[3:]
+if sys.argv[1:3] == ["-m", "neowmind.train"]:
+    out = Path(a[a.index("--out") + 1]); target = int(a[a.index("--target-steps") + 1])
+    found = sorted((out / "checkpoints").glob("checkpoint-*-resume.pt"))
+    if found and json.loads(found[-1].read_text())["steps"] >= target:
+        print(f"拒绝启动：检查点的累计模拟步不小于目标 {target}", file=sys.stderr)
+        sys.exit(1)
+os.execv(trainer, [trainer, *sys.argv[1:]])
+'''
+
+
+def test_resuming_after_the_final_index_was_put_on_drive_completes_without_another_session(world, monkeypatch, tmp_path):
+    trainer = tmp_path / "refusing-trainer"
+    trainer.write_text(REFUSING_TRAINER.replace("TRAINER_PATH", repr(str(world.colab_binary.parent / "trainer"))))
+    trainer.chmod(0o755)
+    install_trainer(monkeypatch, trainer)
+    real = colab_control.Drive
+
+    class LosesTheIndex(real):
+        def upload(self, source, relatives):
+            super().upload(source, [relative for relative in relatives if relative != "archive.json"])
+
+    config = world.config(train_arguments=("--target-steps", "1000"))
+    path = write_config(config)
+    monkeypatch.setattr(colab_control, "Drive", LosesTheIndex)
+    assert colab_control.main(["run", "--config", str(path)]) == 0
+    assert "存档不完整" in control_state(config)["halted"]["reason"]
+    monkeypatch.setattr(colab_control, "Drive", real)
+    # 照停下的提示：把最终索引补到 Drive 上，resume。
+    (world.drive / "runs" / config.stream / "archive.json").write_bytes((config.mirror / "archive.json").read_bytes())
+    assert colab_control.main(["resume", "--config", str(path)]) == 0
+
+    assert colab_control.main(["run", "--config", str(path)]) == 0
+
+    state = control_state(config)
+    assert state["completed"]["target_steps"] == 1000 and not state["halted"]
+    assert len(world.colab()["attempts"]) == 1
+
+
+def end_complete_without_confirming_the_stop(world, target):
+    """正常走到目标 target 收场，停会话却确认不了：ending 记在状态里，停下等作者；作者随后在 Colab 上处理了会话。"""
+    world.set_colab(stop_fail=True)
+    config = world.config(train_arguments=("--target-steps", str(target)))
+    assert colab_control.main(["run", "--config", str(write_config(config))]) == 0
+    state = control_state(config)
+    assert state["session"]["ending"]["outcome"] == "complete" and "没停掉" in state["halted"]["reason"]
+    world.set_colab(stop_fail=False)
+    return state
+
+
+@pytest.mark.parametrize("old_ending", [False, True])
+def test_raising_the_target_after_an_unconfirmed_stop_trains_on_before_completing(world, old_ending):
+    state = end_complete_without_confirming_the_stop(world, 1000)
+    if old_ending:
+        # 旧格式的 ending 不记收场时的目标。
+        del state["session"]["ending"]["target_steps"]
+        (world.config().run_directory / "control.json").write_text(json.dumps(state))
+    longer = world.config(train_arguments=("--target-steps", "2000"))
+    path = write_config(longer)
+    assert colab_control.main(["resume", "--config", str(path)]) == 0
+
+    assert colab_control.main(["run", "--config", str(path)]) == 0
+
+    state = control_state(longer)
+    assert state["completed"]["target_steps"] == 2000 and segment_records(longer)[-1]["simulation_steps"] == 2000
+    assert len(world.colab()["attempts"]) == 2
+
+
+def test_an_unchanged_target_after_an_unconfirmed_stop_completes_without_another_session(world):
+    end_complete_without_confirming_the_stop(world, 1000)
+    config = world.config(train_arguments=("--target-steps", "1000"))
+    path = write_config(config)
+    assert colab_control.main(["resume", "--config", str(path)]) == 0
+
+    assert colab_control.main(["run", "--config", str(path)]) == 0
+
+    assert control_state(config)["completed"]["target_steps"] == 1000 and len(world.colab()["attempts"]) == 1
+
+
+def test_switching_back_to_a_target_after_the_empty_ledger_was_bound_elsewhere_checks_its_first_segment_again(world, tmp_path):
+    a = world.config()
+    first_segment(a, a.mirror)
+    first_segment(a, a.stage)
+    first = colab_control.Controller(a)
+    first._save_transfers({"pulled": {"segment-0001/segment.json": "5 1"}, "uploaded": {}})
+
+    class Fails(colab_control.Drive):
+        def upload(self, source, relatives):
+            raise colab_control.RemoteError("rclone copy 失败（1）：connection reset")
+
+    # 往 A 的第一次上传失败：归属标记已经记了 A，账本绑定了 A、还没有已传的。
+    first.drive = Fails(a.rclone, a.drive_run)
+    assert first.upload() is False and first._owned_target() == a.drive_run
+    # 换到空的 B：首段核对过了，账本绑定到 B，还没传。
+    b = world.config(drive=str(tmp_path / "drive-b"))
+    assert colab_control.Controller(b)._drive_owned() is True
+    # 这时 A 那里已经是另一遍的了；改回 A。
+    theirs = world.drive / "runs" / a.stream
+    first_segment(a, theirs, started_at=999.0)
+    before = {path.relative_to(theirs).as_posix(): path.read_text() for path in theirs.rglob("*") if path.is_file()}
+    back = colab_control.Controller(a)
+
+    assert back.upload() is False and back.drive_conflict is not None
+
+    assert {path.relative_to(theirs).as_posix(): path.read_text() for path in theirs.rglob("*") if path.is_file()} == before
