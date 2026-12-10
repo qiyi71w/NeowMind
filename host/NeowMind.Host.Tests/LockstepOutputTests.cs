@@ -148,7 +148,7 @@ public class LockstepOutputTests
         Assert.Equal(original, SHA256.HashData(File.ReadAllBytes(events)));
     }
 
-    private static string AliasOf(string target, Alias alias, string path)
+    internal static string AliasOf(string target, Alias alias, string path)
     {
         string work = Path.GetDirectoryName(path)!;
         string backToTarget = Path.GetRelativePath(work, target);
