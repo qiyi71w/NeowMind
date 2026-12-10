@@ -225,6 +225,25 @@ public class PartialRecordTests(CrashedServe crashed) : IClassFixture<CrashedSer
         Assert.DoesNotContain("failure_", replay.Output, StringComparison.Ordinal);
         Assert.False(File.Exists(trace));
     }
+
+    [Fact]
+    public void 一局当中客户端断开连接时_宿主留下这一局的半截记录_以7退出()
+    {
+        using TemporaryDirectory work = new();
+        string record = Path.Combine(work.Path, "crash.record");
+        using HostSession session = HostSession.Start(work.Path, ["--crash-record", record]);
+        int decisions = 0;
+
+        // 第三次要决策时客户端不回答、关掉连接：宿主正停在一局当中等动作。
+        Assert.ThrowsAny<Exception>(() => session.Play(CrashedServe.Seed, 0, CrashedServe.Ironclad, stepLimit: 100, runId: 1, _ =>
+            ++decisions == 3 ? throw new InvalidOperationException("客户端走开了") : 0));
+        session.Close();
+
+        Assert.Equal(7, session.WaitForExit());
+        string[] lines = File.ReadAllLines(record);
+        Assert.Equal(2, lines.Count(static line => line.StartsWith("step ", StringComparison.Ordinal) && line.Split(' ')[2] == "client"));
+        Assert.StartsWith("failure 7 ", lines[^1], StringComparison.Ordinal);
+    }
 }
 
 /// <summary>一次 serve：先正常打完一局，再打一局在写第一行走向时出错停下，留下半截对局记录。几条测试共用。</summary>

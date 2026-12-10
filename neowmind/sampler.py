@@ -1458,10 +1458,7 @@ class Sampler:
         }
         if self.settings.method != METHOD_CONTROL:
             status["candidate"] = self._candidate_status()
-        try:
-            self._master.send(("finished", status))
-        except (OSError, AttributeError):
-            pass
+        report_finished(self._master, status)
         raise _Finished(status)
 
     def _candidate_status(self) -> dict:
@@ -1503,6 +1500,24 @@ class Sampler:
         self._selector.close()
         self._control.close()
         os.close(self._timer)
+
+
+# 协调进程报完收场后等主控收掉宿主的最长时间：主控收到收场就结束全部宿主，然后关掉控制连接。
+HOSTS_STOPPED_WAIT = 60.0
+
+
+def report_finished(master: Connection | None, status: dict) -> None:
+    """把收场报给主控，等它结束全部宿主（它随后关掉控制连接）再返回，之后协调进程才关和宿主的连接。
+    先关连接的话，停在一局当中等动作的宿主会读到断开，当成局内意外断开写一份半截对局记录。"""
+    if master is None:
+        return
+    try:
+        master.send(("finished", status))
+        deadline = time.monotonic() + HOSTS_STOPPED_WAIT
+        while master.poll(max(0.0, deadline - time.monotonic())):
+            master.recv()
+    except (EOFError, OSError):
+        pass
 
 
 def host_identity(hello) -> dict:

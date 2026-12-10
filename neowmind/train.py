@@ -717,13 +717,16 @@ class _Processes:
     # ---- 收场 ----
 
     def _shut_down(self) -> None:
-        """全部进程退出。宿主直接结束：它们这时都停在等协调进程的地方，或者这一轮已经中止。"""
+        """全部进程退出。宿主直接结束：它们这时都停在等协调进程的地方，或者这一轮已经中止。结束宿主之后才关控制连接：
+        协调进程报完收场后等着它关，之后才关和宿主的连接，宿主不会在被结束之前读到断开。"""
         for host in self.hosts:
             if host.process is not None:
                 host.process.kill()
                 host.process.wait()
                 os.close(host.pidfd)
                 host.process = None
+        if self.control is not None:
+            self.control.close()
         deadline = time.monotonic() + SHUTDOWN_WAIT
         for process in self.processes.values():
             try:
@@ -734,8 +737,6 @@ class _Processes:
                 process.wait()
         for pidfd in self.pidfds:
             os.close(pidfd)
-        if self.control is not None:
-            self.control.close()
 
     def _check_space(self) -> None:
         """训练目录所在的盘到了留存余量就停下，由作者决定减什么；不自动少留。"""
