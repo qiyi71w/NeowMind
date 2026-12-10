@@ -1404,6 +1404,8 @@ class Controller:
                         self.notifier.alert(detail)
                     if requested == "author" and outcome == "continue":
                         return "halt", "作者要求停下：训练已按正常停下的方式停了，都拉回来了"
+                    if requested == "conflict" and outcome == "continue":
+                        return "halt", f"{self.drive_conflict}（训练已按正常停下的方式停了，都拉回来了）"
                     return outcome, detail
                 if status != "running":
                     self.pull(connection, directory)
@@ -1411,6 +1413,9 @@ class Controller:
                 age = time.time() - session["started_at"]
                 if requested is None and self.stop_requested():
                     requested = "author"
+                elif requested is None and self.drive_conflict:
+                    # 认回会话之后，传 Drive 的线程才查出 Drive 上的目录不是这一遍的：不写不删，按正常停下的方式停训练。
+                    requested = "conflict"
                 elif requested is None and age >= config.session_hours * 3600:
                     requested = "rotate"
                 if requested and not stop_deadline:

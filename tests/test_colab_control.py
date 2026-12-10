@@ -1298,6 +1298,25 @@ def test_a_restart_before_anything_was_uploaded_checks_the_drive_directory_again
     assert json.loads(theirs.read_text())["started_at"] == 12345.0
 
 
+def test_a_drive_conflict_found_after_taking_over_a_running_session_stops_training_and_halts(world, monkeypatch, tmp_path):
+    config = world.config(train_arguments=("--target-steps", "100000"))
+    crash_after_launch(monkeypatch, config)
+    # 重启时配置里的 drive 换成了 B，B 下同名目录是另一遍的；认回会话之后传 Drive 的线程才查出来。
+    b = world.config(train_arguments=("--target-steps", "100000"), drive=str(tmp_path / "drive-b"))
+    theirs = tmp_path / "drive-b" / "runs" / b.stream
+    (theirs / "segment-0001").mkdir(parents=True)
+    (theirs / "segment-0001" / "segment.json").write_text(json.dumps({"stream": b.stream, "segment": 1, "started_at": 999.0}))
+    before = {path.relative_to(theirs).as_posix(): path.read_text() for path in theirs.rglob("*") if path.is_file()}
+
+    assert bounded(world, colab_control.Controller(b).run, 60) == 0
+
+    state = control_state(b)
+    assert "不是这一遍的" in state["halted"]["reason"] and state["completed"] is None
+    assert len(world.colab()["attempts"]) == 1 and world.colab()["sessions"] == []
+    assert json.loads((b.mirror / "segment-0001" / "segment.json").read_text())["result"] == "stopped"
+    assert {path.relative_to(theirs).as_posix(): path.read_text() for path in theirs.rglob("*") if path.is_file()} == before
+
+
 def test_drive_that_does_not_answer_when_the_controller_restarts_does_not_delay_taking_over_the_session(world, monkeypatch):
     run = colab_control.Drive._run
     monkeypatch.setattr(colab_control.Drive, "_run", lambda self, *arguments, timeout=0: run(self, *arguments, timeout=10))
