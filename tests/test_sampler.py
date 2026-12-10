@@ -719,6 +719,42 @@ def test_a_request_read_together_with_the_expired_gather_timer_goes_into_the_nex
     assert [slots for _, _, slots in forwards] == [(first.slot,), (second.slot,)]
 
 
+def test_a_request_left_for_the_next_forward_waits_from_when_it_was_read_not_from_the_end_of_the_forward(bench):
+    gather_wait = 0.05
+    table = bench(hosts=3, batch=1024, gather_wait=gather_wait)
+    _, forwards = recorded(table.sampler)
+    first, second, third = table.open(3)
+    held = HeldSelector(table.sampler)
+    table.sampler._selector = held
+    held.armed = True
+    forwarding, proceed = threading.Event(), threading.Event()
+    run_forward = table.sampler._run_forward
+
+    def slow_first_forward(ready) -> None:
+        if not forwarding.is_set():
+            forwarding.set()
+            assert proceed.wait(WAIT)
+        run_forward(ready)
+
+    table.sampler._run_forward = slow_first_forward
+
+    # first 的截止和 second 的请求在同一次等待里就绪：second 读到了，留到下一波。
+    first.ask()
+    assert held.holding.wait(WAIT)
+    second.ask()
+    time.sleep(2 * gather_wait)
+    held.release.set()
+    # first 那一波的前向拖得比一个攒批等待还长：second 的等待期在这期间过去，之后 third 才发帧。
+    assert forwarding.wait(WAIT)
+    time.sleep(2 * gather_wait)
+    third.ask()
+    proceed.set()
+    for host in (first, second, third):
+        host.answered()
+
+    assert [slots for _, _, slots in forwards] == [(first.slot,), (second.slot,), (third.slot,)]
+
+
 # ---------------------------------------------------------------------------
 # 检查点：什么时候让学习端写，写进去的是哪一刻的数，接着训时核对什么
 # ---------------------------------------------------------------------------

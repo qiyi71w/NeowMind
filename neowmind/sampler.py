@@ -470,7 +470,8 @@ class Sampler:
         timeout = 0.0 if ready and not stalled and len(ready) == self.settings.hosts else 1.0
         waiting = {host.slot: host.request for host in ready}
         events = (self._control if stalled else self._selector).select(timeout)
-        waited = time.monotonic() - now
+        woke = time.monotonic()  # 这一轮读到的请求最晚在这一刻已经到了
+        waited = woke - now
         if stalled:
             self._window.slot_wait += waited
             self._totals.slot_wait += waited
@@ -500,10 +501,9 @@ class Sampler:
         if self._stopping is None and self._filling is not None:
             ready = self._ready_requests()
             if expired:
-                # 截止到了：这一波只带这次等待之前就已就绪的请求；同一轮里才读到的留到下一波，凑批的等待从那时算起。
+                # 截止到了：这一波只带这次等待之前就已就绪的请求；同一轮里才读到的留到下一波。
                 wave = [host for host in ready if waiting.get(host.slot) is host.request]
-                if not wave:
-                    self._gather_deadline = None
+                self._gather_deadline = None
             elif len(ready) == self.settings.hosts:
                 wave = ready
             else:
@@ -511,9 +511,9 @@ class Sampler:
             if wave:
                 self._run_forward(wave)
                 self._drain_results()
-            elif ready and self._gather_deadline is None:
-                # 这一轮才到的头一个请求：凑批的等待从现在算起。
-                self._gather_deadline = time.monotonic() + self.settings.gather_wait
+            if len(wave) < len(ready) and self._gather_deadline is None:
+                # 这一轮才读到、没进这一波的头一个请求：凑批的等待从读到它时算起，不等前向做完。
+                self._gather_deadline = woke + self.settings.gather_wait
         self._check_stop()
         self._check_pause()
 
