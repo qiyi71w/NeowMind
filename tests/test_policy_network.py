@@ -613,6 +613,21 @@ def test_two_same_id_cards_with_different_costs_each_reach_their_own_slot():
     assert scores[0, 1] != scores[1, 1]
 
 
+def test_two_pile_records_that_differ_only_in_the_damage_change_get_different_inputs():
+    # 弃牌堆里同一张卡、同样费用的两条记录，只差在牌面伤害相对内容表的变化（数值第 12 个，例如打出过一次的 Rampage）。
+    frame, plain, grown = two_same_cards_frame(second_cost=1)
+    frame.entities[grown][5 + 12] = 5
+    net = network()
+    batch = batch_of(frame)
+    numbers = net.encoder.entity_inputs(batch).numbers[0]
+    column = number_column(ENTITY_NUMBERS, "牌面伤害的变化")
+    assert numbers[plain].view(-1, 3)[column].tolist() == [0.0, 0.0, 0.0]
+    assert numbers[grown].view(-1, 3)[column].tolist() == pytest.approx([5 / 256, math.log1p(5), 0.0])
+    with torch.no_grad():
+        records = net.record_embeddings(batch, net.static_table())[0]
+    assert not torch.allclose(records[plain], records[grown])
+
+
 def test_pointer_to_a_creature_takes_the_creature_slot():
     frame, at = combat_frame()
     plan = plan_of(frame)

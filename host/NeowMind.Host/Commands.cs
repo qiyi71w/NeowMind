@@ -51,7 +51,7 @@ internal static class Commands
                 arguments.RequireAllUsed();
                 GameRuntime runtime = GameRuntime.Start(gameDir, languageOverride: null);
                 Vocabulary vocabulary = Vocabulary.Build(runtime.Pack);
-                ContentTable content = ContentTable.Build(vocabulary);
+                ContentTable content = ContentTable.Build(vocabulary, CardLevels.Build());
                 Directory.CreateDirectory(output);
                 File.WriteAllBytes(Path.Combine(output, "vocabulary.txt"), vocabulary.Bytes);
                 File.WriteAllBytes(Path.Combine(output, "content_table.jsonl"), content.Bytes);
@@ -144,6 +144,7 @@ internal static class Commands
     }
 
     // 连到客户端监听的套接字，握手，然后一局接一局地打，直到客户端关掉连接。
+    // 一局当中出错停下时，给了 --crash-record 就先把这一局的半截对局记录写到那里。
     private static int Serve(string gameDir, Arguments arguments)
     {
         string socketPath = arguments.Required("--socket");
@@ -151,6 +152,7 @@ internal static class Commands
         string? lockstepDir = arguments.Optional("--lockstep-dir");
         string? stateDir = arguments.Optional("--state-dir");
         string? traceDir = arguments.Optional("--trace-dir");
+        string? crashRecord = arguments.Optional("--crash-record");
         string? language = arguments.Optional("--language");
         string? ledgerPath = arguments.Optional("--ledger");
         int entityLimit = arguments.OptionalInt("--entity-limit", Wire.DefaultEntityLimit);
@@ -171,9 +173,10 @@ internal static class Commands
 
         GameRuntime runtime = GameRuntime.Start(gameDir, language);
         Vocabulary vocabulary = Vocabulary.Build(runtime.Pack);
-        ContentTable content = ContentTable.Build(vocabulary);
+        CardLevels cardLevels = CardLevels.Build();
+        ContentTable content = ContentTable.Build(vocabulary, cardLevels);
         SelectionProbe.Install();
-        RunSession session = new(runtime, vocabulary, entityLimit, candidateLimit);
+        RunSession session = new(runtime, vocabulary, cardLevels, entityLimit, candidateLimit);
         foreach (string? directory in (ReadOnlySpan<string?>)[recordDir, lockstepDir, stateDir, traceDir])
         {
             if (directory != null)
@@ -239,21 +242,49 @@ internal static class Commands
         }
         catch (HostFailure failure)
         {
+            WriteCrashRecord(crashRecord, session, failure);
             SendFault(channel, failure);
             throw;
         }
         catch (Exception exception) when (exception is IOException or InvalidDataException or SocketException)
         {
-            throw new HostFailure(ExitCode.Protocol, $"与客户端的连接出错：{exception.Message}");
+            HostFailure failure = new(ExitCode.Protocol, $"与客户端的连接出错：{exception.Message}");
+            WriteCrashRecord(crashRecord, session, failure);
+            throw failure;
         }
         catch (Exception exception)
         {
-            SendFault(channel, new HostFailure(ExitCode.Unexpected, $"{exception.GetType().Name}: {exception.Message}"));
+            HostFailure failure = new(ExitCode.Unexpected, UnexpectedMessage(exception));
+            WriteCrashRecord(crashRecord, session, failure);
+            SendFault(channel, failure);
             throw;
         }
     }
 
+    // 没归类的错误报给客户端、记进半截对局记录的那一句：异常的类型和信息（标准错误上另有整个异常）。
+    private static string UnexpectedMessage(Exception exception) => $"{exception.GetType().Name}: {exception.Message}";
+
+    // 一局当中出错停下：这一局的半截对局记录写到 --crash-record 给的路径。不在一局当中时不写。
+    // 写不出来只在标准错误上说一句：宿主照常以原来的错误退出。
+    private static void WriteCrashRecord(string? path, RunSession session, HostFailure failure)
+    {
+        if (path == null || session.PartialRecord(failure.Code, failure.Message) is not { } record)
+        {
+            return;
+        }
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(path))!);
+            File.WriteAllBytes(path, record);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            Console.Error.WriteLine($"neowmind-host: 写不了半截对局记录 {path}：{exception.Message}");
+        }
+    }
+
     // 在一个新进程里按对局记录重走一局，重新生成的记录要与原记录逐字节相同；给了房间状态摘要就同样逐行核对。
+    // 半截对局记录另走 ReplayPartial。
     private static int Replay(string gameDir, Arguments arguments)
     {
         string recordPath = arguments.Required("--record");
@@ -273,6 +304,10 @@ internal static class Commands
 
         byte[] original = File.ReadAllBytes(recordPath);
         RecordedRun recorded = RecordedRun.Parse(original);
+        if (recorded.Failure != null && (statesPath != null || lockstepOut != null))
+        {
+            throw new HostFailure(ExitCode.Usage, "半截对局记录没有房间状态摘要，也不出对拍用的整状态摘要：不能带 --states 或 --lockstep-out。");
+        }
         RoomStates? states = statesPath == null ? null : new RoomStates(RoomStates.Parse(File.ReadAllBytes(statesPath)));
 
         GameRuntime runtime = GameRuntime.Start(gameDir, language);
@@ -280,10 +315,14 @@ internal static class Commands
         SelectionProbe.Install();
         CharacterModel character = ModelDb.AllCharacters.FirstOrDefault(candidate => candidate.Id.ToString() == recorded.Character)
             ?? throw new HostFailure(ExitCode.ReplayMismatch, $"对局记录里的角色 {recorded.Character} 不是一个可选的角色。");
-        RunSession session = new(runtime, vocabulary, recorded.EntityLimit, recorded.CandidateLimit);
+        RunSession session = new(runtime, vocabulary, CardLevels.Build(), recorded.EntityLimit, recorded.CandidateLimit);
         RunHeader header = Header(vocabulary, recorded.EntityLimit, recorded.CandidateLimit, recorded.Seed, recorded.Ascension, character, recorded.StepLimit);
         using StreamWriter? trace = traceOut == null ? null : OpenTrace(traceOut);
         session.Trace = trace;
+        if (recorded.Failure != null)
+        {
+            return ReplayPartial(session, header, character, recorded);
+        }
         RunResult result = session.Play(header, character, runId: 0, new RecordDecisionSource(recorded), recorded.Lines, lockstep: lockstepOut != null, roomStates: states);
         if (!result.Record.AsSpan().SequenceEqual(original))
         {
@@ -299,6 +338,49 @@ internal static class Commands
             $"replay_identical steps={result.Outcome.Steps} end_reason={RunRecord.EndReasonName(result.Outcome.EndReason)} record_sha256={Convert.ToHexStringLower(SHA256.HashData(result.Record))}"
             + (states == null ? "" : $" room_states_identical rooms={states.Rooms}"));
         return 0;
+    }
+
+    /// <summary>
+    /// 按半截对局记录重走：逐步重走、逐行核对，最后一步之后照常结算，直到宿主要下一个决策或者这一局结束。三种结果各打一行：
+    /// 出了错、退出码和错误信息都与记录末尾那一行相同是重现，以 0 退出；出了别的错照这个错退出，同时打出记录里的那一个；
+    /// 没出错（走到要下一个决策，或者这一局正常结束了）是没重现，以 13 退出。
+    /// </summary>
+    private static int ReplayPartial(RunSession session, RunHeader header, CharacterModel character, RecordedRun recorded)
+    {
+        RecordedFailure expected = recorded.Failure!;
+        RecordDecisionSource source = new(recorded);
+        try
+        {
+            RunResult result = session.Play(header, character, runId: 0, source, recorded.Lines, lockstep: false, expectedEndsEarly: true);
+            Console.WriteLine(
+                $"failure_not_reproduced steps={result.Outcome.Steps} stopped_at=end end_reason={RunRecord.EndReasonName(result.Outcome.EndReason)} {expected}");
+            return (int)ExitCode.FailureNotReproduced;
+        }
+        catch (HostFailure stopped) when (ReferenceEquals(stopped, source.RecordEnd))
+        {
+            Console.WriteLine($"failure_not_reproduced steps={recorded.Choices.Count} stopped_at=next_decision {expected}");
+            return (int)ExitCode.FailureNotReproduced;
+        }
+        catch (HostFailure failure) when (Reproduces(expected, failure.Code, failure.Message))
+        {
+            Console.WriteLine($"failure_reproduced steps={recorded.Choices.Count} exit_code={(int)failure.Code} message={RunRecord.EscapeMessage(failure.Message)}");
+            return 0;
+        }
+        catch (Exception exception) when (exception is not HostFailure && Reproduces(expected, ExitCode.Unexpected, UnexpectedMessage(exception)))
+        {
+            Console.WriteLine($"failure_reproduced steps={recorded.Choices.Count} exit_code={(int)ExitCode.Unexpected} message={RunRecord.EscapeMessage(UnexpectedMessage(exception))}");
+            return 0;
+        }
+        catch
+        {
+            Console.WriteLine($"failure_differs {expected}");
+            throw;
+        }
+    }
+
+    private static bool Reproduces(RecordedFailure expected, ExitCode code, string message)
+    {
+        return expected.ExitCode == (int)code && string.Equals(expected.Message, RunRecord.EscapeMessage(message), StringComparison.Ordinal);
     }
 
     // 对拍重走：载入对拍记录里的档案，照记录里玩家的每一个输入走；在记录 mod 采集的同样时点采宿主一侧的状态，交给比对程序。
@@ -320,7 +402,7 @@ internal static class Commands
         SelectionProbe.Install();
         CharacterModel character = ModelDb.AllCharacters.FirstOrDefault(candidate => candidate.Id.ToString() == record.Character)
             ?? throw new HostFailure(ExitCode.LockstepRecord, $"对拍记录里的角色 {record.Character} 不是一个可选的角色。");
-        RunSession session = new(runtime, vocabulary, Wire.DefaultEntityLimit, Wire.DefaultCandidateLimit);
+        RunSession session = new(runtime, vocabulary, CardLevels.Build(), Wire.DefaultEntityLimit, Wire.DefaultCandidateLimit);
 
         using CaptureLog? log = captureOut == null ? null : new CaptureLog(captureOut);
         LockstepInputs inputs = new(record) { ApplyQueued = session.ApplyQueued, SelectRefusedReward = session.SelectRefusedReward };

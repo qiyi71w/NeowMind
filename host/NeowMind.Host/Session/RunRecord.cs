@@ -35,15 +35,21 @@ internal sealed class RunRecord
 {
     public const string FirstLine = "neowmind-run-record 1";
 
+    /// <summary>半截对局记录最后一行的键：宿主在这一局当中停下时的退出码和错误信息。</summary>
+    public const string FailureKey = "failure";
+
     private readonly StringBuilder _text = new();
     private readonly string[]? _expected;
+    private readonly bool _expectedEndsEarly;
     private int _lines;
 
     /// <param name="header">这一局的身份和参数。</param>
     /// <param name="expected">重走时给：原记录的各行，写下每一行时与它核对。</param>
-    public RunRecord(RunHeader header, string[]? expected)
+    /// <param name="expectedEndsEarly">原记录是半截的：它的各行走完之后，这一局再写下的行（结局）不核对。</param>
+    public RunRecord(RunHeader header, string[]? expected, bool expectedEndsEarly = false)
     {
         _expected = expected;
+        _expectedEndsEarly = expectedEndsEarly;
         Append(FirstLine);
         Append($"format_version {Wire.FormatVersion}");
         Append($"game_version {header.GameVersion}");
@@ -95,11 +101,26 @@ internal sealed class RunRecord
 
     public byte[] ToBytes()
     {
-        if (_expected != null && _lines != _expected.Length)
+        // 原记录还有没核对到的行：重走提前结束了。多出来的行在写下时已经报过（半截的原记录除外）。
+        if (_expected != null && _lines < _expected.Length)
         {
             throw new HostFailure(ExitCode.ReplayMismatch, $"重走在第 {_lines} 行结束，原记录有 {_expected.Length} 行，下一行是：{_expected[_lines]}");
         }
         return Encoding.UTF8.GetBytes(_text.ToString());
+    }
+
+    /// <summary>
+    /// 半截对局记录：这一局到停下为止已经写下的各行（记录头和已做的每一步），末尾一行是停下时的退出码和错误信息，没有结局行。
+    /// </summary>
+    public byte[] ToPartialBytes(ExitCode code, string message)
+    {
+        return Encoding.UTF8.GetBytes(string.Create(CultureInfo.InvariantCulture, $"{_text}{FailureKey} {(int)code} {EscapeMessage(message)}\n"));
+    }
+
+    /// <summary>错误信息写成一行：反斜杠、换行和回车转义。重走时拿同样写法的信息和记录里的比。</summary>
+    public static string EscapeMessage(string message)
+    {
+        return message.Replace("\\", "\\\\", StringComparison.Ordinal).Replace("\n", "\\n", StringComparison.Ordinal).Replace("\r", "\\r", StringComparison.Ordinal);
     }
 
     public static string EndReasonName(EndReason reason)
@@ -115,7 +136,7 @@ internal sealed class RunRecord
 
     private void Append(string line)
     {
-        if (_expected != null)
+        if (_expected != null && (_lines < _expected.Length || !_expectedEndsEarly))
         {
             if (_lines >= _expected.Length)
             {
@@ -131,10 +152,19 @@ internal sealed class RunRecord
     }
 }
 
-/// <summary>读回来的对局记录：开局参数、两个上限、每一步选的下标，和原样的各行。</summary>
+/// <summary>半截对局记录最后一行记的故障：退出码和转义成一行的错误信息。</summary>
+internal sealed record RecordedFailure(int ExitCode, string Message)
+{
+    public override string ToString() => string.Create(CultureInfo.InvariantCulture, $"recorded_exit_code={ExitCode} recorded_message={Message}");
+}
+
+/// <summary>
+/// 读回来的对局记录：开局参数、两个上限、每一步选的下标，和原样的各行。
+/// 半截对局记录（宿主在一局当中出错停下时写的）没有结局行，最后一行是 <see cref="RunRecord.FailureKey" />：它不算在 <see cref="Lines" /> 里，放在 <see cref="Failure" />。
+/// </summary>
 internal sealed class RecordedRun
 {
-    private RecordedRun(string[] lines, Dictionary<string, string> header, List<int> choices)
+    private RecordedRun(string[] lines, Dictionary<string, string> header, List<int> choices, RecordedFailure? failure)
     {
         Lines = lines;
         Seed = Required(header, "seed");
@@ -144,8 +174,10 @@ internal sealed class RecordedRun
         EntityLimit = Int(header, "entity_limit");
         CandidateLimit = Int(header, "candidate_limit");
         Choices = choices;
+        Failure = failure;
     }
 
+    /// <summary>要逐行核对的各行（半截记录不含最后那一行故障）。</summary>
     public string[] Lines { get; }
 
     public string Seed { get; }
@@ -163,6 +195,9 @@ internal sealed class RecordedRun
     /// <summary>第 i 步选的是截断前候选动作列表里的第几个。</summary>
     public IReadOnlyList<int> Choices { get; }
 
+    /// <summary>半截记录记下的故障；完整的记录是 null。</summary>
+    public RecordedFailure? Failure { get; }
+
     public static RecordedRun Parse(byte[] bytes)
     {
         string text = Encoding.UTF8.GetString(bytes);
@@ -174,6 +209,17 @@ internal sealed class RecordedRun
         if (lines[0] != RunRecord.FirstLine)
         {
             throw new HostFailure(ExitCode.ReplayMismatch, $"不是这个版本的对局记录：第一行是 {lines[0]}，应为 {RunRecord.FirstLine}。");
+        }
+        RecordedFailure? failure = null;
+        if (lines[^1].StartsWith(RunRecord.FailureKey + " ", StringComparison.Ordinal))
+        {
+            string[] parts = lines[^1].Split(' ', 3);
+            if (parts.Length < 3 || !int.TryParse(parts[1], NumberStyles.None, CultureInfo.InvariantCulture, out int code))
+            {
+                throw new HostFailure(ExitCode.ReplayMismatch, $"半截对局记录最后一行读不懂：{lines[^1]}");
+            }
+            failure = new RecordedFailure(code, parts[2]);
+            lines = lines[..^1];
         }
         Dictionary<string, string> header = new(StringComparer.Ordinal);
         List<int> choices = [];
@@ -194,7 +240,7 @@ internal sealed class RecordedRun
                 header[parts[0]] = line[(parts[0].Length + 1)..];
             }
         }
-        return new RecordedRun(lines, header, choices);
+        return new RecordedRun(lines, header, choices, failure);
     }
 
     private static string Required(Dictionary<string, string> header, string key)

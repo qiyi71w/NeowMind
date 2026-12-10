@@ -10,7 +10,7 @@ public static class Wire
     public const uint Magic = 0x484D574E;
 
     /// <summary>格式版本。填进空位也加 1：同一局面的帧内容变了，旧的对局记录要用对应版本的宿主重走。</summary>
-    public const ushort FormatVersion = 6;
+    public const ushort FormatVersion = 7;
 
     /// <summary>消息头的字节数：魔数、格式版本、消息种类、载荷字节数、序号。</summary>
     public const int HeaderBytes = 16;
@@ -275,6 +275,12 @@ public static class EntityValue
     public const int CardEnchantmentAmount = 3;
     public const int CardAffliction = 4;
     public const int CardAfflictionAmount = 5;
+
+    // 带一张牌的四种记录共用的三个（格式版本 7 填进空位）：牌面上各数值变量相对内容表里同一张卡、同一升级级数的差。
+    // 伤害变量、格挡变量各一格，其余数值变量的差加在一起占一格；没变或没有这种变量时是 0。
+    public const int CardDamageChange = 12;
+    public const int CardBlockChange = 13;
+    public const int CardOtherChange = 14;
 
     public const int HandPlayable = 6;
     public const int HandPreviewDamage = 7;

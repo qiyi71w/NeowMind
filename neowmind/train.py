@@ -509,6 +509,10 @@ class _Processes:
     def _log_path(self, name: str) -> Path:
         raise NotImplementedError
 
+    def _crash_path(self, name: str) -> Path:
+        """宿主在一局当中出错停下时写半截对局记录的地方：name 是这次启动的宿主日志的名字（不带 .log）。"""
+        raise NotImplementedError
+
     def _write_record(self) -> int:
         raise NotImplementedError
 
@@ -623,10 +627,11 @@ class _Processes:
             raise RuntimeError(f"位置 {host.slot} 的宿主在 {RESTART_WINDOW:.0f} 秒里起了 {len(host.starts)} 次都没站住")
         host.launch += 1
         self.control.send(("launching", host.slot, host.launch))
-        log = open(self._log_path(f"host-{host.slot:02d}-{host.launch:04d}"), "ab")
+        name = f"host-{host.slot:02d}-{host.launch:04d}"
+        log = open(self._log_path(name), "ab")
         try:
             host.process = subprocess.Popen(
-                self._host_command(host),
+                [*self._host_command(host), "--crash-record", str(self._crash_path(name))],
                 stdout=log,
                 stderr=subprocess.STDOUT,
                 preexec_fn=lambda: _enter_child(self.host_cores),
@@ -919,6 +924,10 @@ class TrainingSegment(_Processes):
     def _log_path(self, name: str) -> Path:
         return self.directory / "logs" / f"{name}.log"
 
+    def _crash_path(self, name: str) -> Path:
+        # 和这次启动的日志同名；计步账本是同一个位置、同一次启动的 slot-…-launch-….ledger。
+        return self.directory / "crashes" / f"{name}.record"
+
     def _write_record(self) -> int:
         """写下这个训练段的记录，返回退出码。"""
         status = self._final_status()
@@ -1019,6 +1028,9 @@ class EvaluationSession(_Processes):
 
     def _log_path(self, name: str) -> Path:
         return self.results / "logs" / f"session-{self.session:04d}-{name}.log"
+
+    def _crash_path(self, name: str) -> Path:
+        return self.results / "crashes" / f"session-{self.session:04d}-{name}.record"
 
     def _write_record(self) -> int:
         status = self._final_status()

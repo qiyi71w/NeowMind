@@ -666,6 +666,21 @@ def open_runtime(world, config, name="neowmind-test-1"):
     return connection, world.root / "runtimes" / name
 
 
+def test_partial_records_left_by_a_crashed_host_reach_the_server_mirror_with_the_next_pull(world):
+    config = world.config()
+    controller = colab_control.Controller(config)
+    config.stage.mkdir(parents=True)
+    connection, runtime = open_runtime(world, config)
+    try:
+        crash = runtime / "out" / config.stream / "segment-0001" / "crashes" / "host-01-0001.record"
+        crash.parent.mkdir(parents=True)
+        crash.write_text("neowmind-run-record 1\nfailure 1 写不了走向文件\n")
+        controller.pull(connection, config.run_directory / "sessions" / "x")
+    finally:
+        connection.close()
+    assert (config.mirror / "segment-0001" / "crashes" / "host-01-0001.record").read_text() == crash.read_text()
+
+
 def test_files_the_mirror_dropped_stay_on_the_server_until_the_archive_holding_them_is_pulled(world):
     config = world.config()
     controller = colab_control.Controller(config)

@@ -72,6 +72,8 @@ internal static class ScenarioChecks
         ["autoplay-owner-dies"] = AutoplayOwnerDies,
         ["cancel-game-action"] = CancelGameAction,
         ["autoplay-choice-ends-combat"] = AutoplayChoiceEndsCombat,
+        ["discard-rampage"] = DiscardRampage,
+        ["shop-foul-potion"] = ShopFoulPotion,
     };
 
     public static int Run(string gameDir, string name, string? traceDir, string? socketPath)
@@ -82,6 +84,7 @@ internal static class ScenarioChecks
         }
         GameRuntime runtime = GameRuntime.Start(gameDir, languageOverride: null);
         Vocabulary vocabulary = Vocabulary.Build(runtime.Pack);
+        CardLevels cardLevels = CardLevels.Build();
         SelectionProbe.Install();
         if (traceDir != null)
         {
@@ -90,9 +93,9 @@ internal static class ScenarioChecks
         using Channel? client = socketPath == null ? null : Commands.Connect(socketPath);
         if (client != null)
         {
-            Commands.SendHello(client, runtime, vocabulary, ContentTable.Build(vocabulary), Wire.DefaultEntityLimit, Wire.DefaultCandidateLimit);
+            Commands.SendHello(client, runtime, vocabulary, ContentTable.Build(vocabulary, cardLevels), Wire.DefaultEntityLimit, Wire.DefaultCandidateLimit);
         }
-        Console.WriteLine(check(new Scenario(runtime, vocabulary, name, traceDir, client)).ToJsonString());
+        Console.WriteLine(check(new Scenario(runtime, vocabulary, cardLevels, name, traceDir, client)).ToJsonString());
         return 0;
     }
 
@@ -581,6 +584,92 @@ internal static class ScenarioChecks
         };
     }
 
+    // 弃牌堆里两张未升级的 Rampage，其中一张照它打出后的规则多了 5 点牌面伤害（15 对 10）；用头槌从弃牌堆选一张时，
+    // 两个候选动作所指的两条记录按各自的牌面分得清：只差在"伤害变量相对内容表同一级的差"那一格。
+    private static JsonObject DiscardRampage(Scenario scenario)
+    {
+        CardModel? plain = null;
+        CardModel? grown = null;
+        SubRun run = scenario.Play("rampage", (s, _) =>
+        {
+            Enter(s, RoomType.Monster);
+            s.Settle();
+            CombatState combat = CombatManager.Instance.DebugOnlyGetState()!;
+            s.RunGame(CardPileCmd.Add(combat.CreateCard<Headbutt>(s.Me), PileType.Hand), "手里放一张头槌");
+            plain = combat.CreateCard<Rampage>(s.Me);
+            grown = combat.CreateCard<Rampage>(s.Me);
+            grown.DynamicVars.Damage.BaseValue += grown.DynamicVars["Increase"].BaseValue;
+            s.RunGame(CardPileCmd.Add(plain, PileType.Discard), "弃牌堆放一张 10 伤的");
+            s.RunGame(CardPileCmd.Add(grown, PileType.Discard), "弃牌堆放一张 15 伤的");
+        }, [static binding => binding.Kind == BindingKind.PlayCard && binding.Card is Headbutt, binding => binding.Kind == BindingKind.PickCard && binding.Card == grown], stepLimit: 2);
+        SeenFrame selection = run.Frames.Single(static frame => frame.Occasion == Occasion.CardSelection);
+        JsonArray candidates = [];
+        List<int[]> rows = [];
+        for (int i = 0; i < selection.Kept.Length; i++)
+        {
+            Binding binding = selection.Bindings[selection.Kept[i]];
+            int pointer = CandidateInt(selection, i, CandidateField.FirstPointer);
+            int[] row = Enumerable.Range(0, Wire.EntityFieldCount).Select(field => EntityInt(selection.Frame, pointer, field)).ToArray();
+            rows.Add(row);
+            candidates.Add(new JsonObject
+            {
+                ["card"] = binding.Card!.Id.ToString(),
+                ["damage"] = (int)binding.Card.DynamicVars.Damage.BaseValue,
+                ["damage_change"] = row[EntityField.FirstValue + EntityValue.CardDamageChange],
+                ["block_change"] = row[EntityField.FirstValue + EntityValue.CardBlockChange],
+                ["other_change"] = row[EntityField.FirstValue + EntityValue.CardOtherChange],
+            });
+        }
+        return new JsonObject
+        {
+            ["candidates"] = candidates,
+            // 两条记录逐字段比，不同的字段下标（实体记录里从 0 起）。
+            ["differing_fields"] = rows.Count != 2
+                ? null
+                : new JsonArray(Enumerable.Range(0, Wire.EntityFieldCount).Where(field => rows[0][field] != rows[1][field]).Select(static field => (JsonNode)field).ToArray()),
+        };
+    }
+
+    // 带一瓶 Foul Potion 进普通商店：原版在货架界面没打开时能把它扔向商人，换 100 金币，这是一个模拟步。
+    // 反例：同一瓶药水在开局的 Neow 事件和休息点里不出使用的候选动作（照样能丢）。
+    private static JsonObject ShopFoulPotion(Scenario scenario)
+    {
+        static void Procure(RunSession s) => s.RunGame(PotionCmd.TryToProcure(ModelDb.Potion<FoulPotion>().ToMutable(), s.Me), "装一瓶 FoulPotion");
+
+        int goldBefore = 0;
+        SubRun shop = scenario.Play("shop-foul", (s, _) =>
+        {
+            Procure(s);
+            goldBefore = s.Me.Gold;
+            Enter(s, RoomType.Shop);
+        }, [Label("use_potion POTION.FOUL_POTION")], stepLimit: 1);
+        SeenFrame shopFrame = shop.Frames.First(static frame => frame.Occasion == Occasion.Shop);
+        JsonObject elsewhere = [];
+        foreach ((string label, RoomType? room) in ((string, RoomType?)[])[("neow", null), ("rest_site", RoomType.RestSite)])
+        {
+            SubRun run = scenario.Play($"foul-{label}", (s, _) =>
+            {
+                Procure(s);
+                if (room is { } entered)
+                {
+                    Enter(s, entered);
+                }
+            }, [], stepLimit: 1);
+            SeenFrame first = run.Frames[0];
+            elsewhere[label] = new JsonObject { ["occasion"] = first.Occasion.ToString(), ["labels"] = Labels(first) };
+        }
+        return new JsonObject
+        {
+            ["shop_labels"] = Labels(shopFrame),
+            ["chosen"] = shopFrame.Bindings[shopFrame.Chosen].Label,
+            ["gold_change"] = shop.Me.Gold - goldBefore,
+            ["steps"] = shop.Outcome!.Steps,
+            ["end_reason"] = RunRecord.EndReasonName(shop.Outcome.EndReason),
+            ["potions_after"] = new JsonArray(shop.Me.PotionSlots.OfType<PotionModel>().Select(static potion => (JsonNode)potion.Id.ToString()).ToArray()),
+            ["elsewhere"] = elsewhere,
+        };
+    }
+
     // 第一行的抽牌堆一侧：抽牌堆里两张同样的牌（同一张卡，本场都没改过），手里放一张从抽牌堆选一张攻击牌进手牌的牌，打出它，
     // 选第一个指向这两张的候选动作。两局只对调这两张在隐藏的抽牌顺序里的先后。
     private static JsonObject DrawPileTwins(Scenario scenario)
@@ -994,7 +1083,7 @@ internal static class ScenarioChecks
     // ---------- 一局 ----------
 
     /// <summary>一次布置好的打法：开局、布置、经 <see cref="RunSession" /> 打到结局或停下。</summary>
-    private sealed class Scenario(GameRuntime runtime, Vocabulary vocabulary, string name, string? traceDir, Channel? client)
+    private sealed class Scenario(GameRuntime runtime, Vocabulary vocabulary, CardLevels cardLevels, string name, string? traceDir, Channel? client)
     {
         public Vocabulary Vocabulary => vocabulary;
 
@@ -1022,7 +1111,7 @@ internal static class ScenarioChecks
             Channel? asked = recorded == null ? client : null;
             ScriptedSource source = new(wanted, avoid, recorded == null ? null : new RecordDecisionSource(recorded), asked == null ? null : new ChannelDecisionSource(asked));
             SubRun sub = new(source);
-            RunSession session = new(runtime, vocabulary, Wire.DefaultEntityLimit, Wire.DefaultCandidateLimit);
+            RunSession session = new(runtime, vocabulary, cardLevels, Wire.DefaultEntityLimit, Wire.DefaultCandidateLimit);
             CharacterModel character = ModelDb.Character<Ironclad>();
             RunHeader header = Commands.Header(vocabulary, Wire.DefaultEntityLimit, Wire.DefaultCandidateLimit, seed, ascension, character, stepLimit);
             using StreamWriter? trace = traceDir == null

@@ -40,6 +40,9 @@ internal enum ExitCode
 
     /// <summary>置换检查不通过：打乱抽牌堆、改写随机流之后观测变了。</summary>
     PermutationMismatch = 12,
+
+    /// <summary>按半截对局记录重走，没有重现记录末尾的故障：走到要下一个决策还没出错，或者这一局正常结束了。</summary>
+    FailureNotReproduced = 13,
 }
 
 /// <summary>让宿主带着指定退出码结束的错误。消息写到标准错误。</summary>

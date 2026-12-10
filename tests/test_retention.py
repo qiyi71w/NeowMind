@@ -151,6 +151,24 @@ def test_records_whose_pack_is_gone_from_the_archive_are_packed_again_before_the
     assert "records/run-1.json" in packed_names(archive / "runs" / "s" / "segment-0002") or (killed / "records" / "run-1.json").is_file()
 
 
+def test_partial_records_of_crashed_hosts_are_packed_with_the_segment_and_the_evaluation_before_they_are_cleared(tmp_path):
+    out, archive = tmp_path / "out", tmp_path / "archive"
+    finished_run(out)
+    segment = out / "segment-0001" / "crashes" / "host-01-0001.record"
+    evaluation = out / "evaluations" / "point-1" / "crashes" / "session-0001-host-02-0001.record"
+    for path in (segment, evaluation):
+        path.parent.mkdir(parents=True)
+        path.write_text("neowmind-run-record 1\nfailure 1 写不了走向文件\n")
+
+    archive_run(out, Storage(archive=archive))
+
+    base = archive / "runs" / "s"
+    for pack, member in ((base / "segment-0001" / "crashes.tar.zst", "crashes/host-01-0001.record"), (base / "evaluations" / "point-1" / "crashes.tar.zst", "crashes/session-0001-host-02-0001.record")):
+        with tarfile.open(pack) as packed:
+            assert member in packed.getnames()
+    assert not segment.parent.exists() and not evaluation.parent.exists()
+
+
 def test_a_stream_name_that_is_not_one_directory_name_is_refused_before_archiving(tmp_path):
     out, archive = tmp_path / "out", tmp_path / "archive"
     finished_run(out, stream="../escape")

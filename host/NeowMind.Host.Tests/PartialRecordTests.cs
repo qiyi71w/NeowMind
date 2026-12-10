@@ -1,0 +1,132 @@
+using NeowMind.Protocol;
+using Xunit;
+
+namespace NeowMind.Host.Tests;
+
+/// <summary>
+/// 一局当中出错停下的宿主留下的半截对局记录，和 replay 对它的三种判定。故障只用 serve 和 replay 都有的走向文件选项给出：
+/// 走向文件的目标是写不进去的 /dev/full，打开时不出错，写这一局的第一行走向时才报磁盘满。serve 在第 0 步的动作选定、
+/// 记进对局记录之后写第一行走向，所以故障在一次客户端决策之后。这些测试只验判定逻辑；局内由游戏状态决定的故障本机造不出来。
+/// </summary>
+public class PartialRecordTests(CrashedServe crashed) : IClassFixture<CrashedServe>
+{
+    [Fact]
+    public void serve一局当中出错停下时_给定路径下留下这一局的半截对局记录_末行是这个错误_打完的那一局不写()
+    {
+        Assert.False(crashed.RecordAfterCompletedRun);
+        Assert.Equal(1, crashed.ExitCode);
+        Assert.Equal(FaultCode.Internal, crashed.Fault.Code);
+        string[] lines = crashed.Lines;
+        Assert.Equal("neowmind-run-record 1", lines[0]);
+        Assert.Contains($"seed {CrashedServe.Seed}", lines);
+        string[][] steps = lines.Where(static line => line.StartsWith("step ", StringComparison.Ordinal)).Select(static line => line.Split(' ')).ToArray();
+        Assert.Equal(crashed.ClientDecisions, steps.Count(static step => step[2] == "client"));
+        Assert.True(crashed.ClientDecisions >= 1);
+        Assert.DoesNotContain(lines, static line => line.StartsWith("outcome ", StringComparison.Ordinal));
+        Assert.Equal($"failure 1 {crashed.Fault.Message}", lines[^1]);
+        Assert.StartsWith("写不了走向文件", crashed.Fault.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void 照半截记录重走_同一个故障条件下出了退出码和错误信息都相同的错_判为重现()
+    {
+        HostRun replay = HostRun.Execute(["replay", "--record", crashed.Record, "--trace-out", crashed.FailingTrace]);
+
+        Assert.True(replay.ExitCode == 0, replay.Error);
+        Assert.Contains($"failure_reproduced steps={crashed.Steps} exit_code=1 message={crashed.Fault.Message}", replay.Output, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void 照半截记录重走_不给故障条件_逐行核对走完记录里的每一步_到要下一个决策时判为没重现()
+    {
+        HostRun replay = HostRun.Execute(["replay", "--record", crashed.Record]);
+
+        Assert.True(replay.ExitCode == 13, replay.Error);
+        Assert.Contains($"failure_not_reproduced steps={crashed.Steps} stopped_at=next_decision recorded_exit_code=1 recorded_message={crashed.Fault.Message}", replay.Output, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void 照半截记录重走_出了信息不同的错_照这个错退出并打出记录里的那一个()
+    {
+        using TemporaryDirectory work = new();
+        string other = Path.Combine(work.Path, "other.trace");
+        File.CreateSymbolicLink(other, "/dev/full");
+
+        HostRun replay = HostRun.Execute(["replay", "--record", crashed.Record, "--trace-out", other]);
+
+        Assert.Equal(1, replay.ExitCode);
+        Assert.Contains($"failure_differs recorded_exit_code=1 recorded_message={crashed.Fault.Message}", replay.Output, StringComparison.Ordinal);
+        Assert.Contains("写不了走向文件", replay.Error, StringComparison.Ordinal);
+        Assert.Contains(other, replay.Error, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void 半截记录写不出来时_宿主照常以原来的错误退出()
+    {
+        using TemporaryDirectory work = new();
+        string traces = Path.Combine(work.Path, "traces");
+        Directory.CreateDirectory(traces);
+        File.CreateSymbolicLink(Path.Combine(traces, $"run-{1:x16}.trace"), "/dev/full");
+        // 要写半截记录的目录所在的位置是一个普通文件：建不了目录。
+        string blocker = Path.Combine(work.Path, "not-a-directory");
+        File.WriteAllText(blocker, "");
+        using HostSession session = HostSession.Start(work.Path, ["--trace-dir", traces, "--crash-record", Path.Combine(blocker, "crash.record")]);
+
+        Fault fault = Assert.Throws<HostFaultException>(() => session.Play(CrashedServe.Seed, 0, CrashedServe.Ironclad, stepLimit: 100, runId: 1, static _ => 0)).Fault;
+
+        Assert.Equal(FaultCode.Internal, fault.Code);
+        Assert.StartsWith("写不了走向文件", fault.Message, StringComparison.Ordinal);
+        Assert.Equal(1, session.WaitForExit());
+    }
+}
+
+/// <summary>一次 serve：先正常打完一局，再打一局在写第一行走向时出错停下，留下半截对局记录。几条测试共用。</summary>
+public sealed class CrashedServe : IDisposable
+{
+    public const string Seed = "YJEEMT76YSMP";
+    public const string Ironclad = "model:CHARACTER.IRONCLAD";
+    private const ulong CrashedRun = 1;
+
+    private readonly TemporaryDirectory _work = new();
+
+    public CrashedServe()
+    {
+        string traces = Path.Combine(_work.Path, "traces");
+        Directory.CreateDirectory(traces);
+        FailingTrace = Path.Combine(traces, $"run-{CrashedRun:x16}.trace");
+        File.CreateSymbolicLink(FailingTrace, "/dev/full");
+        Record = Path.Combine(_work.Path, "crashes", "host-01-0001.record");
+        using HostSession session = HostSession.Start(_work.Path, ["--trace-dir", traces, "--crash-record", Record]);
+        session.Play(Seed, 0, Ironclad, stepLimit: 3, runId: 0, static _ => 0);
+        RecordAfterCompletedRun = File.Exists(Record);
+        Fault = Assert.Throws<HostFaultException>(() => session.Play(Seed, 0, Ironclad, stepLimit: 100, runId: CrashedRun, _ =>
+        {
+            ClientDecisions++;
+            return 0;
+        })).Fault;
+        ExitCode = session.WaitForExit();
+        Lines = File.ReadAllLines(Record);
+        Steps = Lines.Count(static line => line.StartsWith("step ", StringComparison.Ordinal));
+    }
+
+    /// <summary>出错那一局的走向文件：指向 /dev/full 的链接。</summary>
+    public string FailingTrace { get; }
+
+    public string Record { get; }
+
+    /// <summary>正常打完第一局之后，半截记录的路径上有没有文件。</summary>
+    public bool RecordAfterCompletedRun { get; }
+
+    public Fault Fault { get; }
+
+    public int ExitCode { get; }
+
+    public int ClientDecisions { get; private set; }
+
+    public string[] Lines { get; }
+
+    /// <summary>半截记录里的步数。</summary>
+    public int Steps { get; }
+
+    public void Dispose() => _work.Dispose();
+}
