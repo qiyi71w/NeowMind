@@ -38,7 +38,10 @@ def update(change):
         path = root / "colab.json"
         state = json.loads(path.read_text())
         result = change(state)
-        path.write_text(json.dumps(state))
+        # 先写临时文件再换名：不拿锁读这份状态的（本程序的其他命令、测试）读到的总是完整的一份。
+        temporary = root / "colab.json.tmp"
+        temporary.write_text(json.dumps(state))
+        os.replace(temporary, path)
         return result
 
 arguments = sys.argv[1:]
@@ -374,7 +377,8 @@ def world(tmp_path, monkeypatch):
                 fcntl.flock(lock, fcntl.LOCK_EX)
                 state = self.colab()
                 state.update(changes)
-                (fake / "colab.json").write_text(json.dumps(state))
+                (fake / "colab.json.tmp").write_text(json.dumps(state))
+                os.replace(fake / "colab.json.tmp", fake / "colab.json")
 
     return World()
 

@@ -130,7 +130,7 @@ def ledgers(segment: Path) -> list:
 
 
 def booked_after_kill(segment: Path) -> int:
-    """被杀的训练段里各台宿主落了账的完成步。被杀的那一刻刚建好、还没写进内容的账本（空文件）没落过账。"""
+    """训练段里各台宿主落了账的完成步。训练段被杀或中止的那一刻刚建好、还没写进内容的账本（空文件）没落过账。"""
     return sum(read_ledger(path).completed for path in (segment / "ledgers").iterdir() if path.stat().st_size)
 
 
@@ -398,7 +398,7 @@ def test_after_a_step_that_could_not_be_settled_training_goes_back_to_the_last_c
     # 中断记在检查点之外。作废的步取收场记录和各台宿主账本里大的那个：中止时别的宿主可能已经落账、还没回报。
     (entry,) = lines(out / "interruptions.jsonl")
     assert (entry["segment"], entry["result"], entry["resumed_from"]) == (1, "ambiguous_step", path.name)
-    booked = sum(book.completed for book in ledgers(out / "segment-0001"))
+    booked = booked_after_kill(out / "segment-0001")
     assert entry["lost_simulation_steps"] == max(broken["simulation_steps"], booked) - state["simulation_steps"] and entry["lost_seconds"] >= 0
 
 
@@ -662,7 +662,7 @@ def test_lost_steps_count_steps_a_host_had_booked_but_not_reported_when_the_segm
     crash = {"slot": 2, "launch": 1, "step": 400, "phase": "in_flight"}
     assert run(fake_host, out, 10**9, crashes=[stall, crash]).returncode == 3
     broken = record(out)
-    booked = sum(book.completed for book in ledgers(out / "segment-0001"))
+    booked = booked_after_kill(out / "segment-0001")
     assert booked > broken["simulation_steps"] and not checkpoints(out)
 
     done = run(fake_host, out, 600)
