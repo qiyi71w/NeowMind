@@ -108,6 +108,9 @@ internal sealed class LockstepRecord
     /// <summary>第 0 局里序号小于截止序号的输入，按发生的先后。</summary>
     public required IReadOnlyList<RecordedInput> Inputs { get; init; }
 
+    /// <summary>读过的文件：事件流和档案副本的各个文件。重走的输出不能写到它们上面。</summary>
+    public required IReadOnlyList<string> Files { get; init; }
+
     /// <summary>
     /// 读一份对拍记录。
     /// </summary>
@@ -147,6 +150,7 @@ internal sealed class LockstepRecord
             ProfileFiles = profile,
             ProfileSha256 = profileSha,
             Inputs = CollectInputs(events, untilSeq),
+            Files = [Path.Combine(recordDir, EventsFile), .. profile.Keys.Select(relative => Path.Combine(recordDir, ProfileCopyDir, AccountPrefix + relative))],
         };
     }
 
@@ -273,7 +277,12 @@ internal sealed class LockstepRecord
                     inputs.Add(new RecordedInput { Seq = seq, EventKind = kind, Kind = InputKind.ActReady, Event = e });
                     break;
                 case "merchant_purchase":
-                    inputs.Add(new RecordedInput { Seq = seq, EventKind = kind, Kind = InputKind.MerchantPurchase, Event = e });
+                    // 遗物替玩家买下的（LordsParasol 进店就把货架买空，不花金币）不是输入：宿主进同一家店时游戏照样买，
+                    // 买的每一件仍是比对点。之后它要玩家选一张牌删，那次选牌的结果照旧是输入。
+                    if (e["ignore_cost"]?.GetValue<bool>() != true)
+                    {
+                        inputs.Add(new RecordedInput { Seq = seq, EventKind = kind, Kind = InputKind.MerchantPurchase, Event = e });
+                    }
                     break;
                 // 商店删牌开始选牌（merchant_card_removal）是买删牌服务的一部分，不是另一个输入。
             }

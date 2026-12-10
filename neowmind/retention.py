@@ -31,9 +31,21 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 
 from neowmind.checkpoint import KIND_EVALUATION, KIND_MILESTONE, KIND_RESUME, RESUME_KEPT, CheckpointError, list_checkpoints, read_checkpoint
-from neowmind.evaluation import ASCENSIONS, DEVELOPMENT_PREFIX, EVALUATION_INTERVAL, EVALUATIONS, checkpoint_run_kind
+from neowmind.evaluation import (
+    ASCENSIONS,
+    DEVELOPMENT_PREFIX,
+    EVALUATION_INTERVAL,
+    EVALUATIONS,
+    HISTORY_SEPARATOR,
+    RUN_KINDS,
+    RUN_TRIAL,
+    checkpoint_run_kind,
+    evaluation_pools,
+    run_end,
+)
+from neowmind.evaluation_pools import DEVELOPMENT
 from neowmind.files import PARTIAL_SUFFIX, sync_directory, write_json, write_json_lines
-from neowmind.qualification import ROUND_FILE
+from neowmind.qualification import HOST_CANDIDATE_LIMIT, ROUND_FILE
 from neowmind.sampler import RESULT_PROBE, RESULT_REFUSED, RESULT_STOPPED, RESULT_TARGET
 
 REPOSITORY = Path(__file__).resolve().parents[1]
@@ -51,8 +63,8 @@ HOST_BUILDS = "host-builds"
 SUMMARIES_FILE = "summaries.jsonl"
 BATCHES_FILE = "batches.jsonl"
 # 一个文件一局（或一次启动）的目录。归档时各打成一个 zstd 压缩的 tar：往另一块盘逐个拷，每个文件约 30 ms；对局记录
-# 压缩后约为原来的 1/3.5。
-BULK_DIRECTORIES = ("records", "states", "decisions", "ledgers", "logs")
+# 压缩后约为原来的 1/3.5。crashes/ 是宿主在一局当中出错停下时留下的半截对局记录，一次启动至多一份。
+BULK_DIRECTORIES = ("records", "states", "decisions", "ledgers", "logs", "crashes")
 _BULK_TAR = re.compile(rf"(?:{'|'.join(BULK_DIRECTORIES)})(?:\.\d+)?\.tar\.zst")
 _SEGMENT = re.compile(r"segment-(\d{4})")
 
@@ -73,6 +85,8 @@ ARCHIVE_VARIABLE = "NEOWMIND_ARCHIVE_DIR"
 BACKUP_VARIABLE = "NEOWMIND_BACKUP_DIR"
 LOCKSTEP_VARIABLE = "NEOWMIND_LOCKSTEP_DIR"
 WORKING_DISKS_VARIABLE = "NEOWMIND_WORKING_DISKS"
+# 设成 1：存档的目录是暂存区，包会被别处拉走（Colab 运行时上），归档不核对归档索引列着的包都在这个目录里。
+STAGING_VARIABLE = "NEOWMIND_ARCHIVE_STAGING"
 DRIVE_RECEIPT_VARIABLE = "NEOWMIND_DRIVE_RECEIPT"
 
 
@@ -93,6 +107,7 @@ class Storage:
     robocopy 写，由 Google Drive 桌面版同步上去，WSL 里不存任何凭据；也可以是 WSL 里挂上的路径。
     lockstep：对拍记录和比对结果的目录。
     working_disks：另外几处限制训练目录可用空间的盘，例如 WSL 的虚拟磁盘文件所在的那个 Windows 盘。
+    staging：archive 是暂存区（Colab 运行时上的存档目录），里面的包会被拉走：归档不核对索引列着的包都在那里。
     drive_receipt：Colab 运行时上服务器写的凭证（见 DriveReceipt）。设了它，Drive 上那一份就是服务器从 archive 拉走、
     转存的完整存档，训练程序这里不放备份；和 backup 只能设一个。
     """
@@ -101,6 +116,7 @@ class Storage:
     backup: str | None = None
     lockstep: Path | None = None
     working_disks: tuple[Path, ...] = ()
+    staging: bool = False
     drive_receipt: Path | None = None
 
     @classmethod
@@ -110,7 +126,8 @@ class Storage:
             return Path(value) if value else None
 
         disks = tuple(Path(part) for part in environ.get(WORKING_DISKS_VARIABLE, "").split(os.pathsep) if part)
-        return cls(path(ARCHIVE_VARIABLE), environ.get(BACKUP_VARIABLE) or None, path(LOCKSTEP_VARIABLE), disks, path(DRIVE_RECEIPT_VARIABLE))
+        staging = environ.get(STAGING_VARIABLE) == "1"
+        return cls(path(ARCHIVE_VARIABLE), environ.get(BACKUP_VARIABLE) or None, path(LOCKSTEP_VARIABLE), disks, staging, path(DRIVE_RECEIPT_VARIABLE))
 
 
 @dataclass(frozen=True)
@@ -243,13 +260,26 @@ def annotate(out: Path, *, purpose: str | None = None, void: str | None = None, 
     return annotations
 
 
-# ---- 归档的状态：检查点的索引、拷过去的文件、打过的包、Google Drive 上末尾的那份 ----
+# ---- 归档的状态 ----
+# checkpoints：检查点的索引。copied：拷进存档的单个文件和拷时的大小、修改时刻。packed：训练目录里每个要打包的目录（按路径）
+# 现在这份内容打进的包：tars 是这份内容分几次打的全部包，tar 是最新的一个。pack_names：每个路径用过的包名，打新包按它
+# 接着编号，不覆盖已有的包（评测结果改了名之后，同一个路径下又有新的一份内容）。stale：改了名的评测结果在存档里留下、
+# 下次归档要删的单个文件。removed：从存档里删掉、之后没再拷过的单个文件，往外置硬盘拷时在那边也删掉。backup_tail：
+# Google Drive 上末尾的那一份检查点。
 
 
 def read_state(out: Path) -> dict:
+    """训练目录（或存档里）的归档索引。旧版本归档从存档放回来的训练目录时，把里面的包当单个文件记进过 copied：包名从
+    copied、stale、removed 里去掉，包只按 packed 和 pack_names 记，不会当成过期的单个文件从存档里删掉。"""
     path = out / ARCHIVE_STATE
     state = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-    return {"format": ARCHIVE_FORMAT, "checkpoints": {}, "copied": {}, "packed": {}, "backup_tail": None, "last_archive": None, **state}
+    defaults = {"checkpoints": {}, "copied": {}, "packed": {}, "pack_names": {}, "stale": [], "removed": [], "backup_tail": None, "last_archive": None}
+    state = {"format": ARCHIVE_FORMAT, **defaults, **state}
+    packs = {name for names in state["pack_names"].values() for name in names} | {tar for entry in state["packed"].values() for tar in entry["tars"]}
+    state["copied"] = {relative: value for relative, value in state["copied"].items() if relative not in packs}
+    state["stale"] = [relative for relative in state["stale"] if relative not in packs]
+    state["removed"] = [relative for relative in state["removed"] if relative not in packs]
+    return state
 
 
 def write_state(out: Path, state: dict) -> None:
@@ -603,20 +633,41 @@ CHECKPOINT_BYTES = {"128x4": 24_181_179, "192x4": 49_176_059, "256x4": 82_822_52
 WEIGHTS_BYTES = {"128x4": 6_041_411, "192x4": 12_290_115, "256x4": 20_701_699, "256x6": 27_027_727}
 HOST_BUILD_BYTES = 80_000_000
 EVALUATION_GAMES_PER_POINT = DEVELOPMENT_PREFIX * len(ASCENSIONS)  # 开发池前 500 个种子，两个进阶各一遍
-# 评测局的数据还没有实测：按一局 1,000 步，每步的决策细节按候选动作的上限 128 个、每个分数和概率各 4 字节，加价值头 8 个数估，偏大。
+# 评测局的数据还没有实测：按一局 1,000 步，每步的决策细节按候选动作的上限、每个分数和概率各 4 字节，加价值头 8 个数估，偏大。
 EVALUATION_STEPS_PER_GAME = 1_000
-DECISION_BYTES_PER_STEP = 128 * 8 + 32
+VALUE_BYTES_PER_STEP = 8 * 4
 EVALUATION_RESULT_BYTES_PER_GAME = 1_000
 
 
+def decision_bytes_per_step(candidate_limit: int) -> int:
+    """评测局每步的决策细节：每个候选动作的分数和概率各一个 float32（按候选动作的上限补齐），加价值头的 8 个 float32。"""
+    return candidate_limit * 2 * 4 + VALUE_BYTES_PER_STEP
+
+
+def end_pool_reads(kind: str, start: int, target: int) -> list[int]:
+    """从累计模拟步 start（不含）走到 target（含）经过的每个评测点上，开发池之外另读的池的种子数（没另读的点是 0）。"""
+    points = set(range((start // EVALUATION_INTERVAL + 1) * EVALUATION_INTERVAL, target + 1, EVALUATION_INTERVAL))
+    end = run_end(kind)
+    if end is not None and start < end <= target:
+        points.add(end)
+    return [sum(count for pool, count in evaluation_pools(kind, point) if pool != DEVELOPMENT) for point in sorted(points)]
+
+
 def estimate_run(
-    *, rate: float, network_size: str, target_steps: int, start_steps: int = 0, segment_hours: float = 8.0, end_pool_seeds: int = 0
+    *,
+    rate: float,
+    network_size: str,
+    target_steps: int,
+    start_steps: int = 0,
+    segment_hours: float = 8.0,
+    run_kind: str = RUN_TRIAL,
+    candidate_limit: int = HOST_CANDIDATE_LIMIT,
 ) -> dict:
     """估一遍训练（从 start_steps 到 target_steps）要占多少盘，单位字节。
 
     rate 是训练速率（模拟步/秒）；segment_hours 是一个训练段最长跑多久（训练目录里同时只有一个训练段的大文件）；
-    end_pool_seeds 是这一段里另读的池的种子数合计（探索阶段各遍终点 2,000；最终那一遍每段终点 4,000，5 亿到 10 亿这一段
-    连 7.5 亿步那次是 8,000），两个进阶各打一遍。
+    run_kind 定各评测点另读哪些池（探索阶段那一遍的终点读探索池，最终那一遍各段终点和 7.5 亿步读封存池），两个进阶各打一遍。
+    candidate_limit 是帧的候选动作个数上限，评测局的决策细节按它补齐。
     archive 是另一块盘上的完整存档，backup 是 Google Drive 上那一份，working 是训练目录里同时要有的。
     """
     if network_size not in CHECKPOINT_BYTES:
@@ -631,9 +682,11 @@ def estimate_run(
     milestones = math.floor(hours)
     points = target_steps // EVALUATION_INTERVAL - start_steps // EVALUATION_INTERVAL
     evaluation_checkpoints = points + (1 if target_steps % EVALUATION_INTERVAL else 0)
-    games = evaluation_checkpoints * EVALUATION_GAMES_PER_POINT + 2 * end_pool_seeds
-    per_game = EVALUATION_STEPS_PER_GAME * (RECORD_BYTES_PER_STEP + STATE_BYTES_PER_STEP + DECISION_BYTES_PER_STEP)
-    archived_per_game = EVALUATION_STEPS_PER_GAME * (RECORD_BYTES_PER_STEP / RECORD_COMPRESSION + STATE_BYTES_PER_STEP / STATE_COMPRESSION + DECISION_BYTES_PER_STEP)
+    reads = end_pool_reads(run_kind, start_steps, target_steps)
+    games = evaluation_checkpoints * EVALUATION_GAMES_PER_POINT + 2 * sum(reads)
+    decision = decision_bytes_per_step(candidate_limit)
+    per_game = EVALUATION_STEPS_PER_GAME * (RECORD_BYTES_PER_STEP + STATE_BYTES_PER_STEP + decision)
+    archived_per_game = EVALUATION_STEPS_PER_GAME * (RECORD_BYTES_PER_STEP / RECORD_COMPRESSION + STATE_BYTES_PER_STEP / STATE_COMPRESSION + decision)
     segments = math.ceil(hours / segment_hours)
     segment_steps = min(steps, segment_hours * 3600 * rate)
     archive = (
@@ -651,10 +704,11 @@ def estimate_run(
         + (RESUME_KEPT + 1 + evaluation_checkpoints) * checkpoint
         + 2 * weights
         + HOST_BUILD_BYTES
-        + (EVALUATION_GAMES_PER_POINT + 2 * end_pool_seeds) * per_game
+        + (EVALUATION_GAMES_PER_POINT + 2 * max(reads, default=0)) * per_game
     )
     return {
         "rate": rate,
+        "run_kind": run_kind,
         "network_size": network_size,
         "start_steps": start_steps,
         "target_steps": target_steps,
@@ -855,8 +909,9 @@ def _plain_owner(info: tarfile.TarInfo) -> tarfile.TarInfo:
 
 
 def _directory_contents(directory: Path) -> tuple[list[Path], int, str]:
-    """目录里的文件（排好序）、合计字节、文件清单的摘要（相对路径、大小、修改时刻）。清单变了，就有还没打进包的东西。"""
-    files = sorted(path for path in directory.rglob("*") if path.is_file())
+    """目录里的文件（排好序）、合计字节、文件清单的摘要（相对路径、大小、修改时刻）。清单变了，就有还没打进包的东西。
+    写到一半的临时文件（宿主写半截对局记录时先写的 .tmp）不算：它们不是写完的文件，不进包。"""
+    files = sorted(path for path in directory.rglob("*") if path.is_file() and not path.name.endswith(PARTIAL_SUFFIX))
     digest = hashlib.sha256()
     size = 0
     for path in files:
@@ -872,6 +927,46 @@ def _in_pack(state: dict, relative: str, listing: str, destination: Path) -> boo
     return packed is not None and packed["listing"] == listing and (destination / packed["tar"]).is_file()
 
 
+def _still_in_directory(directory: Path, entry: dict, tar: str, listing: str) -> bool:
+    """一个不在了的包里的文件都还在训练目录的这个目录里（这次整个目录另打一个包）：包里记了文件名的按名字看；没记的，只有
+    它是这份内容最新的那个包、目录的文件清单和打它时一样才算。"""
+    member = (entry.get("members") or {}).get(tar)
+    if member is not None:
+        return all((directory / name).is_file() for name in member["files"])
+    return tar == entry["tar"] and entry["listing"] == listing
+
+
+def _account_for_packs(out: Path, destination: Path, state: dict, bulks: list[tuple[str, list[Path], int, str]], carried: list[str]) -> None:
+    """归档索引列着的包都要在另一块盘上，或者这次从训练目录照原名拷过去（训练目录是从完整副本放回来的）。不在的包里的
+    文件都还在训练目录里、这次另打进新包的，从索引里去掉那个包名。剩下的就是换了一块没有它们的盘：不补，抛 RetentionError
+    列出这块盘上缺的全部包，什么都不拷。"""
+    listings = {relative: listing for relative, _, _, listing in bulks}
+    absent: list[str] = []
+    healed: dict[str, list[str]] = {}
+    lost = False
+    for relative, entry in state["packed"].items():
+        for tar in entry["tars"]:
+            if (destination / tar).is_file():
+                continue
+            absent.append(tar)
+            if tar in carried:
+                continue
+            if relative in listings and _still_in_directory(out / relative, entry, tar, listings[relative]):
+                healed.setdefault(relative, []).append(tar)
+            else:
+                lost = True
+    if lost:
+        raise RetentionError(
+            f"存档的目录 {destination} 上没有归档索引列着的 {len(absent)} 个包：{'、'.join(sorted(absent))}。换了存档盘时，先把原来那块盘"
+            "（或外置硬盘上的完整副本）上这一遍的目录整个拷过去，再归档"
+        )
+    for relative, tars in healed.items():
+        entry = state["packed"][relative]
+        entry["tars"] = [tar for tar in entry["tars"] if tar not in tars]
+        if "members" in entry:
+            entry["members"] = {tar: member for tar, member in entry["members"].items() if tar not in tars}
+
+
 # ---- 归档 ----
 
 
@@ -882,9 +977,23 @@ def _bulk(relative: PurePosixPath) -> bool:
     return relative.name in BULK_DIRECTORIES
 
 
-def _plan(out: Path, destination: Path, state: dict) -> tuple[list[str], list[tuple[str, list[Path], int, str]]]:
-    """这次要拷的：单个的文件（新的或改过的），要打包的目录（新的、里面变了的、包不在另一块盘上了的）。"""
+def _moved_into_history(relative: str, packs: set[str]) -> bool:
+    """训练目录里这个文件是存档自己的包，随评测结果改名进了历史目录（训练目录是从存档放回来的，之后重评过）：把历史目录名
+    换回结果目录名，就是归档索引里的一个包名。存档里它还在原来的名字下，归档索引的历史项也按原来的名字找它。"""
+    parts = PurePosixPath(relative).parts
+    if len(parts) < 3 or parts[0] != EVALUATIONS or HISTORY_SEPARATOR not in parts[1]:
+        return False
+    return PurePosixPath(parts[0], parts[1].split(HISTORY_SEPARATOR, 1)[0], *parts[2:]).as_posix() in packs
+
+
+def _plan(out: Path, destination: Path, state: dict) -> tuple[list[str], list[tuple[str, list[Path], int, str]], list[str]]:
+    """这次要拷的：单个的文件（新的或改过的），要打包的目录（新的、里面变了的、包不在另一块盘上了的），以及训练目录里
+    另一块盘上还没有的存档自己的包。训练目录是从存档放回来的时候，里面有存档自己的包：它们按归档索引是存档的包，不当作
+    单个文件拷、不记进 copied；归档到一块没有它们的盘（例如换了新盘）时照原名拷过去，索引列着的包都在那块盘上。重评之后
+    随结果目录改名进了历史目录的那些，按改名前的名字认，也不当作单个文件拷。"""
+    packs = {name for names in state["pack_names"].values() for name in names} | {tar for entry in state["packed"].values() for tar in entry["tars"]}
     files: list[str] = []
+    carried: list[str] = []
     bulks: list[tuple[str, list[Path], int, str]] = []
     for directory, names, filenames in os.walk(out):
         here = PurePosixPath(Path(directory).relative_to(out).as_posix())
@@ -901,18 +1010,28 @@ def _plan(out: Path, destination: Path, state: dict) -> tuple[list[str], list[tu
             relative = str(here / name)
             if name.endswith(PARTIAL_SUFFIX) or relative == ARCHIVE_STATE:
                 continue
+            if relative in packs:
+                if not (destination / relative).is_file():
+                    carried.append(relative)
+                continue
+            if _moved_into_history(relative, packs):
+                continue
             status = (out / relative).stat()
             if state["copied"].get(relative) != [status.st_size, status.st_mtime_ns] or not (destination / relative).exists():
                 files.append(relative)
-    return sorted(files), bulks
+    return sorted(files), bulks, sorted(carried)
 
 
 def _pack(out: Path, relative: str, members: list[Path], size: int, listing: str, destination: Path, state: dict) -> None:
     """把训练目录里的一个目录打成一个 zstd 压缩的 tar，写到另一块盘上，读回来核对。目录里又多了东西、或者包不在了时
-    另打一个带序号的。"""
+    另打一个；这个路径打过包就带序号，序号按这个路径用过的包名接着编，不覆盖已有的包。评测结果下的目录另记每个包里的文件名
+    和打包时刻（members）：同一组重评时每局文件的名字不变，Colab 控制端换会话时按打包时刻分清包里的是哪一次评测的，逐组核对
+    评完的组的每局文件都进了存档。"""
+    packed_at = time.time()
     packed = state["packed"].get(relative)
     tars = packed["tars"] if packed else []
-    name = f"{relative}.tar.zst" if not tars else f"{relative}.{len(tars) + 1}.tar.zst"
+    used = state["pack_names"].setdefault(relative, list(tars))
+    name = f"{relative}.tar.zst" if not used else f"{relative}.{len(used) + 1}.tar.zst"
     target = destination / name
     target.parent.mkdir(parents=True, exist_ok=True)
     partial = target.with_name(target.name + PARTIAL_SUFFIX)
@@ -927,7 +1046,12 @@ def _pack(out: Path, relative: str, members: list[Path], size: int, listing: str
     os.replace(partial, target)
     if _sha256(target) != writer.digest.hexdigest():
         raise RetentionError(f"打到 {target} 的包读回来和写下的不一样")
-    state["packed"][relative] = {"files": len(members), "bytes": size, "listing": listing, "tar": name, "tars": [*tars, name]}
+    used.append(name)
+    entry = {"files": len(members), "bytes": size, "listing": listing, "tar": name, "tars": [*tars, name]}
+    if PurePosixPath(relative).parts[0] == EVALUATIONS:
+        files = [path.relative_to(source).as_posix() for path in members]
+        entry["members"] = {**(packed or {}).get("members", {}), name: {"packed_at": packed_at, "files": files}}
+    state["packed"][relative] = entry
 
 
 def _claim(destination: Path, first: dict) -> None:
@@ -948,6 +1072,41 @@ def _packed(state: dict, relative: str, directory: Path, destination: Path) -> b
     """这个目录的内容都已经打进另一块盘上还在的包里（空目录没什么要打的）。"""
     members, _, listing = _directory_contents(directory)
     return not members or _in_pack(state, relative, listing, destination)
+
+
+def move_results(out: Path, source: Path, target: Path) -> None:
+    """把训练目录里的一个评测结果目录整个改名成 target（target 要还不在）。
+
+    归档索引里 source 下各目录现在这份内容打的包（可能已从训练目录清掉）整项改记到 target 名下：从 target 按归档索引找得到
+    它们，source 名下不再有，之后 source 路径下的新内容另打新包。包名按路径记在 pack_names 里，source 路径用过的包名留着
+    （升级前的索引没记 pack_names，就按搬走的包补上），新包接着编号，不覆盖已有的包。source 下拷进存档的单个文件下次归档时
+    从存档里删掉（它们随 target 另拷一份）：存档里的 source 目录和训练目录里的一样，不留旧结果。"""
+    if target.exists():
+        raise RetentionError(f"{target} 已经在了：不覆盖")
+    path = out / ARCHIVE_STATE
+    before = path.read_bytes() if path.exists() else None
+    state = read_state(out)
+    prefix = f"{source.relative_to(out).as_posix()}/"
+    base = target.relative_to(out).as_posix()
+    for relative in [relative for relative in state["packed"] if relative.startswith(prefix)]:
+        entry = state["packed"].pop(relative)
+        state["pack_names"].setdefault(relative, list(entry["tars"]))
+        state["packed"][f"{base}/{relative[len(prefix):]}"] = entry
+    for relative in [relative for relative in state["copied"] if relative.startswith(prefix)]:
+        del state["copied"][relative]
+        state["stale"].append(relative)
+    # 先记索引再改名：中途被杀，索引里多几项对不上目录的，不丢找包的路。改名出错时索引放回原样：重试另取的历史目录名下
+    # 按索引找得到包，不挂在没建成的那个名字下。
+    write_state(out, state)
+    try:
+        os.rename(source, target)
+    except OSError:
+        if before is None:
+            path.unlink(missing_ok=True)
+        else:
+            write_state(out, json.loads(before))
+        raise
+    sync_directory(target.parent)
 
 
 def _overlaps(first: Path, second: Path) -> bool:
@@ -1103,9 +1262,14 @@ def probe_backup(storage: Storage, stream: str) -> None:
 
 
 def copy_to_external(storage: Storage, destination: str) -> None:
-    """外置硬盘接上时手动执行：另一块盘上的完整存档整个拷过去，对拍记录拷到它下面的 lockstep/。只加和更新，不删。"""
+    """外置硬盘接上时手动执行：另一块盘上的完整存档整个拷过去，对拍记录拷到它下面的 lockstep/。只加和更新；各遍归档时从
+    存档里删掉的单个文件（改了名的评测结果的旧拷贝，见各遍 archive.json 的 removed），外置硬盘上也先删掉。"""
     if storage.archive is None or not storage.archive.is_dir():
         raise RetentionError(f"要设 {ARCHIVE_VARIABLE}，并且那个目录在")
+    for path in sorted(storage.archive.glob(f"runs/*/{ARCHIVE_STATE}")):
+        run = path.parent.relative_to(storage.archive).as_posix()
+        for relative in json.loads(path.read_text(encoding="utf-8")).get("removed", []):
+            _remove(_join(destination, f"{run}/{relative}"))
     copy_tree(storage.archive, destination)
     if storage.lockstep is not None:
         copy_tree(storage.lockstep, _join(destination, "lockstep"))
@@ -1144,19 +1308,30 @@ def archive_run(out: Path, storage: Storage) -> dict:
     if _overlaps(destination, out):
         raise RetentionError(f"存档的目录 {destination} 和训练目录 {out} 是同一处或者套在一起")
     _claim(destination, first)
-    files, bulks = _plan(out, destination, state)
-    needed = sum((out / relative).stat().st_size for relative in files) + sum(size for _, _, size, _ in bulks)
+    files, bulks, carried = _plan(out, destination, state)
+    if not storage.staging:
+        _account_for_packs(out, destination, state, bulks, carried)
+    needed = sum((out / relative).stat().st_size for relative in [*files, *carried]) + sum(size for _, _, size, _ in bulks)
     available = free_bytes([destination]) - ARCHIVE_MARGIN_BYTES
     if needed > available:
         raise RetentionError(f"另一块盘放不下：这次要拷 {needed / 2**30:.2f} GiB，只剩 {max(0, available) / 2**30:.2f} GiB（另留 1 GiB）")
-    for relative in files:
+    # 改了名的评测结果（见 move_results）在存档里的旧拷贝：新的那份（历史目录下的）先拷完，才删旧的、盖掉同名的。中途出错时
+    # 上一份已发布的索引指着的那几个文件还在原处，或者已经拷到了历史目录下。删掉、这次又没拷回来的记进 removed。
+    stale = set(state["stale"])
+    for relative in sorted(files, key=lambda relative: relative in stale):
         _copy_file(out / relative, destination / relative, verify=True)
         status = (out / relative).stat()
         state["copied"][relative] = [status.st_size, status.st_mtime_ns]
+    for relative in carried:
+        _copy_file(out / relative, destination / relative, verify=True)
     for relative, members, size, listing in bulks:
         _pack(out, relative, members, size, listing, destination, state)
+    for relative in sorted(stale - set(files)):
+        (destination / relative).unlink(missing_ok=True)
+    state["removed"] = sorted((set(state["removed"]) | stale) - set(files))
+    state["stale"] = []
     _roll_resume_checkpoints(out, destination, state)
-    written = {(destination / relative).parent for relative in files} | {(destination / relative).parent for relative, *_ in bulks}
+    written = {(destination / relative).parent for relative in [*files, *carried]} | {(destination / relative).parent for relative, *_ in bulks}
     _sync_directories(written | {destination})
     report["archived"] = True
     write_state(out, state)
@@ -1198,7 +1373,12 @@ def main(argv: list[str] | None = None) -> int:
     estimate.add_argument("--target-steps", type=int, required=True)
     estimate.add_argument("--start-steps", type=int, default=0)
     estimate.add_argument("--segment-hours", type=float, default=8.0, help="一个训练段最长跑多久")
-    estimate.add_argument("--end-pool-seeds", type=int, default=0, help="这一段里另读的池的种子数合计（每读一次池加一次那个池的种子数）")
+    estimate.add_argument(
+        "--run-kind", choices=RUN_KINDS, default=RUN_TRIAL, help="运行类型：定各评测点另读哪些池（探索阶段的终点、最终那一遍各段终点和 7.5 亿步）"
+    )
+    estimate.add_argument(
+        "--candidate-limit", type=int, default=HOST_CANDIDATE_LIMIT, help="帧的候选动作个数上限（定数清单里的）：评测局的决策细节按它补齐"
+    )
     estimate.add_argument("--out", type=Path, default=Path("."), help="训练目录要放在哪（只用来看余量）")
     external = commands.add_parser("external", help="外置硬盘接上时：另一块盘上的完整存档和对拍记录整个拷过去")
     external.add_argument("destination", help="外置硬盘上的目录；Windows 路径（E:\\...）经 robocopy 拷")
@@ -1218,7 +1398,8 @@ def main(argv: list[str] | None = None) -> int:
                 target_steps=arguments.target_steps,
                 start_steps=arguments.start_steps,
                 segment_hours=arguments.segment_hours,
-                end_pool_seeds=arguments.end_pool_seeds,
+                run_kind=arguments.run_kind,
+                candidate_limit=arguments.candidate_limit,
             )
             short = space_shortfalls(found, arguments.out, storage)
             print(json.dumps({**found, "shortfalls": short}, ensure_ascii=False, indent=2))

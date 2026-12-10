@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using HarmonyLib;
@@ -46,7 +47,7 @@ internal static class PermutationCheck
         SelectionProbe.Install();
         CharacterModel character = ModelDb.Character<Ironclad>();
         HiddenStatePerturbation perturbation = new();
-        RunSession session = new(runtime, vocabulary, Wire.DefaultEntityLimit, Wire.DefaultCandidateLimit);
+        RunSession session = new(runtime, vocabulary, CardLevels.Build(), Wire.DefaultEntityLimit, Wire.DefaultCandidateLimit);
         JsonArray runs = [];
         if (traceDir != null)
         {
@@ -109,10 +110,17 @@ internal static class PermutationCheck
             }
         }
 
+        // 一次都没打乱过抽牌堆的一批（例如步数上限小到走不进战斗）没查到抽牌顺序，不出通过记录。
+        if (perturbation.DrawPilesShuffled == 0)
+        {
+            throw new HostFailure(
+                ExitCode.PermutationMismatch,
+                $"这一批 {perturbation.DecisionPoints} 个决策点里没有一次真的打乱了抽牌堆：没查到观测读不读抽牌顺序，不写通过记录。");
+        }
         JsonObject byOccasion = [];
         foreach ((Occasion occasion, int count) in perturbation.ByOccasion.OrderBy(static pair => pair.Key))
         {
-            byOccasion[occasion.ToString()] = count;
+            byOccasion[SnakeCase(occasion.ToString())] = count;
         }
         JsonObject pass = new()
         {
@@ -157,6 +165,21 @@ internal static class PermutationCheck
             hash = (hash ^ c) * 16777619;
         }
         return (int)hash;
+    }
+
+    /// <summary>场合的枚举名写成机器文件里的键：<c>CardSelection</c> 写成 <c>card_selection</c>。</summary>
+    private static string SnakeCase(string name)
+    {
+        StringBuilder text = new(name.Length + 4);
+        for (int i = 0; i < name.Length; i++)
+        {
+            if (char.IsUpper(name[i]) && i > 0)
+            {
+                text.Append('_');
+            }
+            text.Append(char.ToLowerInvariant(name[i]));
+        }
+        return text.ToString();
     }
 
     /// <summary>帧里第 <paramref name="index" /> 个整数是哪个字段，报不一致时用。</summary>

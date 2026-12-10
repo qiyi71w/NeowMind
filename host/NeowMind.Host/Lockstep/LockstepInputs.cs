@@ -60,6 +60,9 @@ internal sealed class LockstepInputs(LockstepRecord record) : IDecisionSource
     /// <summary>领一项宿主列为拿不成的奖励（<see cref="RunSession.SelectRefusedReward" />）。</summary>
     public Action<Reward>? SelectRefusedReward { get; set; }
 
+    /// <summary>点一件金币不够的商品（<see cref="RunSession.PurchaseRefused" />）。</summary>
+    public Action<MerchantEntry>? PurchaseRefused { get; set; }
+
     /// <summary>采集和时点的挂钩；停下时一起停。</summary>
     public LockstepHooks? Hooks { get; set; }
 
@@ -177,6 +180,18 @@ internal sealed class LockstepInputs(LockstepRecord record) : IDecisionSource
             _next++;
             NoteInput(click, "refused", step, $"take_reward {refused.GetType().Name}");
             SelectRefusedReward!(refused);
+        }
+
+        // 实机上点了一件金币不够的商品：商品格子不看金币就调购买入口，游戏判为金币不够，什么都不变。
+        // 宿主不给这种商品候选动作，这里照样点一下，不算一步，接着看记录的下一个输入。
+        // 别的原因买不成的（药水栏满时的药水）不在这里：照旧在候选动作里找，找不到就是不一致。
+        while (point.Occasion == Occasion.Shop && Next is { Kind: InputKind.MerchantPurchase } purchase && ShopEntryAt(purchase, Run()) is var entry
+            && entry.IsStocked && !entry.EnoughGold
+            && !point.Bindings.Any(b => b.Kind == BindingKind.BuyShopEntry && ReferenceEquals(b.ShopEntry, entry)))
+        {
+            _next++;
+            NoteInput(purchase, "refused", step, $"buy {entry.GetType().Name} {entry.Cost}");
+            PurchaseRefused!(entry);
         }
 
         RecordedInput input = Next ?? throw Exhaust($"场合 {point.Occasion} 的决策点上");
@@ -333,21 +348,11 @@ internal sealed class LockstepInputs(LockstepRecord record) : IDecisionSource
     private int StartSelection(DecisionPoint point, RecordedInput input, Player me)
     {
         SelectionState selection = point.Selection!;
-        // 游戏交给选择器的选项，就是实机上选牌界面摆出来的牌；入口拿到的是生成结果时界面摆的是生成结果。记下来与记录里界面摆出的比。
+        // 游戏交给选择器的选项，就是实机上选牌界面摆出来的牌。记下来与记录里界面摆出的比。
         Hooks?.Note("choice_offer", w =>
         {
             w.WritePropertyName("cards");
-            if (selection.Request.CreationResults is { } results)
-            {
-                StateDump.Write(w, results, expandModels: true);
-                return;
-            }
-            w.WriteStartArray();
-            foreach (CardModel option in selection.Options)
-            {
-                StateDump.Write(w, option, expandModels: true);
-            }
-            w.WriteEndArray();
+            WriteOfferedCards(w, selection);
         });
         List<CardModel> cards = ChosenCards(input, selection, me);
         _planLabel = cards.Count == 0 ? "不选" : string.Join(", ", cards.Select(static c => c.Id.ToString()));
@@ -367,6 +372,25 @@ internal sealed class LockstepInputs(LockstepRecord record) : IDecisionSource
         }
         CardModel first = cards[0];
         return Find(point, b => b.Kind == BindingKind.PickCard && ReferenceEquals(b.Card, first), $"选 {first.Id}");
+    }
+
+    /// <summary>
+    /// 一次选牌摆出的牌：游戏交给选择器的选项，入口拿到的是生成结果时是生成结果（实机上选牌界面摆的就是它们）。
+    /// 宿主一侧的 <c>choice_offer</c> 用它；对拍的核对场景照它写记录一侧选牌界面摆出的牌。
+    /// </summary>
+    internal static void WriteOfferedCards(System.Text.Json.Utf8JsonWriter w, SelectionState selection)
+    {
+        if (selection.Request.CreationResults is { } results)
+        {
+            StateDump.Write(w, results, expandModels: true);
+            return;
+        }
+        w.WriteStartArray();
+        foreach (CardModel option in selection.Options)
+        {
+            StateDump.Write(w, option, expandModels: true);
+        }
+        w.WriteEndArray();
     }
 
     private static List<CardModel> ChosenCards(RecordedInput input, SelectionState selection, Player me)
@@ -514,9 +538,15 @@ internal sealed class LockstepInputs(LockstepRecord record) : IDecisionSource
         return Find(point, b => b.Kind == BindingKind.PickTreasureRelic && b.Index == i, $"箱里的第 {i} 件遗物");
     }
 
+    private static int FindShopEntry(DecisionPoint point, RecordedInput input, RunState run)
+    {
+        MerchantEntry entry = ShopEntryAt(input, run);
+        return Find(point, b => b.Kind == BindingKind.BuyShopEntry && ReferenceEquals(b.ShopEntry, entry), $"商店里的 {entry.GetType().Name}");
+    }
+
     // 买的那一件：在记录里摆着的货架上找到与它字段逐个相同（货架的反向引用除外）的那一格，取宿主货架上同一格的商品。
     // 货架上有两格一模一样时分不清买的是哪一格，报不一致，不猜。
-    private static int FindShopEntry(DecisionPoint point, RecordedInput input, RunState run)
+    private static MerchantEntry ShopEntryAt(RecordedInput input, RunState run)
     {
         JsonObject bought = Without(input.Event["entry"]!, "_inventory");
         JsonObject shelf = input.Event["inventory"] as JsonObject ?? throw Mismatch($"{input.Describe()}没有记下摆着的货架。");
@@ -555,8 +585,7 @@ internal sealed class LockstepInputs(LockstepRecord record) : IDecisionSource
         {
             throw Mismatch($"{input.Describe()}买的那一件在记录摆着的货架上{(matches.Count == 0 ? "找不到" : $"对上了 {matches.Count} 格")}。");
         }
-        MerchantEntry entry = matches[0];
-        return Find(point, b => b.Kind == BindingKind.BuyShopEntry && ReferenceEquals(b.ShopEntry, entry), $"商店里的 {entry.GetType().Name}");
+        return matches[0];
     }
 
     private static JsonObject Without(JsonNode node, string key)

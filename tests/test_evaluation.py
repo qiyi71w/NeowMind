@@ -25,6 +25,7 @@ from qualified import Qualified
 from neowmind import train as train_module
 from neowmind.checkpoint import list_checkpoints, read_checkpoint, write_checkpoint
 from neowmind.evaluation import (
+    ADMITTED_BY,
     RUN_EXPLORATION,
     RUN_FINAL,
     RUN_FIXING,
@@ -237,6 +238,8 @@ def test_at_an_evaluation_point_training_stops_on_the_target_leaves_an_evaluatio
     assert checkpoint["state"]["simulation_steps"] == INTERVAL and checkpoint["identity"]["structure"]["run_kind"] == RUN_TRIAL
     segment = json.loads((out / "segment-0001" / "segment.json").read_text())
     assert (segment["result"], segment["simulation_steps"], segment["evaluation_point"], segment["skipped_training_seeds"]) == ("target_reached", INTERVAL, True, 0)
+    # 落盘的训练段记录带着前向实际最多的过注意力条数：假宿主的战斗帧 1 个全局槽 + 5 个池化槽 + 3 条记录。
+    assert segment["attention_count_max"] == 9
     assert sum(read_ledger(path).completed for path in (out / "segment-0001" / "ledgers").iterdir()) == INTERVAL
 
     directory = results(out, "checkpoint-000001-evaluation.pt")
@@ -248,6 +251,8 @@ def test_at_an_evaluation_point_training_stops_on_the_target_leaves_an_evaluatio
             group = found[f"development-a{ascension:02d}-g{index:04d}"]
             assert (group["pool"], group["ascension"], group["group"], group["simulation_steps"]) == (DEVELOPMENT, ascension, index, INTERVAL)
             assert group["settings"]["group_size"] == GROUP and group["forwards"] == 6
+            # 假宿主的战斗帧过注意力 1 个全局槽 + 5 个池化槽 + 3 条记录，是这一组里最长的帧。
+            assert group["attention_count_max"] == 9
             # 槽位按种子的序号固定：第 j 局是这一组的第 j 个种子。
             expected = [(index * GROUP + j, seeds[index * GROUP + j]) for j in range(GROUP)]
             assert [(run["seed_index"], run["seed"]) for run in group["runs"]] == expected
@@ -255,10 +260,11 @@ def test_at_an_evaluation_point_training_stops_on_the_target_leaves_an_evaluatio
 
     summary = json.loads((directory / "summary.json").read_text())
     assert summary["complete"] and summary["run_kind"] == RUN_TRIAL
-    for ascension in ("0", "10"):
+    for ascension in ("ascension_0", "ascension_10"):
         reading = summary["pools"][DEVELOPMENT][ascension]
         assert (reading["runs"], reading["victories"], reading["host_crashes"], reading["step_limit_runs"]) == (500, 0, 0, 0)
         assert reading["mean_total_floor"] == 6 and reading["evaluation_steps"] == 500 * 12
+        assert reading["attention_count_max"] == 9
 
     # 每局留下对局记录、房间末的状态摘要和每一步的决策细节：贪心，分数最高的候选动作，并列取排在前面的。
     for ascension, index in ((10, 0), (0, 499)):
@@ -348,10 +354,17 @@ def test_a_host_crash_or_the_step_limit_in_an_evaluation_game_counts_as_a_loss(c
     assert (run["end_reason"], run["seed_index"], run["client_decisions"]) == ("host_crash", 5, 1)
     assert [entry["end_reason"] for entry in group["runs"] if entry["run_id"] != crashed] == ["step_limit"] * 3
     reading = json.loads((directory / "summary.json").read_text())["pools"][DEVELOPMENT]
-    assert (reading["10"]["host_crashes"], reading["10"]["step_limit_runs"], reading["10"]["victories"]) == (1, 499, 0)
-    assert (reading["0"]["host_crashes"], reading["0"]["step_limit_runs"]) == (0, 500)
+    assert (reading["ascension_10"]["host_crashes"], reading["ascension_10"]["step_limit_runs"], reading["ascension_10"]["victories"]) == (1, 499, 0)
+    assert (reading["ascension_0"]["host_crashes"], reading["ascension_0"]["step_limit_runs"]) == (0, 500)
     session = json.loads((directory / "session-0001.json").read_text())
-    assert session["result"] == "completed" and 9 in sum(session["host_exit_codes"].values(), [])
+    assert session["result"] == "completed"
+    # 出错停下的那台宿主：会话记录里以 9 退出的位置和它的第几次启动（每台宿主的退出码按启动先后记）。
+    ((slot, launch),) = [(int(slot), index + 1) for slot, codes in session["host_exit_codes"].items() for index, code in enumerate(codes) if code == 9]
+    stem = f"session-0001-host-{slot:02d}-{launch:04d}"
+    # 它留下那一局的半截对局记录，和这次启动的宿主日志同名（评测没有计步账本）。
+    assert [path.name for path in (directory / "crashes").iterdir()] == [f"{stem}.record"]
+    assert (directory / "logs" / f"{stem}.log").is_file()
+    assert (directory / "crashes" / f"{stem}.record").read_text().splitlines()[-1] == "failure 9 假宿主按配置退出"
 
 
 @pytest.mark.parametrize("entry", ["evaluate", "evaluate-host-not-on-path", "train"])
@@ -397,6 +410,22 @@ def test_a_fixing_run_leaves_the_evaluation_checkpoint_and_does_not_evaluate(tmp
     assert not (out / "evaluations").exists()
 
 
+@pytest.mark.parametrize(("extra", "used"), [((), 30_000), (("--step-limit", "25000"), 25_000)])
+def test_the_fixing_sampling_evaluation_uses_the_step_limit_written_in_its_checkpoint_unless_one_is_given(tmp_path, fake_host, extra, used):
+    # 定数试跑第 1 步按临时配置 30,000 步训练，检查点的定数清单记下 30,000；第 2 步单独评。
+    out = tmp_path / "out"
+    trained = train(fake_host, out, INTERVAL, "--run-kind", "fixing", "--step-limit", "30000")
+    assert trained.returncode == 0, trained.stderr
+    checkpoint = out / "checkpoints" / "checkpoint-000001-evaluation.pt"
+    assert read_checkpoint(checkpoint)["identity"]["written"]["fixing_list"]["step_limit"] == 30_000
+
+    done = evaluate(fake_host, checkpoint, *extra)
+
+    assert done.returncode == 0, done.stderr
+    found = groups(results(out, checkpoint.name))
+    assert len(found) == 2 * 500 // GROUP and {group["settings"]["step_limit"] for group in found.values()} == {used}
+
+
 def test_a_step_that_cannot_be_settled_at_an_evaluation_point_leaves_no_evaluation_checkpoint(tmp_path, fake_host):
     out = tmp_path / "out"
 
@@ -410,10 +439,12 @@ def test_a_step_that_cannot_be_settled_at_an_evaluation_point_leaves_no_evaluati
 # ---- 最终那一遍的放行 ----
 
 
-def as_final_stage_end(out: Path, *, victories: int, missing: str | None = None) -> Path:
+def as_final_stage_end(out: Path, *, victories: int, missing: str | None = None, records: Path | None = None) -> Path:
     """把评测检查点改写成最终那一遍第 1 段终点（5 亿步）的评测检查点，评测结果照写：封存池进阶 10 上 victories 局通关，
-    其余的局和别的池都是死亡。missing 给的那一组不写，当作还没评完。最终那一遍开训时记下的那一轮资格也照写。"""
-    keep_round(out, json.loads(next(QUALIFIED.records.glob("*/*.json")).read_bytes()))
+    其余的局和别的池都是死亡，每组都记着放行它的通过记录（records 里的那一条，不给时是测试资格的那一条）。missing 给的
+    那一组不写，当作还没评完。最终那一遍开训时记下的那一轮资格也照写。"""
+    record = next((records or QUALIFIED.records).glob("*/*.json"))
+    keep_round(out, json.loads(record.read_bytes()))
     saved = read_checkpoint(out / "checkpoints" / "checkpoint-000001-evaluation.pt")
     del saved["format"]
     saved["identity"]["structure"]["run_kind"] = RUN_FINAL
@@ -436,7 +467,7 @@ def as_final_stage_end(out: Path, *, victories: int, missing: str | None = None)
                         | dict.fromkeys(("entered_second_act", "entered_third_act", "reached_final_boss"), win)
                     )
                 if name != missing:
-                    group = {"settings": settings, "runs": runs, "evaluation_steps": 48, "started_at": 0.0, "seconds": 0.0}
+                    group = {"settings": settings, "runs": runs, "evaluation_steps": 48, "started_at": 0.0, "seconds": 0.0, "attention_count_max": 9, ADMITTED_BY: record.name}
                     (directory / "groups" / f"{name}.json").write_text(json.dumps(group))
     return directory
 
@@ -454,7 +485,7 @@ def test_the_final_run_stops_when_a_stage_falls_short_of_its_release_line(copied
 def test_the_final_run_finishes_an_unfinished_release_evaluation_before_it_goes_on_to_the_next_stage(copied, published):
     # 通关 712 局（17.8%，正好在线上）；还缺一组没评，补评时那 4 局都死亡，读数仍是 712 / 4,000。下一段是正式训练，要满足
     # 启动条件：在"已公开的"检出里跑，目标只比 5 亿步多一点，估的盘占用放得下。
-    directory = as_final_stage_end(copied, victories=712, missing="sealed-a10-g0999")
+    directory = as_final_stage_end(copied, victories=712, missing="sealed-a10-g0999", records=published.records)
     target = 500_010_000
     arguments = published.command(copied, target, stream="eval-stream", run_kind="final")
     process = subprocess.Popen(arguments, cwd=published.checkout, env=published.environment(), stderr=subprocess.PIPE, text=True)
@@ -531,12 +562,25 @@ def test_the_summary_counts_the_wall_clock_of_groups_that_ran_at_the_same_time_o
     (tmp_path / "groups").mkdir()
     run = {"end_reason": "death", "total_floor": 3, "entered_second_act": False, "entered_third_act": False, "reached_final_boss": False}
     for index in range(2):
-        group = {"runs": [run] * GROUP, "evaluation_steps": 40, "started_at": 1_000.0, "seconds": 10.0}
+        group = {"runs": [run] * GROUP, "evaluation_steps": 40, "started_at": 1_000.0, "seconds": 10.0, "attention_count_max": 9}
         (tmp_path / "groups" / f"development-a10-g{index:04d}.json").write_text(json.dumps(group))
 
     summary = summarize(tmp_path, RUN_TRIAL, INTERVAL, GROUP)
 
-    assert summary["pools"][DEVELOPMENT]["10"]["seconds"] == 10.0 and summary["seconds"] == 10.0
+    assert summary["pools"][DEVELOPMENT]["ascension_10"]["seconds"] == 10.0 and summary["seconds"] == 10.0
+
+
+def test_the_summary_reads_the_longest_attention_count_over_the_groups_done(tmp_path):
+    # 两组在不同的会话里评完（例如后一组是补评的）：汇总取两组里大的，不是后评的那一组的；一组都没评完的进阶是空的。
+    (tmp_path / "groups").mkdir()
+    run = {"end_reason": "death", "total_floor": 3, "entered_second_act": False, "entered_third_act": False, "reached_final_boss": False}
+    for index, longest in enumerate((31, 9)):
+        group = {"runs": [run] * GROUP, "evaluation_steps": 40, "started_at": 1_000.0 * index, "seconds": 10.0, "attention_count_max": longest}
+        (tmp_path / "groups" / f"development-a10-g{index:04d}.json").write_text(json.dumps(group))
+
+    summary = summarize(tmp_path, RUN_TRIAL, INTERVAL, GROUP)
+
+    assert (summary["pools"][DEVELOPMENT]["ascension_10"]["attention_count_max"], summary["pools"][DEVELOPMENT]["ascension_0"]["attention_count_max"]) == (31, None)
 
 
 @pytest.mark.parametrize(("size", "reason"), [("5", "宿主数"), ("3", "不整除")])

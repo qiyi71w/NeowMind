@@ -18,8 +18,11 @@ from types import SimpleNamespace
 import pytest
 
 from neowmind import files
+from neowmind import evaluation
+from neowmind.evaluation import RUN_EXPLORATION, RUN_FINAL
 from neowmind.retention import (
     ARCHIVE_MARGIN_BYTES,
+    STAGING_VARIABLE,
     RetentionError,
     Storage,
     annotate,
@@ -29,7 +32,10 @@ from neowmind.retention import (
     copy_files,
     copy_to_external,
     curve_rows,
+    end_pool_reads,
+    estimate_run,
     keep_host_build,
+    move_results,
     read_state,
     space_shortfalls,
     write_run_description,
@@ -132,6 +138,14 @@ def test_a_second_batch_of_evaluation_games_of_the_same_size_is_archived_before_
     archive_run(out, Storage(archive=archive))
 
     assert {"records/c.json", "records/d.json"} <= packed_names(archive / "runs" / "s" / "evaluations" / "point-1")
+    # 归档索引记着评测的每个包里有哪些文件、什么时候打的：Colab 控制端换会话时按它逐组核对。
+    packed = json.loads((out / "archive.json").read_text())["packed"]["evaluations/point-1/records"]
+    members = packed["members"]
+    assert {tar: sorted(member["files"]) for tar, member in members.items()} == {
+        "evaluations/point-1/records.tar.zst": ["a.json", "b.json"],
+        "evaluations/point-1/records.2.tar.zst": ["c.json", "d.json"],
+    }
+    assert members["evaluations/point-1/records.tar.zst"]["packed_at"] <= members["evaluations/point-1/records.2.tar.zst"]["packed_at"]
 
 
 def test_records_whose_pack_is_gone_from_the_archive_are_packed_again_before_they_are_cleared(tmp_path):
@@ -149,9 +163,107 @@ def test_records_whose_pack_is_gone_from_the_archive_are_packed_again_before_the
     entry = {"segment": 2, "resumed_simulation_steps": 0, "lost_seconds": 1.0, "lost_simulation_steps": 0}
     (out / "interruptions.jsonl").write_text(json.dumps(entry) + "\n")
 
+    report = archive_run(out, Storage(archive=archive))
+
+    # 包里的文件都还在训练目录里：另打一个包，照常归档，索引里不再列着不在盘上的那个包名。
+    destination = archive / "runs" / "s"
+    assert report["archived"] and "records/run-1.json" in packed_names(destination / "segment-0002")
+    state = read_state(destination)
+    assert state["last_archive"]["archived"]
+    assert all((destination / tar).is_file() for entry in state["packed"].values() for tar in entry["tars"])
+
+
+def evaluation_archived_once(out: Path, archive: Path) -> Path:
+    """一遍训练归档过一次：评测点的一组对局记录打进了包，从训练目录清掉。返回存档里这一遍的目录。"""
+    finished_run(out)
+    records = out / "evaluations" / "point-1" / "records"
+    records.mkdir(parents=True)
+    (records / "a.json").write_bytes(b"aaaa")
+    assert archive_run(out, Storage(archive=archive))["archived"]
+    assert not records.exists()
+    return archive / "runs" / "s"
+
+
+def test_a_pack_gone_from_the_archive_whose_games_are_only_in_it_is_reported_and_nothing_is_archived(tmp_path):
+    out, archive = tmp_path / "out", tmp_path / "archive"
+    destination = evaluation_archived_once(out, archive)
+    (destination / "evaluations" / "point-1" / "records.tar.zst").unlink()
+    # 同一个评测点又写下一组：旧包里那一局已经清掉，只在那个不在了的包里。
+    (out / "evaluations" / "point-1" / "records").mkdir()
+    (out / "evaluations" / "point-1" / "records" / "b.json").write_bytes(b"bbbb")
+    before = read_state(out)
+
+    with pytest.raises(RetentionError, match=re.escape("evaluations/point-1/records.tar.zst")):
+        archive_run(out, Storage(archive=archive))
+
+    assert read_state(out) == before and (out / "evaluations" / "point-1" / "records" / "b.json").is_file()
+    assert not (destination / "evaluations" / "point-1" / "records.2.tar.zst").exists()
+
+
+@pytest.mark.parametrize("staging", [False, True])
+def test_switching_to_an_empty_archive_disk_is_refused_with_the_missing_packs_unless_it_is_staging(tmp_path, staging):
+    out = tmp_path / "out"
+    evaluation_archived_once(out, tmp_path / "old")
+    indexed = sorted(tar for entry in read_state(out)["packed"].values() for tar in entry["tars"])
+    new = Storage(archive=tmp_path / "new", staging=staging)
+    new.archive.mkdir()
+
+    if staging:
+        # Colab 运行时上的存档目录是暂存区：包被拉走了，不核对，照旧归档。
+        assert archive_run(out, new)["archived"]
+        return
+    with pytest.raises(RetentionError) as refused:
+        archive_run(out, new)
+    assert indexed and all(tar in str(refused.value) for tar in indexed)
+    assert not (tmp_path / "new" / "runs" / "s" / "archive.json").exists()
+
+
+def test_the_staging_mark_is_read_from_the_environment():
+    assert Storage.from_environment({STAGING_VARIABLE: "1"}).staging and not Storage.from_environment({}).staging
+
+
+def test_a_pack_an_older_version_recorded_as_a_copied_file_is_not_deleted_from_the_archive_after_again(tmp_path):
+    out, archive = tmp_path / "out", tmp_path / "archive"
+    destination = evaluation_archived_once(out, archive)
+    pack = "evaluations/point-1/records.tar.zst"
+    content = (destination / pack).read_bytes()
+    # 训练目录从存档放回来，旧版本归档时把里面的包当单个文件记进了 copied。
+    (out / pack).write_bytes(content)
+    index = json.loads((out / "archive.json").read_text())
+    status = (out / pack).stat()
+    index["copied"][pack] = [status.st_size, status.st_mtime_ns]
+    (out / "archive.json").write_text(json.dumps(index))
+
+    # 重评把结果目录移进历史目录，再归档回同一块盘。
+    history = out / "evaluations" / "point-1@20270101T000000Z"
+    move_results(out, out / "evaluations" / "point-1", history)
+    assert archive_run(out, Storage(archive=archive))["archived"]
+
+    # 历史索引按原来的名字找得到这个包，内容没变；它不算拷进存档的单个文件。
+    state = json.loads((destination / "archive.json").read_text())
+    assert state["packed"][f"evaluations/{history.name}/records"]["tars"] == [pack]
+    assert (destination / pack).read_bytes() == content and pack not in state["copied"] and pack not in state["removed"]
+
+
+def test_partial_records_of_crashed_hosts_are_packed_with_the_segment_and_the_evaluation_before_they_are_cleared(tmp_path):
+    out, archive = tmp_path / "out", tmp_path / "archive"
+    finished_run(out)
+    segment = out / "segment-0001" / "crashes" / "host-01-0001.record"
+    evaluation = out / "evaluations" / "point-1" / "crashes" / "session-0001-host-02-0001.record"
+    for path in (segment, evaluation):
+        path.parent.mkdir(parents=True)
+        path.write_text("neowmind-run-record 1\nfailure 1 写不了走向文件\n")
+    # 另一次启动写半截记录时被打断，只留下写到一半的临时文件。
+    residue = segment.with_name("host-01-0002.record.tmp")
+    residue.write_text("neowmind-run-record 1\nstep 0 client 3 1 ")
+
     archive_run(out, Storage(archive=archive))
 
-    assert "records/run-1.json" in packed_names(archive / "runs" / "s" / "segment-0002") or (killed / "records" / "run-1.json").is_file()
+    base = archive / "runs" / "s"
+    for pack, member in ((base / "segment-0001" / "crashes.tar.zst", "crashes/host-01-0001.record"), (base / "evaluations" / "point-1" / "crashes.tar.zst", "crashes/session-0001-host-02-0001.record")):
+        with tarfile.open(pack) as packed:
+            assert packed.getnames() == [member]
+    assert not segment.parent.exists() and not evaluation.parent.exists()
 
 
 def test_a_stream_name_that_is_not_one_directory_name_is_refused_before_archiving(tmp_path):
@@ -371,3 +483,72 @@ def test_an_archive_on_the_same_disk_as_the_training_directory_must_fit_together
 
     assert len(short) == 1 and "同一块盘上，合起来要 12.0 GiB" in short[0] and "只剩 10.0 GiB" in short[0]
     assert space_shortfalls({**estimate, "archive_bytes": 4 * 2**30}, tmp_path / "out", storage) == []
+
+
+def test_the_estimate_counts_evaluation_decisions_at_the_configured_candidate_limit():
+    # 最终那一遍 5 亿到 10 亿：10 个评测点各 1,000 局；7.5 亿和 10 亿各另读封存池 4,000 个种子（两个进阶各一遍）。
+    # 最大的一次评测是读封存池的那一次：1,000 + 8,000 局。
+    shape = {"rate": 30_000.0, "network_size": "192x4", "start_steps": 500_000_000, "target_steps": 1_000_000_000, "run_kind": RUN_FINAL}
+    narrow = estimate_run(**shape, candidate_limit=128)
+    wide = estimate_run(**shape, candidate_limit=256)
+
+    # 每局按 1,000 步算，候选动作上限多 128 个，每步的分数和概率各多 128 个 float32：1,024 字节。
+    assert narrow == estimate_run(**shape) and narrow["evaluation_games"] == 10 * 1_000 + 2 * 8_000
+    assert wide["archive_bytes"] - narrow["archive_bytes"] == pytest.approx(26_624_000_000, abs=1)
+    assert wide["working_bytes"] - narrow["working_bytes"] == pytest.approx(9_216_000_000, abs=1)
+    assert wide["backup_bytes"] == narrow["backup_bytes"]
+
+
+@pytest.mark.parametrize(
+    ("kind", "start", "target", "total", "largest"),
+    [
+        (RUN_EXPLORATION, 0, 430_000_000, 2_000, 2_000),
+        (RUN_EXPLORATION, 0, 429_999_999, 0, 0),
+        (RUN_FINAL, 0, 500_000_000, 4_000, 4_000),
+        (RUN_FINAL, 500_000_000, 1_000_000_000, 8_000, 4_000),
+        (RUN_FINAL, 750_000_000, 800_000_000, 0, 0),
+    ],
+)
+def test_the_estimate_counts_the_extra_pools_read_at_the_evaluation_points_after_the_start(kind, start, target, total, largest):
+    reads = end_pool_reads(kind, start, target)
+    assert (sum(reads), max(reads, default=0)) == (total, largest)
+
+
+def test_two_moves_into_history_in_the_same_second_each_get_their_own_directory(tmp_path, monkeypatch):
+    # 同一秒里两次重评：第二次的历史目录另取一个名字，两份旧结果各自留着。
+    second = time.gmtime(1_800_000_000)
+    monkeypatch.setattr(evaluation.time, "gmtime", lambda: second)
+    results = tmp_path / "evaluations" / "checkpoint-000001-evaluation"
+    moved = []
+    for content in ("first", "second"):
+        (results / "groups").mkdir(parents=True)
+        (results / "groups" / "development-a10-g0000.json").write_text(content)
+        target = evaluation.history_directory(results)
+        move_results(tmp_path, results, target)
+        moved.append(target)
+
+    assert len(set(moved)) == 2 and sorted(moved) == moved
+    assert [(target / "groups" / "development-a10-g0000.json").read_text() for target in moved] == ["first", "second"]
+
+
+def test_a_retry_after_a_failed_move_into_history_finds_the_packs_under_the_history_that_exists(tmp_path, monkeypatch):
+    # 改名成历史目录出错一次：索引放回原样；重试另取的历史目录名下按索引找得到原来的包，名字和内容不变。
+    results = tmp_path / "evaluations" / "checkpoint-000001-evaluation"
+    (results / "groups").mkdir(parents=True)
+    canonical = "evaluations/checkpoint-000001-evaluation/records"
+    entry = {"files": 1, "bytes": 1, "listing": "listing", "tar": f"{canonical}.tar.zst", "tars": [f"{canonical}.tar.zst"]}
+    files.write_json(tmp_path / "archive.json", {"packed": {canonical: entry}, "pack_names": {canonical: entry["tars"]}})
+    rename = os.rename
+
+    def fail_once(source, target):
+        monkeypatch.setattr(os, "rename", rename)
+        raise OSError("注入：改名出错")
+
+    monkeypatch.setattr(os, "rename", fail_once)
+    failed, retried = (results.with_name(f"{results.name}@20270101T00000{second}Z") for second in (0, 1))
+    with pytest.raises(OSError, match="注入"):
+        move_results(tmp_path, results, failed)
+    move_results(tmp_path, results, retried)
+
+    assert retried.is_dir() and not failed.exists()
+    assert read_state(tmp_path)["packed"] == {f"evaluations/{retried.name}/records": entry}

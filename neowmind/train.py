@@ -68,13 +68,17 @@ from neowmind.evaluation import (
     EvaluationRefused,
     Group,
     admitted_evaluation_before,
+    again_directory,
     checkpoint_run_kind,
     final_stage_block,
     first_groups,
     group_size_problem,
+    history_directory,
     is_formal,
     next_stop,
     owed_evaluations,
+    owed_groups,
+    other_admissions,
     results_directory,
     run_end,
     write_missing_summaries,
@@ -107,6 +111,7 @@ from neowmind.retention import (
     ended_normally,
     index_checkpoints,
     keep_host_build,
+    move_results,
     read_interruptions,
     read_record,
     read_state,
@@ -509,6 +514,10 @@ class _Processes:
     def _log_path(self, name: str) -> Path:
         raise NotImplementedError
 
+    def _crash_path(self, name: str) -> Path:
+        """宿主在一局当中出错停下时写半截对局记录的地方：name 是这次启动的宿主日志的名字（不带 .log）。"""
+        raise NotImplementedError
+
     def _write_record(self) -> int:
         raise NotImplementedError
 
@@ -623,10 +632,11 @@ class _Processes:
             raise RuntimeError(f"位置 {host.slot} 的宿主在 {RESTART_WINDOW:.0f} 秒里起了 {len(host.starts)} 次都没站住")
         host.launch += 1
         self.control.send(("launching", host.slot, host.launch))
-        log = open(self._log_path(f"host-{host.slot:02d}-{host.launch:04d}"), "ab")
+        name = f"host-{host.slot:02d}-{host.launch:04d}"
+        log = open(self._log_path(name), "ab")
         try:
             host.process = subprocess.Popen(
-                self._host_command(host),
+                [*self._host_command(host), "--crash-record", str(self._crash_path(name))],
                 stdout=log,
                 stderr=subprocess.STDOUT,
                 preexec_fn=lambda: _enter_child(self.host_cores),
@@ -707,13 +717,16 @@ class _Processes:
     # ---- 收场 ----
 
     def _shut_down(self) -> None:
-        """全部进程退出。宿主直接结束：它们这时都停在等协调进程的地方，或者这一轮已经中止。"""
+        """全部进程退出。宿主直接结束：它们这时都停在等协调进程的地方，或者这一轮已经中止。结束宿主之后才关控制连接：
+        协调进程报完收场后等着它关，之后才关和宿主的连接，宿主不会在被结束之前读到断开。"""
         for host in self.hosts:
             if host.process is not None:
                 host.process.kill()
                 host.process.wait()
                 os.close(host.pidfd)
                 host.process = None
+        if self.control is not None:
+            self.control.close()
         deadline = time.monotonic() + SHUTDOWN_WAIT
         for process in self.processes.values():
             try:
@@ -724,8 +737,6 @@ class _Processes:
                 process.wait()
         for pidfd in self.pidfds:
             os.close(pidfd)
-        if self.control is not None:
-            self.control.close()
 
     def _check_space(self) -> None:
         """训练目录所在的盘到了留存余量就停下，由作者决定减什么；不自动少留。"""
@@ -919,6 +930,10 @@ class TrainingSegment(_Processes):
     def _log_path(self, name: str) -> Path:
         return self.directory / "logs" / f"{name}.log"
 
+    def _crash_path(self, name: str) -> Path:
+        # 和这次启动的日志同名；计步账本是同一个位置、同一次启动的 slot-…-launch-….ledger。
+        return self.directory / "crashes" / f"{name}.record"
+
     def _write_record(self) -> int:
         """写下这个训练段的记录，返回退出码。"""
         status = self._final_status()
@@ -1017,8 +1032,15 @@ class EvaluationSession(_Processes):
             *self._host_limits(),
         ]
 
+    def _stem(self, name: str) -> str:
+        """这次评测会话里一个进程的文件名（不带后缀）：宿主日志和它的半截对局记录按它配对。"""
+        return f"session-{self.session:04d}-{name}"
+
     def _log_path(self, name: str) -> Path:
-        return self.results / "logs" / f"session-{self.session:04d}-{name}.log"
+        return self.results / "logs" / f"{self._stem(name)}.log"
+
+    def _crash_path(self, name: str) -> Path:
+        return self.results / "crashes" / f"{self._stem(name)}.record"
 
     def _write_record(self) -> int:
         status = self._final_status()
@@ -1054,15 +1076,25 @@ def check_formal_evaluation(run_kind: str, identity: dict, key: dict) -> None:
         raise EvaluationRefused(f"正式训练的评测检查点只照它记下的定数清单评：{changed}")
 
 
-def evaluate_checkpoint(arguments: argparse.Namespace, signals: StopSignals, out: Path, index: dict, name: str) -> tuple[int, dict | None]:
+def evaluate_checkpoint(
+    arguments: argparse.Namespace, signals: StopSignals, out: Path, index: dict, name: str, *, again: bool = False
+) -> tuple[int, dict | None]:
     """评一份评测检查点上欠着的组，返回退出码和评测模式收场时的状态（没开评时是 None）。
 
-    常规评测先过准入、再做复评，都过了才开评，每一组的结果记下放行它的通过记录。定数试跑写的评测检查点上的是定数采样
-    评测：不经准入、不复评，结果里没有通过记录。没过准入抛 QualificationError，这时什么都没写；复评不同也抛它，这时
-    只留下复评自己的结果。"""
+    常规评测先过准入、再做复评，都过了才开评，每一组的结果记下放行它的通过记录。这份检查点上已评的组是另一把钥匙下
+    准入的时不混着补评，抛 EvaluationRefused。定数试跑写的评测检查点上的是定数采样评测：不经准入、不复评，结果里没有
+    通过记录。没过准入抛 QualificationError，这时什么都没写；复评不同也抛它，这时只留下复评自己的结果。
+
+    again 是重评（evaluate --again）：这份检查点已评完，或者已评的组是另一把钥匙下准入的，才可以。复评做在
+    <规范目录>.again/ 里；准入、复评都放行了，才把规范目录里原有的结果整个移到同级的历史目录，复评那个目录换成规范目录，
+    在里面从头评。不放行时规范目录不动。"""
     entry = index[name]
     checkpoint = out / CHECKPOINTS_DIRECTORY / name
+    results = results_directory(out, name)
     if entry["run_kind"] == RUN_FIXING:
+        if again:
+            check_finished(results, entry, arguments.group_size)
+            move_results(out, results, history_directory(results))
         session = EvaluationSession(arguments, signals, checkpoint)
         return session.run(), session.status
     identity = read_checkpoint(checkpoint)["identity"]
@@ -1072,22 +1104,45 @@ def evaluate_checkpoint(arguments: argparse.Namespace, signals: StopSignals, out
     key = current_key(arguments, read_environment(arguments.device != "cpu"), identity["structure"]["network_size"])
     check_formal_evaluation(entry["run_kind"], identity, key)
     path, record = admit(arguments.qualification_records, arguments.qualification_checkpoint, key)
+    # 正式训练先查这次的通过记录和这一遍是不是同一轮资格：轮次不对是要找作者的事，不让"别的钥匙已有组"的提示盖住它。
     if formal:
         keep_round(out, record)
+    others = other_admissions(results, path.name)
+    if again and not others:
+        check_finished(results, entry, arguments.group_size)
+    if not again and others:
+        raise EvaluationRefused(
+            f"{name} 上已评的组是另一把钥匙下准入的（放行它们的通过记录：{'、'.join(other or '无' for other in others)}；这次是 {path.name}）："
+            "不混着补评。要在这把钥匙下重取这份检查点的读数，用 evaluate --again"
+        )
     host = expected_host(key)
-    stopped = recheck(arguments, signals, out, index, entry, record, host)
+    staging = again_directory(results) if again else results
+    stopped = recheck(arguments, signals, out, index, entry, record, host, staging / RECHECKS)
     if stopped is not None:
         return stopped
+    if again:
+        move_results(out, results, history_directory(results))
+        move_results(out, staging, results)
     session = EvaluationSession(arguments, signals, checkpoint, admitted_by=path.name, expected_host=host)
     return session.run(), session.status
 
 
+def check_finished(results: Path, entry: dict, group_size: int) -> None:
+    """重评前：这份检查点上已评的组和这次是同一把钥匙（或者都不经准入）时，要已经评完。还欠着组抛 EvaluationRefused。"""
+    if not results.is_dir() or owed_groups(results, entry["run_kind"], entry["simulation_steps"], group_size):
+        raise EvaluationRefused(
+            f"{entry['name']} 还欠着组，已评的组和这次是同一把钥匙下的（或者都不经准入）：用普通补评接着评。--again 只给已经评完、"
+            "或者已评的组是另一把钥匙下准入的检查点"
+        )
+
+
 def recheck(
-    arguments: argparse.Namespace, signals: StopSignals, out: Path, index: dict, entry: dict, record: dict, host: dict
+    arguments: argparse.Namespace, signals: StopSignals, out: Path, index: dict, entry: dict, record: dict, host: dict, directory: Path
 ) -> tuple[int, dict | None] | None:
     """每次评测开评之前的复评：重评开发池的第一组（两个进阶），和存下的每步分数逐位比。这一遍里有过了准入评过的上一个
     评测检查点时重评它、和它存下的比（补评时是正在补的这一份之前的那一个）；没有时在资格检查点上重评、和通过记录里的比。
-    相同返回 None；复评没评完（停下了或出错）返回它的退出码和状态；不同抛 Different。"""
+    复评的结果写在 directory/recheck-<序号>/ 下。相同返回 None；复评没评完（停下了或出错）返回它的退出码和状态；不同抛
+    Different。"""
     previous = admitted_evaluation_before(out, index, entry["sequence"])
     if previous is None:
         checkpoint = arguments.qualification_checkpoint
@@ -1097,7 +1152,6 @@ def recheck(
         checkpoint = out / CHECKPOINTS_DIRECTORY / previous["name"]
         reference = stored_first_group(results_directory(out, previous["name"]))
         source = f"上一个评测检查点 {previous['name']} 存下的第一组"
-    directory = results_directory(out, entry["name"]) / RECHECKS
     results = directory / f"recheck-{len(list(directory.glob('recheck-*'))) + 1:04d}"
     groups = first_groups(arguments.group_size)
     session = EvaluationSession(arguments, signals, checkpoint, results=results, groups=groups, expected_host=host)

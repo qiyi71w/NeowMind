@@ -36,6 +36,7 @@ namespace NeowMind.Host.Lockstep;
 internal sealed class LockstepHooks
 {
     private static LockstepHooks? _current;
+    private static bool _patched;
 
     private readonly CaptureLog? _log;
     private readonly Action<string> _anchor;
@@ -50,12 +51,22 @@ internal sealed class LockstepHooks
         _anchor = anchor;
     }
 
+    /// <summary>
+    /// 装上一份挂钩，下一局开局时接上。对游戏方法的前缀一个进程只挂一次，转给当前这一份；
+    /// 同一进程里先后重走几局的（对拍的核对场景）用完一份先 <see cref="Remove" /> 再装下一份。
+    /// </summary>
     /// <param name="log">宿主一侧的比对输入写到哪里；null 时不采，只交出时点。</param>
     /// <param name="anchor">每个能与记录对上的时点的键。</param>
     public static LockstepHooks Install(CaptureLog? log, Action<string> anchor)
     {
         LockstepHooks hooks = new(log, anchor);
         _current = hooks;
+        RunManager.Instance.RunStarted += hooks.OnRunStarted;
+        if (_patched)
+        {
+            return hooks;
+        }
+        _patched = true;
         Harmony harmony = new("neowmind.host.lockstep");
         Patch(harmony, typeof(ChecksumTracker), nameof(ChecksumTracker.GenerateChecksum), [typeof(string), typeof(GameAction)], nameof(ChecksumPrefix));
         Patch(harmony, typeof(SaveManager), nameof(SaveManager.SaveRun), [typeof(AbstractRoom), typeof(bool)], nameof(SaveRunPrefix));
@@ -81,7 +92,6 @@ internal sealed class LockstepHooks
                 harmony.Patch(method, prefix: choiceRequest);
             }
         }
-        RunManager.Instance.RunStarted += hooks.OnRunStarted;
         return hooks;
     }
 
@@ -89,6 +99,17 @@ internal sealed class LockstepHooks
     public void Stop()
     {
         _stopped = true;
+    }
+
+    /// <summary>撤下这一份：之后不采、不交出，下一局开局时也不再接上。</summary>
+    public void Remove()
+    {
+        _stopped = true;
+        RunManager.Instance.RunStarted -= OnRunStarted;
+        if (_current == this)
+        {
+            _current = null;
+        }
     }
 
     // parameters 为 null 时按名字取（方法没有重载）。

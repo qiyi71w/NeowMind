@@ -108,8 +108,8 @@ def lockstep_record(base: Path, commit: str = "c0ffee", **changes) -> str:
         "check": "lockstep", "passed": True, "source_commit": commit, "records": [{"role": "trial"}] + [{"role": "formal"}] * 4,
         "hard_floor": {"met": True, "conditions": []},
         "coverage": {
-            "rooms": {"shop": 2, "monster": 9}, "decisions": {"shop": {"buy_card": 3}}, "situations": {"连击": 1},
-            "unverified": {"rooms": [], "occasions": ["potion_discard"], "situations": [], "unjudged": ["选牌时取消"]},
+            "rooms": {"shop": 2, "monster": 9}, "decisions": {"shop": {"buy_card": 3}}, "situations": {"cards_exhausted": 1, "potion_discarded": 0},
+            "unverified": {"rooms": [], "occasions": ["potion_discard"], "situations": ["potion_discarded"], "unjudged": ["card_selection_cancelled"]},
         },
     }
     record.update(changes)
@@ -374,6 +374,9 @@ def test_every_note_carries_its_reading_and_source(tmp_path):
     assert "比到的房间：monster 9、shop 2" in notes[8]["reading"]
     assert "比到的决策：shop 的 buy_card 3" in notes[8]["reading"]
     assert "没比到的场合 potion_discard" in notes[8]["reading"]
+    # 情形在通过记录里是标识，读数里显示中文名。
+    assert "比到的情形：打出会消耗的牌 1。" in notes[8]["reading"]
+    assert "没走到的情形 丢掉药水；比对程序判断不了、按未验证算的情形 选牌时取消" in notes[8]["reading"]
     assert notes[9]["reading"] == "作废 0 遍"
     assert notes[10]["reading"] == "放行这些评测的通过记录：0123abcd.json"
     assert notes[11]["reading"] == "进阶 0 的局占的模拟步：最终那一遍第 1 遍 4.0%"
@@ -525,6 +528,7 @@ def test_game_counts_are_missing_not_zero_while_no_pool_and_ascension_of_the_rep
         ("no-floor", "第 8 项（实机对拍的覆盖面）"),
         ("other-host", "第 8 项（实机对拍的覆盖面）"),
         ("null-record", "第 8 项（实机对拍的覆盖面）"),
+        ("unknown-situation", "第 8 项（实机对拍的覆盖面）"),
     ],
 )
 def test_a_reading_missing_at_one_point_or_record_is_not_covered_by_another(tmp_path, capsys, case, item):
@@ -538,6 +542,10 @@ def test_a_reading_missing_at_one_point_or_record_is_not_covered_by_another(tmp_
         records = [lockstep_record(tmp_path, hard_floor={"conditions": []})]
     if case == "null-record":
         records = [lockstep_record(tmp_path, records=[None])]
+    if case == "unknown-situation":
+        # 情形的键要是比对程序那张对照表里的标识，显示文案或别的写法不认。
+        coverage = {"rooms": {}, "decisions": {}, "situations": {"打出会消耗的牌": 1}, "unverified": {"rooms": [], "occasions": [], "situations": [], "unjudged": []}}
+        records = [lockstep_record(tmp_path, coverage=coverage)]
     code, result, _ = generate(tmp_path, [first, second], records=records)
     assert (code, result) == (1, None)
     assert item in capsys.readouterr().err

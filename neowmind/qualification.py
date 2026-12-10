@@ -35,6 +35,7 @@ from neowmind.evaluation import (
     FIRST_GROUP,
     RECORDS,
     Group,
+    ascension_key,
     development_groups,
     first_groups,
     read_group,
@@ -391,7 +392,7 @@ def build_record(*, key: dict, current: Round, checkpoint_name: str, first: Path
     """通过记录：环境钥匙、资格检查点和开发池种子文件的哈希、第一遍逐局的结局、到达层数、动作序列（和对局记录的
     SHA-256）、触顶和溢出，第一组两个进阶逐步的候选动作分数，重走核对的结果。"""
     runs, first_group = [], []
-    counts = {str(ascension): {"runs": 0, "step_limit_runs": 0, "overflow_frames": 0, "host_crashes": 0} for ascension in ASCENSIONS}
+    counts = {ascension_key(ascension): {"runs": 0, "step_limit_runs": 0, "overflow_frames": 0, "host_crashes": 0} for ascension in ASCENSIONS}
     settings = None
     for group in groups:
         found = read_group(first, group)
@@ -406,7 +407,7 @@ def build_record(*, key: dict, current: Round, checkpoint_name: str, first: Path
                     "record_sha256": hashlib.sha256(record).hexdigest(),
                 }
             )
-            tally = counts[str(run["ascension"])]
+            tally = counts[ascension_key(run["ascension"])]
             tally["runs"] += 1
             tally["step_limit_runs"] += run["end_reason"] == "step_limit"
             tally["host_crashes"] += run["end_reason"] == END_HOST_CRASH  # 过了两遍互比的都是 0

@@ -384,10 +384,10 @@ def test_sampling_table_is_recomputed_when_weights_change():
     frame, _ = combat_frame()
     batch = batch_of(frame, full=True)
     sampler = SamplingForward(network(seed=0), entity_limit=ENTITY_LIMIT, candidate_limit=CANDIDATE_LIMIT, common_length=None, fp16=False)
-    before, _, _, _ = sampler(batch)
+    before = sampler(batch).scores
     other = network(seed=1)
     sampler.load_weights(other.state_dict())
-    after, _, _, _ = sampler(batch)
+    after = sampler(batch).scores
     expected = learner_forward(other, batch, fp16=False).scores
     assert not torch.allclose(before, after)
     assert torch.allclose(after, expected, atol=1e-5)
@@ -399,14 +399,14 @@ def test_each_sampler_keeps_its_own_weights_and_table():
     shared = network(seed=0)
     first = SamplingForward(shared, entity_limit=ENTITY_LIMIT, candidate_limit=CANDIDATE_LIMIT, common_length=None, fp16=False)
     second = SamplingForward(shared, entity_limit=ENTITY_LIMIT, candidate_limit=CANDIDATE_LIMIT, common_length=None, fp16=False)
-    old, old_values, _, _ = second(batch)
+    old = second(batch)
     other = network(seed=1)
     first.load_weights(other.state_dict())
     # 经一个换了权重，另一个仍完整地用原来那一份：不会出现新权重配旧静态表示的混合。
-    kept, kept_values, _, _ = second(batch)
-    assert torch.equal(kept, old) and torch.equal(kept_values, old_values)
+    kept = second(batch)
+    assert torch.equal(kept.scores, old.scores) and torch.equal(kept.values, old.values)
     expected = learner_forward(other, batch, fp16=False).scores
-    assert torch.allclose(first(batch)[0], expected, atol=1e-5)
+    assert torch.allclose(first(batch).scores, expected, atol=1e-5)
 
 
 # ---------------------------------------------------------------------------
@@ -613,6 +613,21 @@ def test_two_same_id_cards_with_different_costs_each_reach_their_own_slot():
     assert scores[0, 1] != scores[1, 1]
 
 
+def test_two_pile_records_that_differ_only_in_the_damage_change_get_different_inputs():
+    # 弃牌堆里同一张卡、同样费用的两条记录，只差在牌面伤害相对内容表的变化（数值第 12 个，例如打出过一次的 Rampage）。
+    frame, plain, grown = two_same_cards_frame(second_cost=1)
+    frame.entities[grown][5 + 12] = 5
+    net = network()
+    batch = batch_of(frame)
+    numbers = net.encoder.entity_inputs(batch).numbers[0]
+    column = number_column(ENTITY_NUMBERS, "牌面伤害的变化")
+    assert numbers[plain].view(-1, 3)[column].tolist() == [0.0, 0.0, 0.0]
+    assert numbers[grown].view(-1, 3)[column].tolist() == pytest.approx([5 / 256, math.log1p(5), 0.0])
+    with torch.no_grad():
+        records = net.record_embeddings(batch, net.static_table())[0]
+    assert not torch.allclose(records[plain], records[grown])
+
+
 def test_pointer_to_a_creature_takes_the_creature_slot():
     frame, at = combat_frame()
     plan = plan_of(frame)
@@ -682,17 +697,66 @@ def test_sampler_uses_common_length_unless_some_frame_needs_more():
     sampler = SamplingForward(net, entity_limit=ENTITY_LIMIT, candidate_limit=CANDIDATE_LIMIT, common_length=common, fp16=False)
     assert sampler.fallback_length == ENTITY_LIMIT + 5 + 1
     short = [long_frame(2), combat_frame()[0]]  # 过注意力 1+3+3 和 1+5+4 条
-    scores, values, length, _ = sampler(batch_of(*short, full=True))
+    scores, values, length, _, _ = sampler(batch_of(*short, full=True))
     assert length == common
     # 一帧超过常用档，这次前向全部走保底档；其余各帧的输出不受影响，网络一侧不截断。
-    mixed, mixed_values, mixed_length, _ = sampler(batch_of(*short, long_frame(ENTITY_LIMIT - 1), full=True))
+    mixed, mixed_values, mixed_length, _, _ = sampler(batch_of(*short, long_frame(ENTITY_LIMIT - 1), full=True))
     assert mixed_length == sampler.fallback_length
     assert torch.allclose(mixed[:2], scores, atol=1e-5) and torch.allclose(mixed_values[:2], values, atol=1e-5)
     assert torch.isfinite(mixed[2, :2]).all()
     evaluation = SamplingForward(net, entity_limit=ENTITY_LIMIT, candidate_limit=CANDIDATE_LIMIT, common_length=None, fp16=False)
-    assert evaluation(batch_of(*short, full=True))[2] == evaluation.fallback_length
+    assert evaluation(batch_of(*short, full=True)).attention_length == evaluation.fallback_length
     with pytest.raises(ValueError, match="上限"):
         sampler(batch_of(*short))
+
+
+def test_sampler_reports_the_longest_attention_count_it_actually_ran():
+    net = network()
+    sampler = SamplingForward(net, entity_limit=ENTITY_LIMIT, candidate_limit=CANDIDATE_LIMIT, common_length=24, fp16=False)
+    # 两次都走常用档 24，补到的长度相同；实际最多的条数各是那次最长的一帧：1 个全局槽 + 3 个池化槽 + 玩家和各瓶药水。
+    for potions in (4, 12):
+        batch = batch_of(long_frame(2), long_frame(potions), full=True)
+        outputs = sampler(batch)
+        assert (outputs.attention_length, outputs.attention_count_max) == (24, 1 + 3 + 1 + potions)
+        assert outputs.attention_count_max == int(net.encoder.plan(batch).attention_count.max())
+
+
+def dangling_long_frame(pointer: int) -> Frame:
+    """过注意力 13 条（超过常用档 10）的帧：第一个候选动作的指针是 pointer，第二个候选动作指向第一个补齐位，悬空。"""
+    frame = Frame(occasion=2, in_combat=False)
+    frame.entity(inputs.PLAYER, HERO)
+    for index in range(8):
+        frame.entity(inputs.POTION, TRINKET, values={0: index})
+    frame.candidate(9, pointer)
+    frame.candidate(9, 9)
+    return frame
+
+
+def test_a_long_frame_with_a_dangling_pointer_leaves_the_other_frames_of_its_forward_alone():
+    net = network()
+    sampler = SamplingForward(net, entity_limit=ENTITY_LIMIT, candidate_limit=CANDIDATE_LIMIT, common_length=10, fp16=False)
+    good = long_frame(2)  # 过注意力 7 条
+    bad = dangling_long_frame(8)  # 有效指针：第 9 条记录，槽在常用档之外
+    alone = sampler(batch_of(good, full=True))
+
+    scores, values, length, dangling, longest = sampler(batch_of(good, bad, full=True))
+
+    # 悬空的帧不让这次前向走保底档，也不计入实际最多的条数；它落在补齐长度之外的指针槽按没有指针算，不越界。
+    assert (length, dangling, longest) == (10, [False, True], 7)
+    assert torch.allclose(scores[0], alone.scores[0], atol=1e-5) and torch.allclose(values[0], alone.values[0], atol=1e-5)
+
+
+def test_a_pointer_slot_beyond_the_padded_length_counts_as_no_pointer():
+    net = network()
+
+    def score_inputs(pointer: int) -> torch.Tensor:
+        batch = batch_of(long_frame(2), dangling_long_frame(pointer), full=True)
+        with torch.no_grad():
+            outputs = net.outputs(batch, net.encoder.plan(batch), 10, net.static_table(), torch.zeros(2, net.width))
+        return outputs.score_inputs[1]
+
+    # 同一坏帧、同样的槽布局（另一处悬空指针也留着），只把越界的那个指针换成没有指针：打分头的输入相同。
+    assert torch.allclose(score_inputs(8), score_inputs(-1), atol=1e-6)
 
 
 # ---------------------------------------------------------------------------
@@ -754,8 +818,8 @@ def test_compiled_and_uncompiled_paths_share_weights_on_gpu():
     batches = (batch_of(*frames, long_frame(2), full=True), batch_of(*frames, long_frame(ENTITY_LIMIT - 1), full=True))
     for batch, wanted in zip(batches, (common, plain.fallback_length)):
         batch = batch.to("cuda")
-        expected, expected_values, length, _ = plain(batch)
-        scores, values, compiled_length, _ = compiled(batch)
+        expected, expected_values, length, _, _ = plain(batch)
+        scores, values, compiled_length, _, _ = compiled(batch)
         assert length == compiled_length == wanted
         valid = torch.isfinite(expected)
         assert torch.equal(valid, torch.isfinite(scores))
@@ -765,8 +829,8 @@ def test_compiled_and_uncompiled_paths_share_weights_on_gpu():
     plain.load_weights(other)
     compiled.load_weights(other)
     batch = batches[0].to("cuda")
-    expected, _, _, _ = plain(batch)
-    scores, _, _, _ = compiled(batch)
+    expected = plain(batch).scores
+    scores = compiled(batch).scores
     valid = torch.isfinite(expected)
     assert torch.allclose(scores[valid], expected[valid], atol=2e-2)
 
@@ -818,7 +882,7 @@ def test_real_host_frames_point_at_their_own_slots_on_gpu():
         pool_slots = torch.where(plan.in_combat[:count], 5, 3)[:, None, None].expand_as(pointers)
         assert (record_slot[valid] > pool_slots[valid]).all()
         assert (record_slot[valid] < plan.attention_count[:count, None, None].expand_as(pointers)[valid]).all()
-        scores, values, _, dangling = sampler(batch)
+        scores, values, _, dangling, _ = sampler(batch)
         assert not any(dangling)
         assert torch.isfinite(scores[:count][plan.candidate_valid[:count]]).all() and torch.isfinite(values[:count]).all()
     assert len(payloads) > 50

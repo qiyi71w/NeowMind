@@ -1,4 +1,4 @@
-"""假宿主：照宿主协议（格式版本 6）说话的夹具，不加载游戏。命令行和真宿主的 serve 相同，训练程序的主控可以直接起它。
+"""假宿主：照宿主协议（格式版本 7）说话的夹具，不加载游戏。命令行和真宿主的 serve 相同，训练程序的主控可以直接起它。
 
 它只对协议和计步这一层算证据：帧是编造的小帧，一局的走向按环境变量 NEOWMIND_FAKE_HOST 里的 JSON 定：
 
@@ -12,6 +12,9 @@
 - floors_follow_action：为真时一个网络决策之后到了新的一层，当且仅当选的是第 1 个候选动作：同一个种子上的两局，整局
   回报随所选动作不同（镜像对的两局分得出高低）。默认是每隔一个网络决策到一层，和选的动作无关。
 - replay_differs：一组局编号。replay 子命令重走这几局时报不同（退出码 10）。
+
+按 crashes 或 crash_runs 在一局当中退出时（stall 除外），给了 --crash-record 就像真宿主那样先把这一局到那时为止的对局记录
+写到那里，末尾一行是 failure 和退出码 9。一局当中等动作或额度时客户端关了连接也像真宿主那样写一份，退出码 7。
 
 计步的局（开局消息里训练段编号不是 0）照真宿主的规矩把额度、在途标志和完成步序记进计步账本；不计步的局（评测局）
 不用额度，命令行上也可以不给账本。
@@ -39,12 +42,33 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from neowmind.step_account import LedgerState, write_ledger  # noqa: E402
 
 MAGIC = 0x484D574E
-VERSION = 6
+VERSION = 7
 HELLO, START_RUN, STEP, ACTION, OUTCOME, FAULT, QUOTA, RECEIPT = range(1, 9)
 ENTITY_LIMIT = 8
 CANDIDATE_LIMIT = 4
 VICTORY, DEATH, STEP_LIMIT = 1, 2, 3
 PLAYER, ENEMY, HAND_CARD, OPTION = 1, 2, 5, 9
+
+
+class Crash:
+    """一局当中退出时写半截对局记录用的：--crash-record 给的路径，和正在打的那一局已经写下的各行（两局之间是 None）。"""
+
+    path: str | None = None
+    lines: list[str] | None = None
+
+
+def crash(code: int = 9, message: str = "假宿主按配置退出") -> None:
+    """宿主在一局当中出错退出：先写这一局的半截对局记录（给了路径时），再以这个退出码退出。"""
+    if Crash.path and Crash.lines is not None:
+        path = Path(Crash.path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("".join(f"{line}\n" for line in [*Crash.lines, f"failure {code} {message}"]))
+    os._exit(code)
+
+
+def disconnected() -> None:
+    """客户端在一局当中关了连接：两局之间不算（没有正在打的局，不写记录）。"""
+    crash(7, "与客户端的连接出错：一局当中连接断了")
 
 
 def make_fake_host(directory: Path) -> Path:
@@ -162,7 +186,7 @@ class Meter:
             self.channel.send(RECEIPT, receipt(state.segment_id, state.launch_id, state.run_id, state.run_completed))
             reply = self.channel.receive()
             if reply is None:
-                sys.exit(7)
+                disconnected()
             kind, payload = reply
             assert kind == QUOTA, "等额度时收到了别的消息"
             self.grant(struct.unpack_from("<i", payload)[0])
@@ -170,7 +194,7 @@ class Meter:
         self.state = replace(state, in_flight=True, registered=state.registered + 1, run_registered=state.run_registered + 1)
         write_ledger(self.path, self.state)
         if self.crash_at.get(self.state.registered) == "in_flight":
-            os._exit(9)
+            crash()
 
     def complete(self) -> None:
         state = self.state
@@ -180,7 +204,7 @@ class Meter:
         write_ledger(self.path, self.state)
         phase = self.crash_at.get(self.state.completed)
         if phase == "completed":
-            os._exit(9)
+            crash()
         if phase == "stall":
             time.sleep(3600)
 
@@ -243,6 +267,7 @@ def play(channel: Channel, meter: Meter | None, start: bytes, config: dict, dire
     reason = VICTORY if config.get("win_on_digit") and seed[0].isdigit() else DEATH
     # 对局记录照真宿主的格式：开头几行，然后一步一行（步序、谁走的、候选个数、选的第几个、帧的哈希、描述），最后是结局。
     lines = ["neowmind-run-record 1", f"seed {seed}", f"ascension {ascension}", f"step_limit {step_limit}"]
+    Crash.lines = lines
 
     def record_step(kind: str, candidates: int, chosen: int) -> None:
         lines.append(f"step {steps} {kind} {candidates} {chosen} {hashlib.sha256(f'{seed} {ascension} {steps}'.encode()).hexdigest()} fake")
@@ -255,12 +280,12 @@ def play(channel: Channel, meter: Meter | None, start: bytes, config: dict, dire
         channel.send(STEP, frame(steps, autos_before, ascension, decision % 3 != 2, facts))
         reply = channel.receive()
         if reply is None:
-            sys.exit(7)
+            disconnected()
         kind, payload = reply
         candidate, step, more = struct.unpack_from("<3i", payload)
         assert kind == ACTION and step == steps and 0 <= candidate < 2, "动作不合协议"
         if run_id in config.get("crash_runs", ()):
-            os._exit(9)
+            crash()
         meter.grant(more)
         meter.register(wait=False)
         record_step("client", 2, candidate)
@@ -287,6 +312,7 @@ def play(channel: Channel, meter: Meter | None, start: bytes, config: dict, dire
         Path(directories["record"], name + ".record").write_bytes(record)
     if directories["state"]:
         Path(directories["state"], name + ".states").write_bytes(b"fake-room-states\n")
+    Crash.lines = None
     channel.send(OUTCOME, outcome(run_id, reason, steps, answered, facts, record))
 
 
@@ -311,6 +337,7 @@ def main(argv: list[str]) -> int:
         if key in options:
             os.makedirs(options[key], exist_ok=True)
     channel = Channel(options["--socket"])
+    Crash.path = options.get("--crash-record")
     meter = None
     if "--ledger" in options:
         # 真宿主一启动就建账本，然后才握手。
