@@ -5,6 +5,7 @@ using System.Text.Json.Serialization.Metadata;
 using HarmonyLib;
 using MegaCrit.Sts2.Core.Assets;
 using MegaCrit.Sts2.Core.Debug;
+using MegaCrit.Sts2.Core.GameActions.Multiplayer;
 using MegaCrit.Sts2.Core.Localization;
 using MegaCrit.Sts2.Core.Logging;
 using MegaCrit.Sts2.Core.Models;
@@ -18,7 +19,8 @@ namespace NeowMind.Host.Engine;
 /// 不改规则方法的内容。换在引擎方法上的都是宿主自己的真实现（查资源包或磁盘、读进程自己的时钟、
 /// 照实回答宿主的情况），收到实现不了的请求照样以错误退出；
 /// 贴图换在游戏自己的展示成员上：宿主没有贴图，那几个只供界面用的成员给 null，不去问引擎。
-/// 清单见 <see cref="Applied" />，设计文档里逐条列着。
+/// 清单见 <see cref="Applied" />，设计文档里逐条列着。另在 <c>PlayerChoiceContext.PopModel</c> 前后挂一对只读的钩子，
+/// 认出它记的错误日志（见 <see cref="_poppingChoiceModel" />），不改这个方法。
 /// </summary>
 internal static class Interventions
 {
@@ -41,11 +43,20 @@ internal static class Interventions
 
     public static string? FirstGameError { get; private set; }
 
-    /// <summary>游戏记的、宿主认作无害的错误日志条数，见 <see cref="IsUnpoppedChoiceModel" />。</summary>
+    /// <summary>游戏记的、宿主认作无害的错误日志条数，见 <see cref="_poppingChoiceModel" />。</summary>
     public static int ToleratedGameErrors { get; private set; }
 
     /// <summary>把游戏的普通日志也写到标准错误。</summary>
     public static bool Verbose { get; set; }
+
+    /// <summary>
+    /// 当前线程正在 <c>PlayerChoiceContext.PopModel</c> 里。这期间记下的错误日志是它记的那一条：要弹的模型不在栈顶。
+    /// 它在这个方法自己的执行里同步记下，所以按"记的时候在不在这个方法里"认。
+    /// <c>CardModel.OnPlayWrapper</c> 进来把牌压栈，牌的主人死了或战斗没了就提前返回、不弹；这张牌要是钩子里自动打出的（Hellraiser 抽到打击），
+    /// 钩子回来弹自己时就记这一条。这个栈只供联机界面显示别的玩家因哪个模型在做选择，规则不读它；记这一条时没有异常被吞掉。
+    /// </summary>
+    [ThreadStatic]
+    private static bool _poppingChoiceModel;
 
     public static void Apply(string gameDir, PackFile pack)
     {
@@ -57,6 +68,9 @@ internal static class Interventions
             "Logger.GetIsRunningFromGodotEditor：返回 false（静态构造向引擎要命令行）");
         Replace(harmony, AccessTools.Method(typeof(ConsoleLogPrinter), nameof(ConsoleLogPrinter.Print)), nameof(PrintLog),
             "ConsoleLogPrinter.Print：写到宿主的标准错误并计数（原方法经引擎打印）");
+        harmony.Patch(AccessTools.Method(typeof(PlayerChoiceContext), nameof(PlayerChoiceContext.PopModel)),
+            prefix: new HarmonyMethod(typeof(Interventions), nameof(EnterPopModel)),
+            finalizer: new HarmonyMethod(typeof(Interventions), nameof(LeavePopModel)));
         Replace(harmony, AccessTools.Method(typeof(LocManager), "ListLocalizationFiles"), nameof(ListPackFiles),
             "LocManager.ListLocalizationFiles：列出资源包里那个目录下的表（原方法经引擎的目录接口列）");
         Replace(harmony, AccessTools.Method(typeof(LocManager), "LoadTable"), nameof(LoadPackTable),
@@ -209,7 +223,7 @@ internal static class Interventions
     {
         if (logLevel >= LogLevel.Error)
         {
-            if (IsUnpoppedChoiceModel(text))
+            if (_poppingChoiceModel)
             {
                 ToleratedGameErrors++;
             }
@@ -226,15 +240,9 @@ internal static class Interventions
         return false;
     }
 
-    /// <summary>
-    /// <c>PlayerChoiceContext.PopModel</c> 记的那一条：要弹的模型不在栈顶。<c>CardModel.OnPlayWrapper</c> 进来把牌压栈，
-    /// 牌的主人死了或战斗没了就提前返回、不弹；这张牌要是钩子里自动打出的（Hellraiser 抽到打击），钩子回来弹自己时就记这一条。
-    /// 这个栈只供联机界面显示别的玩家因哪个模型在做选择，规则不读它；记这一条时没有异常被吞掉。
-    /// </summary>
-    private static bool IsUnpoppedChoiceModel(string text)
-    {
-        return text.StartsWith("Tried to pop model ", StringComparison.Ordinal) && text.Contains(" from stack of player choice context ", StringComparison.Ordinal);
-    }
+    private static void EnterPopModel() => _poppingChoiceModel = true;
+
+    private static void LeavePopModel() => _poppingChoiceModel = false;
 
     private static bool ListPackFiles(string __0, ref IEnumerable<string> __result)
     {
