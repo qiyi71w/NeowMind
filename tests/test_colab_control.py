@@ -664,6 +664,47 @@ def test_a_recheck_stopped_after_the_last_segment_is_not_taken_for_the_end_of_th
     assert colab_control.judge_exit(0, colab_control.newest_record(tmp_path), "rotate", 1000, 1000)[0] == "continue"
 
 
+# 运行时上的训练程序前面套一层，照 neowmind/train.py 走到目标之后的评测：第一个会话训到目标，开评之前的复评被停下
+# （复评的记录是最新的一份）；之后的会话把欠着的组评完、写汇总，以 completed 收场。
+RECHECK_TRAINER = r'''#!/usr/bin/env python3
+import json, os, subprocess, sys, time
+from pathlib import Path
+
+trainer = TRAINER_PATH
+arguments = sys.argv[1:]
+if arguments[:2] == ["-m", "neowmind.retention"]:
+    os.execv(trainer, [trainer, *arguments])
+out = Path(arguments[arguments.index("--out") + 1])
+results = out / "evaluations" / "checkpoint-000010-evaluation"
+recheck = results / "rechecks" / "recheck-0001"
+if not recheck.exists():
+    code = subprocess.call([trainer, *arguments])
+    recheck.mkdir(parents=True)
+    (recheck / "session-0001.json").write_text(json.dumps({"checkpoint": "checkpoint-000010-evaluation.pt", "result": "stopped", "ended_at": time.time()}))
+    sys.exit(code)
+(results / "groups").mkdir(parents=True, exist_ok=True)
+(results / "groups" / "development-a10-g0000.json").write_text(json.dumps({"runs": []}))
+(results / "summary.json").write_text("{}")
+(results / "session-0001.json").write_text(json.dumps({"checkpoint": "checkpoint-000010-evaluation.pt", "result": "completed", "ended_at": time.time()}))
+'''
+
+
+def test_a_run_whose_recheck_was_stopped_completes_only_after_a_later_session_evaluates_the_owed_groups(world, monkeypatch, tmp_path):
+    wrapper = tmp_path / "recheck-trainer"
+    wrapper.write_text(RECHECK_TRAINER.replace("TRAINER_PATH", repr(str(world.colab_binary.parent / "trainer"))))
+    wrapper.chmod(0o755)
+    install_trainer(monkeypatch, wrapper)
+    config = world.config(train_arguments=("--target-steps", "1000"))
+
+    assert bounded(world, colab_control.Controller(config).run) == 0
+
+    state = control_state(config)
+    assert [entry["outcome"] for entry in state["sessions"]] == ["continue", "complete"] and state["completed"]
+    assert len(world.colab()["attempts"]) == 2
+    results = config.mirror / "evaluations" / "checkpoint-000010-evaluation"
+    assert (results / "groups" / "development-a10-g0000.json").is_file() and (results / "summary.json").is_file()
+
+
 def test_steps_reached_come_from_the_checkpoint_index_of_the_training_directory(tmp_path):
     (tmp_path / "archive.json").write_text(json.dumps({"checkpoints": {"a": {"simulation_steps": 400}, "b": {"simulation_steps": 900}}}))
 
