@@ -1570,7 +1570,8 @@ def test_an_old_completed_record_of_a_probe_that_wrote_no_checkpoint_does_not_gr
 
 
 # 运行时上的训练程序前面套一层，照 neowmind/train.py 的 plan_start：带 --fork-from 而输出目录里已经有这条运行自己的
-# 检查点时拒绝启动、退出码 1；否则交给假训练程序（它不认 --fork-from，从输出目录里的检查点接着训）。
+# 检查点时拒绝启动、退出码 1；还没有自己的检查点时要读得到来源检查点，读不到也拒绝启动（真训练程序 read_checkpoint
+# 失败），读到的内容记进 fork-source-read 给测试比。其余交给假训练程序（它不认 --fork-from，从输出目录里的检查点接着训）。
 FORK_GUARD = r'''#!/usr/bin/env python3
 import os, sys
 from pathlib import Path
@@ -1582,6 +1583,13 @@ if "--fork-from" in arguments:
     if list((out / "checkpoints").glob("checkpoint-*.pt")):
         print("拒绝启动：输出目录里已经有这条运行自己的检查点：接着训不带 --fork-from", file=sys.stderr)
         sys.exit(1)
+    source = Path(arguments[arguments.index("--fork-from") + 1])
+    try:
+        content = source.read_bytes()
+    except OSError as error:
+        print(f"拒绝启动：读不到来源检查点：{error}", file=sys.stderr)
+        sys.exit(1)
+    (Path(os.environ["FAKE_COLAB_DIR"]) / "fork-source-read").write_bytes(content)
 os.execv(trainer, [trainer, *arguments])
 '''
 
@@ -1616,10 +1624,12 @@ def test_a_forked_trial_is_continued_without_fork_from_once_it_has_its_own_check
         return script(self, body, *arguments, timeout=timeout)
 
     monkeypatch.setattr(colab_control.Connection, "script", recording)
-    # 扫描试跑：从另一条运行的检查点分出，一个会话跑不完。第一个会话拉到它自己的第一份检查点时，控制端看到的时钟跳过
-    # 会话时长，按时长换一台。
-    source = "/content/out/screen-128x4/checkpoints/checkpoint-000042-evaluation.pt"
-    config = world.config(train_arguments=("--target-steps", "8000", "--fork-from", source))
+    # 扫描试跑：从另一条运行的检查点分出，一个会话跑不完。来源在服务器上那条运行的镜像里，新运行时上没有。第一个会话
+    # 拉到它自己的第一份检查点时，控制端看到的时钟跳过会话时长，按时长换一台。
+    source = world.config(stream="screen-128x4").mirror / "checkpoints" / "checkpoint-000042-evaluation.pt"
+    source.parent.mkdir(parents=True)
+    source.write_bytes(b"screen checkpoint at 42")
+    config = world.config(train_arguments=("--target-steps", "8000"), fork_from=source)
     clock = SkippingClock()
     monkeypatch.setattr(colab_control, "time", clock)
     pull = colab_control.Controller.pull
@@ -1636,15 +1646,124 @@ def test_a_forked_trial_is_continued_without_fork_from_once_it_has_its_own_check
 
     state = control_state(config)
     assert state["completed"] and not state["halted"] and len(launches) >= 2 and delayed
-    # 第一个会话还没有自己的检查点，从来源分出；之后的会话从自己的检查点接着训。
-    assert launches[0][-2:] == ["--fork-from", source]
+    # 第一个会话还没有自己的检查点，从传上去的来源分出（保留原文件名），读到的就是服务器上那一份；之后的会话从自己的
+    # 检查点接着训。
+    assert launches[0][-2:] == ["--fork-from", f"{REMOTE_ROOT}/fork-source/{source.name}"]
+    assert (world.root / "fork-source-read").read_bytes() == source.read_bytes()
     assert all("--fork-from" not in launch for launch in launches[1:])
 
 
-def test_both_spellings_of_fork_from_are_dropped_from_the_training_arguments():
-    arguments = ("--target-steps", "8000", "--fork-from", "a.pt", "--hosts", "4", "--fork-from=b.pt")
+def fork_trial(world, monkeypatch, tmp_path):
+    """运行时上的训练程序套上 FORK_GUARD；返回记下各次起训练参数的列表。"""
+    guard = tmp_path / "fork-guard"
+    guard.write_text(FORK_GUARD.replace("TRAINER_PATH", repr(str(world.colab_binary.parent / "trainer"))))
+    guard.chmod(0o755)
+    install_trainer(monkeypatch, guard)
+    launches = []
+    script = colab_control.Connection.script
 
-    assert colab_control.without_fork_source(arguments) == ["--target-steps", "8000", "--hosts", "4"]
+    def recording(self, body, *arguments, timeout=600):
+        if body == colab_control.LAUNCH_SCRIPT:
+            launches.append(list(arguments[2:]))
+        return script(self, body, *arguments, timeout=timeout)
+
+    monkeypatch.setattr(colab_control.Connection, "script", recording)
+    return launches
+
+
+def test_a_fork_source_given_as_a_link_is_uploaded_as_the_checkpoint_it_points_to(world, monkeypatch, tmp_path):
+    launches = fork_trial(world, monkeypatch, tmp_path)
+    checkpoint = world.config(stream="screen-128x4").mirror / "checkpoints" / "checkpoint-000042-evaluation.pt"
+    checkpoint.parent.mkdir(parents=True)
+    checkpoint.write_bytes(b"screen checkpoint at 42")
+    # 相对链接：假运行时和服务器在同一台机器上，传成链接本身时在运行时上指不到东西，和真运行时一样。
+    link = world.config().home / "screen-latest.pt"
+    link.symlink_to(os.path.relpath(checkpoint, link.parent))
+    config = world.config(fork_from=link)
+
+    assert bounded(world, colab_control.Controller(config).run) == 0
+
+    state = control_state(config)
+    assert state["completed"] and not state["halted"] and len(world.colab()["attempts"]) == 1
+    # 运行时上是链接指向的那份检查点，用它的文件名（训练段记录里记的来源就是这个名字）。
+    assert launches[0][-2:] == ["--fork-from", f"{REMOTE_ROOT}/fork-source/{checkpoint.name}"]
+    assert (world.root / "fork-source-read").read_bytes() == checkpoint.read_bytes()
+
+
+def test_a_fork_source_missing_while_the_run_still_needs_it_halts_before_requesting_a_runtime(world):
+    source = world.config().home / "runs" / "screen-128x4" / "out" / "checkpoints" / "checkpoint-000042-evaluation.pt"
+    config = world.config(fork_from=source)
+
+    assert bounded(world, colab_control.Controller(config).run) == 0
+
+    state = control_state(config)
+    assert str(source) in state["halted"]["reason"] and state["sessions"] == []
+    assert world.colab()["attempts"] == []
+
+
+def test_a_fork_source_that_vanishes_after_the_runtime_is_taken_halts_before_training_without_grabbing_again(world, monkeypatch):
+    source = world.config(stream="screen-128x4").mirror / "checkpoints" / "checkpoint-000042-evaluation.pt"
+    source.parent.mkdir(parents=True)
+    source.write_bytes(b"screen checkpoint at 42")
+    config = world.config(fork_from=source)
+    grab = colab_control.Controller.grab
+
+    def grab_then_lose_the_source(self):
+        name = grab(self)
+        source.unlink()
+        return name
+
+    monkeypatch.setattr(colab_control.Controller, "grab", grab_then_lose_the_source)
+
+    assert bounded(world, colab_control.Controller(config).run) == 0
+
+    state = control_state(config)
+    assert str(source) in state["halted"]["reason"] and [entry["outcome"] for entry in state["sessions"]] == ["halt"]
+    assert len(world.colab()["attempts"]) == 1 and world.colab()["sessions"] == []
+    assert not list(config.mirror.glob("segment-*"))
+
+
+def test_a_forked_run_with_its_own_checkpoints_no_longer_needs_its_source(world, monkeypatch, tmp_path):
+    launches = fork_trial(world, monkeypatch, tmp_path)
+    # 来源已经轮换掉了，配置照旧写着它；镜像里有这条运行自己的检查点。
+    source = world.config(stream="screen-128x4").mirror / "checkpoints" / "checkpoint-000042-evaluation.pt"
+    config = world.config(fork_from=source)
+    (config.mirror / "checkpoints").mkdir(parents=True)
+    (config.mirror / "checkpoints" / "checkpoint-000003-resume.pt").write_text(json.dumps({"steps": 300}))
+    path = str(write_config(config))
+
+    assert colab_control.main(["status", "--config", path]) == 0
+    assert colab_control.main(["stop", "--config", path]) == 0
+    assert colab_control.Controller(config).stop_requested()
+    assert colab_control.main(["resume", "--config", path]) == 0
+    assert bounded(world, lambda: colab_control.main(["run", "--config", path])) == 0
+
+    state = control_state(config)
+    assert state["completed"] and not state["halted"]
+    assert launches and all("--fork-from" not in launch for launch in launches)
+
+
+@pytest.mark.parametrize("arguments", [["--fork-from", "a.pt"], ["--fork-from=a.pt"]])
+def test_a_fork_source_is_given_only_in_the_config(tmp_path, arguments):
+    values = {"stream": "s", "commit": "0" * 40, "train_arguments": ["--target-steps", "10", *arguments], "home": ".", "drive": "d:x", "identity": "k"}
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(values))
+
+    with pytest.raises(colab_control.ControlError, match="fork_from"):
+        colab_control.Config.load(path)
+
+
+def test_the_fork_source_is_found_relative_to_the_config_file(tmp_path, monkeypatch):
+    source = tmp_path / "runs" / "screen-128x4" / "out" / "checkpoints" / "checkpoint-000042-evaluation.pt"
+    source.parent.mkdir(parents=True)
+    source.write_bytes(b"checkpoint")
+    (tmp_path / "config").mkdir()
+    path = tmp_path / "config" / "trial.json"
+    values = {"stream": "s", "commit": "0" * 40, "train_arguments": ["--target-steps", "10"], "home": "..", "drive": "d:x", "identity": "k"}
+    path.write_text(json.dumps({**values, "fork_from": "../runs/screen-128x4/out/checkpoints/checkpoint-000042-evaluation.pt"}))
+    monkeypatch.chdir(source.parent)
+
+    assert colab_control.Config.load(path).fork_from.resolve() == source
 
 
 def evaluated_group(results, group, *, crashed=(), undecided=()):
