@@ -38,7 +38,8 @@ def capture(seq: int, source: str, context: str | None, *, action_id: int | None
             "powers": [],
             "history": {"$type": "CombatHistory", "_entries": [{"$type": "CardExhaustedEntry", "Card": {"$card": "CARD.X"}}]},
             "monsters": [{"_rng": {"_counter": 0}, "_cachedAnimationName": None, "_executionTask": {"$skip": "Task`1"}}],
-            "action_queues": {"_actionQueues": []},
+            # 待执行动作的快照：在一个动作上的时点，那个动作还在队列里（执行到最后一刻已是 Finished）。
+            "action_queues": {"_actionQueues": [{"actions": [{"Id": action_id, "State": "Finished"}]}] if action_id is not None else []},
         },
     }
 
@@ -398,6 +399,24 @@ def test_a_different_card_in_an_unchosen_bundle_is_reported_at_the_request() -> 
     assert (mismatch.record_seq, mismatch.point, mismatch.path) == (9, "choice_request FromChooseABundleScreen", "/args/bundles/1/0/Id")
 
 
+def answered_bundle_then_menu() -> list[dict[str, Any]]:
+    """整包选牌作答之后退到主菜单。"""
+    return [e for e in bundle_record() if e["seq"] <= 10] + [{"seq": 11, "kind": "main_menu", "run": 0, "ms": 0}]
+
+
+@pytest.mark.parametrize("host_has_request", [True, False])
+def test_an_answered_bundle_request_the_host_lacks_is_missing(host_has_request: bool) -> None:
+    # 记录作答了这次整包选牌，宿主照它作答时必定走过请求：宿主没有，就在请求处报差，包的内容不能一次没比就通过。
+    record = answered_bundle_then_menu()
+    host = make_host(record)
+    if not host_has_request:
+        host.remove(at(host, 9))
+    result = lockstep.compare(record, host)
+    assert result.passed is host_has_request, result.describe()
+    if not host_has_request:
+        assert (result.mismatch.record_seq, result.mismatch.what) == (9, "宿主少了这个比对点（宿主在它之前就停下了）")
+
+
 def test_later_host_duplicate_does_not_hide_an_earlier_action_difference() -> None:
     record = make_record()
     host = make_host(record)
@@ -423,6 +442,45 @@ def test_an_earlier_extra_host_action_is_reported_before_a_later_field_differenc
     host.remove(extra)
     mismatch = lockstep.compare(record, host).mismatch
     assert (mismatch.record_seq, mismatch.path) == (7, "/action/state")
+
+
+def trial_record() -> list[dict[str, Any]]:
+    """第 8 号是第一场战斗收尾时的存档：试录只比到这里。"""
+    record = make_record()
+    at(record, 8)["point"] = {"source": "save_run", "context": "save", "action_id": None, "pre_finished_room": "CombatRoom"}
+    at(record, 8)["run_save"] = {"schema_version": 1}
+    return record
+
+
+def host_only_action(seq: float, action_id: int) -> dict[str, Any]:
+    extra = {**action(0, "action_enqueued", action_id), "seq": seq}
+    extra.pop("run")
+    extra.pop("ms")
+    return extra
+
+
+@pytest.mark.parametrize("trial", [True, False])
+def test_a_host_only_action_before_a_paired_point_with_a_difference_is_reported_first(trial: bool) -> None:
+    # 第 6 号比对点两边对上了位置、字段不同；宿主在它之前多排了一个动作。截点不早于第 6 号，多出来的那个先报。
+    record = trial_record()
+    window = lockstep.first_combat_window(record) if trial else lockstep.window_of(record)
+    host = make_host(record)
+    at(host, -2)["until_seq"] = window.until_seq
+    host.insert(host.index(at(host, 5)), host_only_action(4.5, 99))
+    at(host, 6)["extra"]["monsters"][0]["_rng"]["_counter"] = 1
+    mismatch = lockstep.compare(record, host, window).mismatch
+    assert mismatch is not None
+    assert (mismatch.what, mismatch.host_seq) == ("宿主多了这个动作事件", 4.5)
+
+
+def test_a_trial_is_not_compared_past_its_cut() -> None:
+    record = trial_record()
+    window = lockstep.first_combat_window(record)
+    host = make_host(record)
+    at(host, -2)["until_seq"] = window.until_seq
+    result = lockstep.compare(record, host, window)
+    assert result.passed, result.describe()
+    assert result.beyond == ["宿主第 11 号 rewards_offered", "宿主第 12 号 reward_select", "宿主第 9 号 choice_offer"]
 
 
 def test_action_after_a_decision_keeps_the_turn_and_phase() -> None:
@@ -527,6 +585,51 @@ def test_a_point_missing_after_an_answered_choice_fails() -> None:
     mismatch = lockstep.compare(record, host).mismatch
     assert mismatch is not None
     assert (mismatch.what, mismatch.host_seq) == ("宿主多了这个比对点（记录在这之前已经到了宿主停下的地方）", 11)
+
+
+def test_a_point_missing_after_a_resumed_action_settled_fails() -> None:
+    # 第 2 号出牌选牌时暂停，恢复后换成编号 50 执行完：记录停下时队列里没有待执行的动作，缺的边界比对点不是宿主结算过头。
+    record = make_record()[:8] + [{"seq": 8, "kind": "main_menu", "run": 0, "ms": 0}]
+    record.insert(record.index(at(record, 4)), {**action(3.5, "action_resumed", 50), "seq": 3.5})
+    at(record, 4)["action"]["id"] = 50
+    host = make_host(record)
+    host.insert(host.index(at(host, 4)), {k: v for k, v in copy.deepcopy(at(record, 3.5)).items() if k not in ("run", "ms")})
+    record.remove(at(record, 6))
+    result = lockstep.compare(record, host)
+    assert not result.settling
+    assert result.mismatch is not None and result.mismatch.host_seq == 6
+    assert result.beyond == []
+
+
+def test_an_action_cancelled_out_of_the_queue_is_not_left_pending() -> None:
+    # 动作 3 排进队列后被游戏移出队列（战斗结束时取消，不写执行完），之后的比对点的快照里没有它：记录不算停在结算途中。
+    record = make_record()[:6] + [capture(6, "checksum", "After player turn phase one end", checksum_id=1), {"seq": 7, "kind": "main_menu", "run": 0, "ms": 0}]
+    assert not lockstep.compare(record, make_host(record)).settling
+
+
+@pytest.mark.parametrize("point_present", [False, True])
+def test_a_later_pending_action_does_not_hide_a_point_before_a_shared_action_event(point_present: bool) -> None:
+    # 动作 3 已执行完（第 7 号，两边都有），之后又排进动作 4、没执行就退到主菜单：截点不早于第 7 号，之前缺的比对点照样报。
+    record = make_record()[:8] + [host_only_action(7.5, 4) | {"run": 0, "ms": 0}, {"seq": 8, "kind": "main_menu", "run": 0, "ms": 0}]
+    host = make_host(record)
+    if not point_present:
+        record.remove(at(record, 6))
+    result = lockstep.compare(record, host)
+    assert result.passed is point_present, result.describe()
+    if not point_present:
+        assert result.mismatch.host_seq == 6
+
+
+def test_a_host_only_action_before_a_mid_action_exit_is_reported_first() -> None:
+    # 记录在结算途中退出，宿主续走不比；但截点之前宿主多排的动作先于后面那处字段不同报出。
+    record = cut_during_action()
+    host = make_host(make_record())
+    at(host, -2)["until_seq"] = 7
+    host.insert(host.index(at(host, 5)) + 1, host_only_action(5.5, 99))
+    at(host, 6)["extra"]["monsters"][0]["_rng"]["_counter"] = 1
+    mismatch = lockstep.compare(record, host).mismatch
+    assert mismatch is not None
+    assert (mismatch.what, mismatch.host_seq) == ("宿主多了这个动作事件", 5.5)
 
 
 def test_window_ends_at_debug_command_main_menu_or_truncation() -> None:

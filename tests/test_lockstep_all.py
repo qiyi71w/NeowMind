@@ -484,6 +484,21 @@ def test_only_card_plays_that_finished_count_as_targets_fought(second: str, diff
     assert rows["cards_played_while_previous_action_animates"] == 1
 
 
+@pytest.mark.parametrize(("final", "different_targets"), [("Finished", 1), ("Canceled", 0)])
+def test_a_card_play_resumed_under_a_new_id_counts_by_how_it_finally_ended(final: str, different_targets: int) -> None:
+    # 第二张牌选牌时暂停，恢复后换成编号 7（action_resumed 只带新编号），按新编号执行完或被取消。
+    events = [
+        combat_capture(0),
+        card_play(1, "action_enqueued", 1, 101),
+        card_play(2, "action_executed", 1, 101),
+        card_play(3, "action_enqueued", 2, 102),
+        card_play(4, "action_resumed", 7, 102),
+        card_play(5, "action_executed", 7, 102, state=final),
+    ]
+    rows = dict(lockstep_all.situation_rows(lockstep_all.situations(events, set())))
+    assert rows["different_targets_in_one_combat"] == different_targets
+
+
 def test_every_situation_has_a_snake_case_key_and_a_label() -> None:
     # 对照表覆盖能判断的每一行和判断不了的每一项，不多不少；标识是英文 snake_case。
     keys = [key for key, _ in lockstep_all.situation_rows({})] + list(lockstep_all.UNJUDGED_SITUATIONS)

@@ -194,12 +194,16 @@ def situations(events: list[dict[str, Any]], refused: set[int]) -> dict[str, int
     exhaust_turns: set[tuple[tuple[int, int], int]] = set()
     longest: dict[tuple[int, int], int] = {}  # 每场战斗打到第几回合
     targets: dict[tuple[int, int], set[int]] = {}  # 每场战斗执行完、没被取消的出牌指向过的敌人
-    aimed: dict[int, tuple[tuple[int, int], int]] = {}  # 排进队列、指向敌人的出牌（动作编号）：哪场战斗、指向谁
+    aimed: dict[int, tuple[tuple[int, int], int]] = {}  # 排进队列、指向敌人的出牌（动作编号，恢复换号后用新编号）：哪场战斗、指向谁
+    queue = lockstep.ActionQueue()  # 认恢复执行的动作原来是哪个
     removal: dict[str, Any] | None = None  # 商店里点了删牌、还没等到选牌结果的那次购买
     event_steps: tuple[str | None, int] | None = None  # 当前事件和在里面选了几次
     card_reward: tuple[int, list[dict[str, Any]]] | None = None  # 最近一次选牌奖励：摆出几张牌、额外选项
     for event in lockstep.outermost_requests(events):
         kind = event["kind"]
+        renumbered = queue.see(event)
+        if renumbered is not None and renumbered[0] in aimed:
+            aimed[renumbered[1]] = aimed.pop(renumbered[0])
         if kind == "action_enqueued":
             action = event["action"]
             net = action.get("net_action") or {}

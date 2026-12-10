@@ -258,8 +258,10 @@ class Result:
     uncovered: list[str] = field(default_factory=list)
     beyond: list[str] = field(default_factory=list)
     mismatch: Mismatch | None = None
-    # 记录到尽头时还有排进队列、没执行完的动作：记录停在结算途中。
+    # 记录到尽头时队列里还有没执行完的动作：记录停在结算途中。
     settling: bool = False
+    # 截点：两边都有的最后一个比对点或动作事件在宿主一侧的序号（已对位、字段不同的那一点也算）。
+    cut_host_seq: float = -1
 
     def count(self, event: dict[str, Any], side: Side) -> None:
         self.compared[event["kind"]] = self.compared.get(event["kind"], 0) + 1
@@ -294,19 +296,43 @@ class Result:
     def cut_seq(self) -> int:
         return cut_of(self.window, self.host_end)
 
-    def last_aligned(self) -> tuple[int, int]:
-        """最后一对对上的比对点（记录序号，宿主序号）。"""
-        return self.aligned[-1] if self.aligned else (-1, -1)
-
     def after_window(self, host_event: dict[str, Any]) -> bool:
-        """宿主一侧的这个事件在比的范围之后，不比：宿主用完了记录里的输入、在走到下一个决策点之前接着走，这个事件在最后一对对上的比对点之后，
-        而记录在这之前停了，停的时候还有排进队列、没执行完的动作（在一个动作结算到一半时退出、用了调试命令或者断掉）；
+        """宿主一侧的这个事件在比的范围之后，不比：宿主用完了记录里的输入、在走到下一个决策点之前接着走，这个事件在截点之后，
+        而记录在这之前停了，停的时候队列里还有没执行完的动作（在一个动作结算到一半时退出、用了调试命令或者断掉）；
         或者记录在范围之后接着打（试录）。记录停的时候动作都结算完了，宿主多出来的都是记录在有效范围里该有的。"""
         return (
             (self.settling or self.window.record_goes_on)
             and self.host_end.get("reason") == "record_end"
-            and host_event["seq"] > self.last_aligned()[1]
+            and host_event["seq"] > self.cut_host_seq
         )
+
+
+class ActionQueue:
+    """一边事件流里队列中还没执行完的动作（动作编号到类型，按排进队列的先后），随事件流往下走。
+
+    选牌暂停的动作恢复时游戏给它换了新编号（action_resumed 只带新编号）：它是队列里同类型、最早排进来的那个，换成新编号。
+    动作执行完（action_executed）就出队列；战斗结束时游戏把没执行的动作取消、移出队列，不写"执行完"，
+    所以带待执行动作快照（extra/action_queues）的比对点上不在快照里的动作也出队列。"""
+
+    def __init__(self) -> None:
+        self.pending: dict[int, str] = {}
+
+    def see(self, event: dict[str, Any]) -> tuple[int, int] | None:
+        """按这个事件更新；动作恢复换了编号时返回（原编号，新编号）。"""
+        kind = event["kind"]
+        if kind == "action_enqueued":
+            self.pending[event["action"]["id"]] = event["action"]["type"]
+        elif kind == "action_executed":
+            self.pending.pop(event["action"]["id"], None)
+        elif kind == "action_resumed":
+            new, type_ = event["action"]["id"], event["action"]["type"]
+            paused = next((id_ for id_, queued in self.pending.items() if queued == type_), None)
+            self.pending = {new: type_, **{id_: queued for id_, queued in self.pending.items() if id_ != paused}}
+            return None if paused is None else (paused, new)
+        elif kind == "capture" and isinstance((event.get("extra") or {}).get("action_queues"), dict):
+            queued = {action.get("Id") for queue in event["extra"]["action_queues"].get("_actionQueues") or [] for action in queue.get("actions") or []}
+            self.pending = {id_: type_ for id_, type_ in self.pending.items() if id_ in queued}
+        return None
 
 
 def event_lines(raw: bytes, compressed: bool) -> bytes:
@@ -546,16 +572,22 @@ def compare(record: list[dict[str, Any]], host: list[dict[str, Any]], window: Wi
 
     in_window = [e for e in record if e.get("run") == 0 and e["seq"] < cut_of(window, host_end)]
     sides = (Side.of(in_window), Side.of(host))
-    enqueued = {e["action"]["id"] for e in in_window if e["kind"] == "action_enqueued"}
-    executed = {e["action"]["id"] for e in in_window if e["kind"] == "action_executed"}
-    result = Result(passed=False, window=window, host_end=host_end, settling=bool(enqueued - executed))
+    queue = ActionQueue()
+    for event in in_window:
+        queue.see(event)
+    result = Result(passed=False, window=window, host_end=host_end, settling=bool(queue.pending))
     record_offers = offers_of(in_window)
     # 宿主在照记录作答时才写下摆出的牌；作答之前停下的（玩家选定在比的范围之外），那次摆出的牌不算宿主缺的。
     results = [e["seq"] for e in in_window if e["kind"] == "choice_result"]
     unanswered = {o["seq"] for o in record_offers if not any(seq > o["seq"] for seq in results)}
-    # 比对点先比：后面几项用它对上的位置判断宿主多出来的事件是不是在有效范围之后。
-    found = [compare_ordered(of_kinds(outermost_requests(in_window), ORDERED_KINDS), of_kinds(outermost_requests(host), ORDERED_KINDS), sides, result)]
-    found += compare_actions(of_kinds(in_window, ACTION_KINDS), of_kinds(host, ACTION_KINDS), sides, result)
+    answered = {e["seq"] for e in in_window if e["kind"] == "choice_request" and any(seq > e["seq"] for seq in results)}
+    # 两边都有的动作事件算进截点；比对点在逐个对位时再算进去。
+    record_actions, host_actions = of_kinds(in_window, ACTION_KINDS), of_kinds(host, ACTION_KINDS)
+    recorded = {(e["kind"], e["action"]["id"]) for e in record_actions}
+    result.cut_host_seq = max((e["seq"] for e in host_actions if (e["kind"], e["action"]["id"]) in recorded), default=-1)
+    # 比对点先比：后面几项用截点判断宿主多出来的事件是不是在有效范围之后。
+    found = [compare_ordered(of_kinds(outermost_requests(in_window), ORDERED_KINDS), of_kinds(outermost_requests(host), ORDERED_KINDS), sides, result, answered)]
+    found += compare_actions(record_actions, host_actions, sides, result)
     found.append(compare_offers(record_offers, of_kinds(host, {CHOICE_OFFER}), sides, result, unanswered))
     # 宿主停下时记录在有效范围里还有没重走的输入（这一局在宿主上先结束了），后面的都没比，算不一致。
     if host_end.get("reason") != "failure" and host_end.get("next_record_seq") is not None:
@@ -650,21 +682,25 @@ def earlier(a: Mismatch, b: Mismatch, result: Result) -> int:
     return (difference > 0) - (difference < 0)
 
 
-def compare_ordered(record: list[dict[str, Any]], host: list[dict[str, Any]], sides: tuple[Side, Side], result: Result) -> Mismatch | None:
+def compare_ordered(
+    record: list[dict[str, Any]], host: list[dict[str, Any]], sides: tuple[Side, Side], result: Result, answered: set[int]
+) -> Mismatch | None:
     """比对点按先后逐个对齐：缺失、重复、错位都在第一处报出来，不拿后面相同的状态补过。
-    每对比对点之前最后执行完的动作也要相同，动作执行的先后不能跨过比对点错开。"""
+    每对比对点之前最后执行完的动作也要相同，动作执行的先后不能跨过比对点错开。
+    answered 是记录里后面有选牌结果（已作答）的选牌请求：宿主作答时必定走过它，宿主没有就是少了。"""
     record_side, host_side = sides
     for index, rec in enumerate(record):
         if index >= len(host):
             remaining = record[index:]
-            if all(e["kind"] in OFFER_KINDS for e in remaining):
+            missing = next((e for e in remaining if e["kind"] not in OFFER_KINDS or e["seq"] in answered), None)
+            if missing is None:
                 result.uncovered += [f"第 {e['seq']} 号 {e['kind']}" for e in remaining]
                 return None
-            missing = next(e for e in remaining if e["kind"] not in OFFER_KINDS)
             return Mismatch(what="宿主少了这个比对点（宿主在它之前就停下了）", record_seq=missing["seq"], **record_side.locate(missing))
         hst = host[index]
         if alignment_key(rec) != alignment_key(hst):
             return misaligned(record, host, index, sides)
+        result.cut_host_seq = max(result.cut_host_seq, hst["seq"])
         where = record_side.locate(rec)
         missing_field = required_missing(rec, hst, where)
         if missing_field is not None:
