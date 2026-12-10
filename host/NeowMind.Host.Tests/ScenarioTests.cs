@@ -356,7 +356,8 @@ public class ScenarioTests
         // 两张都没升级：伤害变化是牌面伤害减内容表第 0 级的 10。
         Assert.Equal([(10, 0), (15, 5)], candidates.Select(static candidate => (Int(candidate!["damage"]), Int(candidate["damage_change"]))).Order().ToArray());
         Assert.All(candidates, static candidate => Assert.Equal((0, 0), (Int(candidate!["block_change"]), Int(candidate["other_change"]))));
-        Assert.Equal([EntityField.FirstValue + EntityValue.CardDamageChange], Ints(facts["differing_fields"]));
+        // 协议规定的绝对下标：数值从第 5 格起，牌面伤害的变化是数值第 12 个。不用宿主的常量，宿主把伤害和格挡两列对调时这里就不过。
+        Assert.Equal([17], Ints(facts["differing_fields"]));
     }
 
     [Fact]
