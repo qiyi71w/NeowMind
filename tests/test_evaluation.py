@@ -238,6 +238,8 @@ def test_at_an_evaluation_point_training_stops_on_the_target_leaves_an_evaluatio
     assert checkpoint["state"]["simulation_steps"] == INTERVAL and checkpoint["identity"]["structure"]["run_kind"] == RUN_TRIAL
     segment = json.loads((out / "segment-0001" / "segment.json").read_text())
     assert (segment["result"], segment["simulation_steps"], segment["evaluation_point"], segment["skipped_training_seeds"]) == ("target_reached", INTERVAL, True, 0)
+    # 落盘的训练段记录带着前向实际最多的过注意力条数：假宿主的战斗帧 1 个全局槽 + 5 个池化槽 + 3 条记录。
+    assert segment["attention_count_max"] == 9
     assert sum(read_ledger(path).completed for path in (out / "segment-0001" / "ledgers").iterdir()) == INTERVAL
 
     directory = results(out, "checkpoint-000001-evaluation.pt")
