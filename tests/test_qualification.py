@@ -504,17 +504,15 @@ def test_a_point_stopped_half_way_under_another_group_size_points_both_ordinary_
     assert len(groups(directory)) == 2 * 500 // 5 and [files(kept) for kept in history(copied, FIRST)] == [half]
 
 
-def test_again_stopped_half_way_under_one_key_is_finished_by_again_under_the_next_key(qualified, copied, short_run_records):
-    checkpoint = copied / "checkpoints" / FIRST
+def test_again_stopped_half_way_under_one_key_is_finished_by_again_under_the_next_key(qualified, copied, short_run_records, tmp_path):
+    checkpoint, directory = copied / "checkpoints" / FIRST, results(copied, FIRST)
     original = published(qualified.records).name
     [shorter] = {path.name for path in short_run_records.glob("*/*.json")} - {original}
-    # 换到单局步数上限 9 的那把钥匙上重评，评了一半（进阶 0 的组和汇总都还没有）。
-    done = evaluate(qualified, checkpoint, "--again", "--step-limit", "9", records=short_run_records)
-    assert done.returncode == 0, done.stderr
-    directory = results(copied, FIRST)
-    (directory / "summary.json").unlink()
-    for path in (directory / "groups").glob("development-a00-*.json"):
-        path.unlink()
+    # 换到单局步数上限 9 的那把钥匙上重评：规范目录里已写出几组时发停下的命令，评测照常停下，没有完整的汇总。
+    arguments = [*command("evaluate", qualified, *qualified.qualification(short_run_records), "--checkpoint", str(checkpoint)), "--again", "--step-limit", "9"]
+    stop_when(arguments, qualified.environment(), lambda: bool(history(copied, FIRST)) and len(groups(directory)) >= 2, tmp_path / "again.log")
+    assert json.loads(max(directory.glob("session-*.json")).read_text())["result"] == "stopped"
+    assert not (directory / "summary.json").exists() and 2 <= len(groups(directory)) < 2 * 500 // GROUP
     half = files(directory)
 
     # 又换回原来的钥匙：同一把钥匙下的半截才能补评，这一半是另一把钥匙下的；--again 可以。
@@ -526,7 +524,7 @@ def test_again_stopped_half_way_under_one_key_is_finished_by_again_under_the_nex
     assert len(groups(directory)) == 2 * 500 // GROUP and admitted_by(directory) == {original}
     complete, halfway = history(copied, FIRST)
     assert len(groups(complete)) == 2 * 500 // GROUP and admitted_by(complete) == {original}
-    assert files(halfway) == half and admitted_by(halfway) == {shorter} and len(groups(halfway)) == 500 // GROUP
+    assert files(halfway) == half and admitted_by(halfway) == {shorter}
 
 
 @pytest.mark.parametrize("index", ["current", "without_pack_names"])
