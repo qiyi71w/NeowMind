@@ -54,6 +54,12 @@ internal static class ScenarioChecks
     /// <summary>选 PAYMENT_PLAN 后写死的规则在小游戏里揭开了诅咒的一个种子。</summary>
     private const string CrystalSphereCurseSeed = "U47VQXLTP6NB";
 
+    /// <summary>对拍的核对场景：两边的事件写到 --lockstep-out，不发帧、不写走向文件。</summary>
+    private const string LockstepShopName = "lockstep-shop";
+
+    /// <summary>不布置的那份对拍记录从开局走几步（之后退到主菜单）。</summary>
+    private const int OpeningSteps = 2;
+
     private const int EntityBase = Wire.GlobalFieldCount + Wire.FactSlotCount * Wire.FactFieldCount;
 
     private static readonly Dictionary<string, Func<Scenario, JsonObject>> Scenarios = new(StringComparer.Ordinal)
@@ -65,7 +71,7 @@ internal static class ScenarioChecks
         ["won-before-first-turn"] = WonBeforeFirstTurn,
         ["treasure"] = Treasure,
         ["shop"] = Shop,
-        ["lockstep-shop"] = LockstepShop,
+        [LockstepShopName] = LockstepShop,
         ["rest-site"] = RestSiteOptions,
         ["potions"] = Potions,
         ["driftwood-reroll"] = DriftwoodReroll,
@@ -89,6 +95,18 @@ internal static class ScenarioChecks
         {
             throw new HostFailure(ExitCode.Usage, $"没有叫 {name} 的布置，有：{string.Join("、", Scenarios.Keys)}。");
         }
+        // 不支持的组合在启动游戏、握手、建目录之前就拒绝。
+        if (name == LockstepShopName)
+        {
+            if (socketPath != null || traceDir != null)
+            {
+                throw new HostFailure(ExitCode.Usage, $"{name} 不发帧、不写走向文件：不接受 --socket 和 --trace-dir。");
+            }
+            if (lockstepDir == null)
+            {
+                throw new HostFailure(ExitCode.Usage, $"{name} 要给 --lockstep-out <目录>，两边的事件写在那里。");
+            }
+        }
         GameRuntime runtime = GameRuntime.Start(gameDir, languageOverride: null);
         Vocabulary vocabulary = Vocabulary.Build(runtime.Pack);
         CardLevels cardLevels = CardLevels.Build();
@@ -109,14 +127,20 @@ internal static class ScenarioChecks
     // ---------- 整局 ----------
 
     // 打得过一切的玩家（每场战斗敌人的生命压到 1）从一场精英战开始，随机打完整局：三幕、换幕、每幕的 Boss，打赢最后一个 Boss 是通关。
-    // 进阶 10 最后一幕有两个 Boss：打赢第一个只报那一个 Boss，这一局接着走到第二个，打赢它才通关。
-    private static JsonObject WholeRun(Scenario scenario, int ascension)
+    // finishRun 时照对拍重走的打法，打赢最终 Boss 之后接着走到游戏宣布通关。
+    private static SubRun PlayWholeRun(Scenario scenario, int ascension, bool finishRun = false)
     {
-        SubRun run = scenario.Play($"a{ascension}", static (s, _) =>
+        return scenario.Play($"a{ascension}", static (s, _) =>
         {
             Mighty(s);
             Enter(s, RoomType.Elite);
-        }, [], stepLimit: 30000, weakEnemies: true, ascension: ascension);
+        }, [], stepLimit: 30000, weakEnemies: true, ascension: ascension, finishRun: finishRun);
+    }
+
+    // 进阶 10 最后一幕有两个 Boss：打赢第一个只报那一个 Boss，这一局接着走到第二个，打赢它才通关。
+    private static JsonObject WholeRun(Scenario scenario, int ascension)
+    {
+        SubRun run = PlayWholeRun(scenario, ascension);
         Outcome outcome = run.Outcome!;
         JsonArray bosses = [];
         foreach ((int step, Fact fact) in ReportedFacts(run))
@@ -154,14 +178,10 @@ internal static class ScenarioChecks
     }
 
     // 对拍重走的打法：打赢最终 Boss 之后照原版接着走那场战斗的终结奖励和最后那个事件，到游戏宣布通关才结束。
-    // 布置同 whole-run，只打开这一个开关（只有 lockstep 命令打开它）。
+    // 只打开这一个开关（只有 lockstep 命令打开它），布置同 whole-run。
     private static JsonObject WholeRunEnding(Scenario scenario)
     {
-        SubRun run = scenario.Play("a0", static (s, _) =>
-        {
-            Mighty(s);
-            Enter(s, RoomType.Elite);
-        }, [], stepLimit: 30000, weakEnemies: true, finishRun: true);
+        SubRun run = PlayWholeRun(scenario, ascension: 0, finishRun: true);
         Outcome outcome = run.Outcome!;
         // 最终 Boss 的事实不再随结局报出，而在打赢之后的下一帧里。
         int finalBoss = ReportedFacts(run).Last(static reported => reported.Fact.Kind == FactKind.DefeatedBoss).Step;
@@ -450,15 +470,18 @@ internal static class ScenarioChecks
     // 对拍重走商店里的三种点法，每种各存一份对拍记录和宿主照它重走的比对输入（见 RecordAndReplay），由比对程序比：
     // 带着 LordsParasol 进店，遗物替玩家买空货架、再让玩家选一张牌删；金币比货架上最贵的一件少 1 时点它，再买一张牌；
     // 药水栏满、金币够时点一瓶药水，再买一张牌。前两种重走照记录走完，最后一种宿主在那瓶药水上停下。
+    // 另存一份不布置、从开局走两步的记录，给独立的 lockstep 命令照着重走（它不做布置）。
     private static JsonObject LockstepShop(Scenario scenario)
     {
-        string root = scenario.LockstepDir ?? throw new HostFailure(ExitCode.Usage, "lockstep-shop 要给 --lockstep-out <目录>，两边的事件写在那里。");
+        string root = scenario.LockstepDir!;
         JsonObject facts = [];
 
-        facts["lords_parasol"] = RecordAndReplay(scenario, Path.Combine(root, "lords-parasol"), static (s, _) =>
+        facts["lords_parasol"] = RecordAndReplay(scenario, Path.Combine(root, "lords-parasol"), static (s, shop) =>
         {
             Obtain<LordsParasol>(s);
+            shop.DeckAtEntry = [.. s.Me.Deck.Cards];
             Enter(s, RoomType.Shop);
+            shop.Inventory = ((MerchantRoom)s.CurrentRun.CurrentRoom!).GetLocalInventory();
         }, click: null, wanted: [], stopAtShop: 1);
 
         facts["gold_short"] = RecordAndReplay(scenario, Path.Combine(root, "gold-short"), static (s, shop) =>
@@ -476,16 +499,18 @@ internal static class ScenarioChecks
             Enter(s, RoomType.Shop);
             shop.Target = ((MerchantRoom)s.CurrentRun.CurrentRoom!).GetLocalInventory().PotionEntries.First(static entry => entry.IsStocked);
         }, click: static shop => shop.Target!, wanted: [Label("buy_card")], stopAtShop: 2);
+
+        facts["opening"] = RecordAndReplay(scenario, Path.Combine(root, "opening"), static (_, _) => { }, click: null, wanted: [], stopAtShop: int.MaxValue, stopAtStep: OpeningSteps);
         return facts;
     }
 
     /// <summary>
     /// 同一个布置打两遍。第一遍替记录 mod：宿主照写好的打法打，对拍的挂钩写记录一侧的事件，另记选牌界面摆出的牌和选牌结果
     /// （记录 mod 自己记的那两种）；给了 <paramref name="click" /> 就在第一次停在商店时像玩家那样点那件商品（调它的购买入口，不经候选动作）；
-    /// 第 <paramref name="stopAtShop" /> 次停在商店时就此退到主菜单。这一遍存成一份对拍记录（开局档案是固定档案）。
+    /// 第 <paramref name="stopAtShop" /> 次停在商店时、或者走到第 <paramref name="stopAtStep" /> 步时就此退到主菜单。这一遍存成一份对拍记录（开局档案是固定档案）。
     /// 第二遍经对拍重走（<see cref="LockstepReplay" />）照这份记录走，写宿主一侧的比对输入。两边的布置相同。
     /// </summary>
-    private static JsonObject RecordAndReplay(Scenario scenario, string dir, Action<RunSession, ArrangedShop> arrange, Func<ArrangedShop, MerchantEntry>? click, Func<Binding, bool>[] wanted, int stopAtShop)
+    private static JsonObject RecordAndReplay(Scenario scenario, string dir, Action<RunSession, ArrangedShop> arrange, Func<ArrangedShop, MerchantEntry>? click, Func<Binding, bool>[] wanted, int stopAtShop, int stopAtStep = int.MaxValue)
     {
         string recordDir = Path.Combine(dir, "record");
         Directory.CreateDirectory(recordDir);
@@ -496,7 +521,7 @@ internal static class ScenarioChecks
         {
             LockstepHooks hooks = LockstepHooks.Install(log, static _ => { });
             RunSession session = new(scenario.Runtime, scenario.Vocabulary, scenario.CardLevels, Wire.DefaultEntityLimit, Wire.DefaultCandidateLimit);
-            RecorderStandIn source = new(new ScriptedSource(wanted, null, null, null), hooks, log, () => recorded.Me, stopAtShop, point =>
+            RecorderStandIn source = new(new ScriptedSource(wanted, null, null, null), hooks, log, () => recorded.Me, stopAtShop, stopAtStep, point =>
             {
                 if (click == null)
                 {
@@ -547,7 +572,7 @@ internal static class ScenarioChecks
         try
         {
             using FileStream capture = File.Create(Path.Combine(dir, "host.jsonl"));
-            LockstepEnd end = LockstepReplay.Run(scenario.Runtime, scenario.Vocabulary, record, untilSeq, capture, frames: null, arrange: s =>
+            LockstepEnd end = LockstepReplay.Run(scenario.Runtime, scenario.Vocabulary, scenario.CardLevels, record, untilSeq, capture, frames: null, arrange: s =>
             {
                 replayed.Me = s.Me;
                 arrange(s, replayed);
@@ -563,7 +588,35 @@ internal static class ScenarioChecks
         }
         facts["host_gold_at_end"] = replayed.Me.Gold;
         facts["target_stocked"] = new JsonArray(recorded.Target?.IsStocked, replayed.Target?.IsStocked);
+        if (recorded.Inventory != null)
+        {
+            facts["shelf"] = new JsonArray(Shelf(recorded.Inventory), Shelf(replayed.Inventory!));
+            facts["removed_deck_indexes"] = new JsonArray(RemovedDeckIndexes(recorded), RemovedDeckIndexes(replayed));
+        }
         return facts;
+    }
+
+    // 游戏自己的货架，一格一项（不经对拍的挂钩）：种类、价格、这一遍走完后还在不在卖。
+    private static JsonArray Shelf(MerchantInventory inventory)
+    {
+        List<MerchantEntry> entries = [.. inventory.CharacterCardEntries, .. inventory.ColorlessCardEntries, .. inventory.RelicEntries, .. inventory.PotionEntries];
+        if (inventory.CardRemovalEntry is { } removal)
+        {
+            entries.Add(removal);
+        }
+        return new JsonArray(entries.Select(static entry => (JsonNode)new JsonObject
+        {
+            ["type"] = entry.GetType().Name,
+            ["cost"] = entry.Cost,
+            ["stocked"] = entry.IsStocked,
+        }).ToArray());
+    }
+
+    // 进店前的牌组里，这一遍走完后不在牌组里的那几张实例的下标（按实例比，同名的牌分得清）。
+    private static JsonArray RemovedDeckIndexes(ArrangedShop shop)
+    {
+        IReadOnlyList<CardModel> before = shop.DeckAtEntry!;
+        return new JsonArray(Enumerable.Range(0, before.Count).Where(i => !shop.Me.Deck.Cards.Contains(before[i])).Select(static i => (JsonNode)i).ToArray());
     }
 
     // 记录一侧的事件存成记录 mod 的格式：开头是启动（游戏身份、开局档案的副本），挂钩记下的开局换成记录 mod 的开局事件，
@@ -1424,14 +1477,20 @@ internal static class ScenarioChecks
         public int GoldBeforeClick { get; set; }
 
         public int GoldAfterClick { get; set; }
+
+        /// <summary>进店前的牌组（实例）。遗物替玩家买下的牌接在后面，所以它的下标就是选牌结果里的牌组下标。</summary>
+        public List<CardModel>? DeckAtEntry { get; set; }
+
+        /// <summary>进店后游戏的货架。</summary>
+        public MerchantInventory? Inventory { get; set; }
     }
 
     /// <summary>
     /// 对拍的核对场景里替记录 mod 的一方：动作照写好的打法选；每次选牌照记录 mod 记下选牌界面摆出的牌（<c>choice_options</c>）
     /// 和选牌结果（<c>choice_result</c>）；第一次停在商店时先做 <c>atFirstShop</c>（像玩家那样点一件商品）；
-    /// 第 <c>stopAtShop</c> 次停在商店时以 <see cref="MainMenu" /> 停下这一局。
+    /// 第 <c>stopAtShop</c> 次停在商店时、或者第 <c>stopAtStep</c> 步及以后要玩家选时以 <see cref="MainMenu" /> 停下这一局。
     /// </summary>
-    private sealed class RecorderStandIn(IDecisionSource scripted, LockstepHooks hooks, CaptureLog log, Func<Player> me, int stopAtShop, Action<DecisionPoint> atFirstShop) : IDecisionSource
+    private sealed class RecorderStandIn(IDecisionSource scripted, LockstepHooks hooks, CaptureLog log, Func<Player> me, int stopAtShop, int stopAtStep, Action<DecisionPoint> atFirstShop) : IDecisionSource
     {
         private int _shops;
         private uint _choices;
@@ -1442,7 +1501,7 @@ internal static class ScenarioChecks
 
         public int Choose(int step, ReadOnlySpan<byte> frame, IReadOnlyList<int> keptCandidates, DecisionPoint point)
         {
-            if (point.Occasion == Occasion.Shop && ++_shops == stopAtShop)
+            if ((point.Occasion == Occasion.Shop && ++_shops == stopAtShop) || step >= stopAtStep)
             {
                 throw MainMenu;
             }

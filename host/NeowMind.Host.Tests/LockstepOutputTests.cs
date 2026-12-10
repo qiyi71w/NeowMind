@@ -68,7 +68,7 @@ public class LockstepOutputTests
         using TemporaryDirectory work = new();
         string record = WriteRecord(work.Path);
         string output = Path.Combine(work.Path, "out.jsonl");
-        // 还不存在的输出按解析符号链接之后的路径认：经指向同一目录的符号链接写的是同一个文件。
+        // 经指向同一目录的符号链接写的是同一个文件。
         string viaLink = Path.Combine(work.Path, "link", "out.jsonl");
         Directory.CreateSymbolicLink(Path.Combine(work.Path, "link"), work.Path);
 
@@ -80,6 +80,47 @@ public class LockstepOutputTests
             Assert.Contains("同一个文件", run.Error);
             Assert.False(File.Exists(output));
         }
+    }
+
+    [Fact]
+    public void 两个还不存在的输出经悬空符号链接落到同一个文件时_以用法错误拒绝_新建的文件删掉_链接留着()
+    {
+        using TemporaryDirectory work = new();
+        string record = WriteRecord(work.Path);
+        // hop → real/deep，alias → hop/../out：按物理路径 alias 就是 real/out，按字面收拢是另一处。
+        string real = Path.Combine(work.Path, "real");
+        Directory.CreateDirectory(Path.Combine(real, "deep"));
+        Directory.CreateSymbolicLink(Path.Combine(work.Path, "hop"), Path.Combine(real, "deep"));
+        string alias = Path.Combine(work.Path, "alias");
+        File.CreateSymbolicLink(alias, "hop/../out");
+        string target = Path.Combine(real, "out");
+
+        foreach ((string capture, string frames) in (ReadOnlySpan<(string, string)>)[(target, alias), (alias, target)])
+        {
+            HostRun run = HostRun.Execute(["lockstep", "--record", record, "--until-seq", $"{UntilSeq}", "--capture-out", capture, "--frames-out", frames]);
+
+            Assert.True(run.ExitCode == 2, $"{capture} {frames}：退出码 {run.ExitCode}\n{run.Error}");
+            Assert.Contains("同一个文件", run.Error);
+            Assert.False(File.Exists(target));
+            Assert.NotNull(new FileInfo(alias).LinkTarget);
+        }
+    }
+
+    [Fact]
+    public void 另一个输出是空路径时_以用法错误拒绝_不留下已经建好的输出_记录不变()
+    {
+        using TemporaryDirectory work = new();
+        string record = WriteRecord(work.Path);
+        string events = Path.Combine(record, "events.jsonl.gz");
+        byte[] original = SHA256.HashData(File.ReadAllBytes(events));
+        string capture = Path.Combine(work.Path, "host.jsonl");
+
+        HostRun run = HostRun.Execute(["lockstep", "--record", record, "--until-seq", $"{UntilSeq}", "--capture-out", capture, "--frames-out", ""]);
+
+        Assert.True(run.ExitCode == 2, $"退出码 {run.ExitCode}\n{run.Error}");
+        Assert.Contains("--frames-out", run.Error);
+        Assert.False(File.Exists(capture));
+        Assert.Equal(original, SHA256.HashData(File.ReadAllBytes(events)));
     }
 
     [Fact]
