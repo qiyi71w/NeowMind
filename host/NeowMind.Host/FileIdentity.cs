@@ -8,10 +8,15 @@ namespace NeowMind.Host;
 /// </summary>
 internal readonly partial record struct FileIdentity(ulong Device, ulong Inode)
 {
-    /// <summary>已打开的文件。</summary>
-    public static FileIdentity Of(SafeFileHandle handle, string path)
+    private const uint FileTypeMask = 0xF000;
+    private const uint RegularFile = 0x8000;
+
+    /// <summary>已打开的文件；<paramref name="regularFile" /> 是它是不是普通文件（不是设备、命名管道之类）。</summary>
+    public static FileIdentity Of(SafeFileHandle handle, string path, out bool regularFile)
     {
-        return Read(FstatNative((int)handle.DangerousGetHandle(), out StatHead head), head, path);
+        FileIdentity identity = Read(FstatNative((int)handle.DangerousGetHandle(), out StatHead head), head, path);
+        regularFile = (head.Mode & FileTypeMask) == RegularFile;
+        return identity;
     }
 
     /// <summary>一个已有的文件，按 .NET 打开它时用的同一个路径（<see cref="Path.GetFullPath(string)" />）认。认不出就拒绝。</summary>
@@ -29,12 +34,14 @@ internal readonly partial record struct FileIdentity(ulong Device, ulong Inode)
         return new FileIdentity(head.Device, head.Inode);
     }
 
-    // x86-64 Linux 的 struct stat 开头是 st_dev、st_ino 两个 64 位数，整个结构 144 字节。
+    // x86-64 Linux 的 struct stat 开头是 st_dev、st_ino、st_nlink 三个 64 位数，接着是 32 位的 st_mode，整个结构 144 字节。
     [StructLayout(LayoutKind.Sequential, Size = 144)]
     private struct StatHead
     {
         public ulong Device;
         public ulong Inode;
+        public ulong LinkCount;
+        public uint Mode;
     }
 
     [LibraryImport("libc.so.6", EntryPoint = "stat", StringMarshalling = StringMarshalling.Utf8, SetLastError = true)]

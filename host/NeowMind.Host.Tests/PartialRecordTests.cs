@@ -262,7 +262,9 @@ public sealed class CrashedServe : IDisposable
         FailingTrace = Path.Combine(traces, $"run-{CrashedRun:x16}.trace");
         File.CreateSymbolicLink(FailingTrace, "/dev/full");
         Record = Path.Combine(_work.Path, "crashes", "host-01-0001.record");
-        using HostSession session = HostSession.Start(_work.Path, ["--trace-dir", traces, "--crash-record", Record]);
+        string records = Path.Combine(_work.Path, "records");
+        CompletedRecord = Path.Combine(records, $"run-{0:x16}.record");
+        using HostSession session = HostSession.Start(_work.Path, ["--trace-dir", traces, "--crash-record", Record, "--record-dir", records]);
         session.Play(Seed, 0, Ironclad, stepLimit: 3, runId: 0, static _ => 0);
         RecordAfterCompletedRun = File.Exists(Record);
         Fault = Assert.Throws<HostFaultException>(() => session.Play(Seed, 0, Ironclad, stepLimit: 100, runId: CrashedRun, _ =>
@@ -279,6 +281,9 @@ public sealed class CrashedServe : IDisposable
     public string FailingTrace { get; }
 
     public string Record { get; }
+
+    /// <summary>出错之前正常打完的那一局的完整对局记录。</summary>
+    public string CompletedRecord { get; }
 
     /// <summary>正常打完第一局之后，半截记录的路径上有没有文件。</summary>
     public bool RecordAfterCompletedRun { get; }
