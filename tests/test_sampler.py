@@ -560,27 +560,41 @@ def test_a_frame_whose_valid_candidate_points_at_padding_or_below_minus_one_disc
 # ---------------------------------------------------------------------------
 
 
-def test_batch_records_and_the_segment_record_carry_the_longest_attention_count_of_their_forwards(bench):
+def long_combat_frame(step: int, ascension: int) -> bytes:
+    """战斗帧多两张手牌：过注意力 1 个全局槽 + 5 个池化槽 + 5 条记录 = 11 条，超过台架的常用档 10，不到保底档 14。"""
+    payload = fake_host.frame(step, 0, ascension, True, [])
+    ints = list(struct.unpack(f"<{len(payload) // 4}i", payload))
+    entities = 40 + 8 * 3  # 实体记录那一段的起点：全局字段 40 个，公开奖励事实 8 × 3
+    hand_card = [fake_host.HAND_CARD, fake_host.ALPHA, 1, -1, 0, 2] + [0] * 14
+    for index in (3, 4):
+        ints[entities + index * 20 : entities + (index + 1) * 20] = hand_card
+    ints[21] = ints[23] = 5
+    return struct.pack(f"<{len(ints)}i", *ints)
+
+
+def test_batch_records_and_the_finishing_status_carry_the_longest_attention_count_of_their_forwards(bench):
     table = bench(hosts=1, batch=2)
     (host,) = table.open(1)
 
-    def decide(in_combat: bool) -> None:
-        host.channel.send(fake_host.STEP, fake_host.frame(host.step, 0, host.ascension, in_combat, []))
+    def decide(payload: bytes) -> None:
+        host.channel.send(fake_host.STEP, payload)
         host.answered()
 
-    # 假宿主的帧：战斗内 1 个全局槽 + 5 个池化槽 + 3 条记录，战斗外 1 + 3 + 3。第一批的三次前向都是战斗帧，第二批的两次都不是。
-    for _ in range(3):
-        decide(True)
+    # 第一批三次前向：先是 11 条（走保底档），再是两次 9 条的普通战斗帧；第二批两次战斗外 7 条。
+    decide(long_combat_frame(host.step, host.ascension))
+    for _ in range(2):
+        decide(fake_host.frame(host.step, 0, host.ascension, True, []))
     table.learned(table.handed_over())
     for _ in range(2):
-        decide(False)
+        decide(fake_host.frame(host.step, 0, host.ascension, False, []))
     table.learned(table.handed_over())
     record = table.stop()
 
     batches = [json.loads(line) for line in (table.directory / "batches.jsonl").read_text().splitlines()]
-    assert [batch["attention_count_max"] for batch in batches] == [9, 7]
-    # 训练段的读数取各批里最大的，不是最后一批的。
-    assert (record["attention_count_max"], record["fallback_forwards"]) == (9, 0)
+    # 批记录取这一批各次前向里最大的，不是最后一次的；保底次数照实数。
+    assert [(batch["attention_count_max"], batch["fallback_forwards"]) for batch in batches] == [(11, 1), (7, 0)]
+    # 收场时交给主控、写进训练段记录的读数取各批里最大的，不是最后一批的。
+    assert (record["attention_count_max"], record["fallback_forwards"]) == (11, 1)
 
 
 def recorded(sampler: Sampler) -> tuple[list, list]:
