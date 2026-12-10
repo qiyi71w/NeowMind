@@ -15,9 +15,10 @@ internal sealed class CaptureLog : IDisposable
     private readonly Utf8JsonWriter _json;
     private long _seq;
 
-    public CaptureLog(string path)
+    /// <param name="file">已打开、截断好的文件（见 <see cref="LockstepOutputs" />）；随这份记录一起关掉。</param>
+    public CaptureLog(FileStream file)
     {
-        _file = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.Read);
+        _file = file;
         _json = new Utf8JsonWriter(_buffer, new JsonWriterOptions { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping });
     }
 
