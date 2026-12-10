@@ -666,7 +666,7 @@ dotnet test NeowMind.Host.Tests -c Release
 
 ## 信息边界
 
-信息边界在宿主进程内执行：只给屏幕上此刻显示的、本局之前显示过的，以及由这两者按规则确定地算出的数。执行的地方是 `host/NeowMind.Host/Observation/ObservationEncoder.cs`，加上 `host/NeowMind.Host/Session/RunSession.cs` 里决定当前场合、生成事实的几处。它们读的成员如下，供人工核对。
+信息边界在宿主进程内执行：只给屏幕上此刻显示的、本局之前显示过的，以及由这两者按规则确定地算出的数。执行的地方是 `host/NeowMind.Host/Observation/ObservationEncoder.cs` 和它算牌面数值变化用的 `host/NeowMind.Host/Observation/CardLevels.cs`，加上 `host/NeowMind.Host/Session/RunSession.cs` 里决定当前场合、生成事实的几处。它们读的成员如下，供人工核对。
 
 | 给什么 | 读游戏的什么 |
 |---|---|
