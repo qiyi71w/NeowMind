@@ -129,6 +129,37 @@ public class PartialRecordTests(CrashedServe crashed) : IClassFixture<CrashedSer
         Assert.StartsWith("写不了走向文件", fault.Message, StringComparison.Ordinal);
         Assert.Equal(1, session.WaitForExit());
     }
+
+    [Fact]
+    public void 开局请求被拒时不写半截记录_已开局还没有动作时出的错照样留档()
+    {
+        using (TemporaryDirectory work = new())
+        {
+            string record = Path.Combine(work.Path, "crash.record");
+            using HostSession session = HostSession.Start(work.Path, ["--crash-record", record]);
+
+            Fault fault = Assert.Throws<HostFaultException>(() => session.Play(CrashedServe.Seed, 11, CrashedServe.Ironclad, stepLimit: 100, runId: 1, static _ => 0)).Fault;
+
+            Assert.Equal(FaultCode.Protocol, fault.Code);
+            Assert.Contains("进阶 11 开不了", fault.Message, StringComparison.Ordinal);
+            Assert.Equal(7, session.WaitForExit());
+            Assert.False(File.Exists(record));
+        }
+        using (TemporaryDirectory work = new())
+        {
+            string record = Path.Combine(work.Path, "crash.record");
+            // 实体记录上限只有两条：开局之后的第一帧就装不下，这一局还没有一步。
+            using HostSession session = HostSession.Start(work.Path, ["--entity-limit", "2", "--crash-record", record]);
+
+            Fault fault = Assert.Throws<HostFaultException>(() => session.Play(CrashedServe.Seed, 0, CrashedServe.Ironclad, stepLimit: 100, runId: 1, static _ => 0)).Fault;
+
+            Assert.Equal(FaultCode.FrameCapacity, fault.Code);
+            Assert.Equal(8, session.WaitForExit());
+            string[] lines = File.ReadAllLines(record);
+            Assert.DoesNotContain(lines, static line => line.StartsWith("step ", StringComparison.Ordinal));
+            Assert.StartsWith("failure 8 第 0 步格式容量不足", lines[^1], StringComparison.Ordinal);
+        }
+    }
 }
 
 /// <summary>一次 serve：先正常打完一局，再打一局在写第一行走向时出错停下，留下半截对局记录。几条测试共用。</summary>
