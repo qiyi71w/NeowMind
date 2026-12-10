@@ -159,6 +159,10 @@ internal static class Commands
         int entityLimit = arguments.OptionalInt("--entity-limit", Wire.DefaultEntityLimit);
         int candidateLimit = arguments.OptionalInt("--candidate-limit", Wire.DefaultCandidateLimit);
         arguments.RequireAllUsed();
+        if (crashRecord is "")
+        {
+            throw new HostFailure(ExitCode.Usage, "--crash-record 不能是空路径。");
+        }
 
         // 计步账本一次启动一个文件：已经在的文件不接着写。
         StepLedger? ledger;
@@ -266,7 +270,7 @@ internal static class Commands
     private static string UnexpectedMessage(Exception exception) => $"{exception.GetType().Name}: {exception.Message}";
 
     // 一局当中出错停下：这一局的半截对局记录写到 --crash-record 给的路径。不在一局当中时不写。
-    // 写不出来只在标准错误上说一句：宿主照常以原来的错误退出。
+    // 写不出来（包括路径本身不能用）只在标准错误上说一句：宿主照常以原来的错误退出。
     private static void WriteCrashRecord(string? path, RunSession session, HostFailure failure)
     {
         if (path == null || session.PartialRecord(failure.Code, failure.Message) is not { } record)
@@ -275,10 +279,14 @@ internal static class Commands
         }
         try
         {
-            Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(path))!);
-            File.WriteAllBytes(path, record);
+            string full = Path.GetFullPath(path);
+            if (Path.GetDirectoryName(full) is { } directory)
+            {
+                Directory.CreateDirectory(directory);
+            }
+            File.WriteAllBytes(full, record);
         }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
         {
             Console.Error.WriteLine($"neowmind-host: 写不了半截对局记录 {path}：{exception.Message}");
         }

@@ -160,6 +160,40 @@ public class PartialRecordTests(CrashedServe crashed) : IClassFixture<CrashedSer
             Assert.StartsWith("failure 8 第 0 步格式容量不足", lines[^1], StringComparison.Ordinal);
         }
     }
+
+    [Fact]
+    public void 半截记录的路径用不了时_原来的错误和退出码不变_空路径在开局前就拒绝()
+    {
+        using (TemporaryDirectory work = new())
+        {
+            // 根目录：没有上一级目录，也不能当文件写。
+            using HostSession session = HostSession.Start(work.Path, ["--entity-limit", "2", "--crash-record", "/"]);
+
+            Fault fault = Assert.Throws<HostFaultException>(() => session.Play(CrashedServe.Seed, 0, CrashedServe.Ironclad, stepLimit: 100, runId: 1, static _ => 0)).Fault;
+
+            Assert.Equal(FaultCode.FrameCapacity, fault.Code);
+            Assert.Equal(8, session.WaitForExit());
+        }
+        using (TemporaryDirectory work = new())
+        {
+            string blocker = Path.Combine(work.Path, "not-a-directory");
+            File.WriteAllText(blocker, "");
+            using HostSession session = HostSession.Start(work.Path, ["--crash-record", Path.Combine(blocker, "crash.record")]);
+
+            Fault fault = Assert.Throws<HostFaultException>(() => session.Play(CrashedServe.Seed, 0, CrashedServe.Ironclad, stepLimit: 100, runId: 1, static frame => frame.Globals[GlobalField.CandidateCount])).Fault;
+
+            Assert.Equal(FaultCode.Protocol, fault.Code);
+            Assert.DoesNotContain("半截对局记录", fault.Message, StringComparison.Ordinal);
+            Assert.Equal(7, session.WaitForExit());
+        }
+        using (TemporaryDirectory work = new())
+        {
+            HostRun run = HostRun.Execute(["serve", "--socket", Path.Combine(work.Path, "host.sock"), "--crash-record", ""]);
+
+            Assert.Equal(2, run.ExitCode);
+            Assert.Contains("--crash-record 不能是空路径", run.Error, StringComparison.Ordinal);
+        }
+    }
 }
 
 /// <summary>一次 serve：先正常打完一局，再打一局在写第一行走向时出错停下，留下半截对局记录。几条测试共用。</summary>
