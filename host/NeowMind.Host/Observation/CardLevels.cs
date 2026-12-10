@@ -5,9 +5,13 @@ using NeowMind.Protocol;
 namespace NeowMind.Host.Observation;
 
 /// <summary>
-/// 每张卡各升级级数的牌面：第 0 级是游戏里这张卡的规范实例，第 k 级是从它复制出来、照游戏的升级入口升了 k 次的实例。
+/// 每张卡各升级级数的牌面：第 k 级是从游戏里这张卡的规范实例复制出来、照游戏的升级入口升了 k 次的实例（第 0 级不升）。
 /// 内容表按它写每张卡各级的行；编码器拿一张牌此刻牌面上的数值变量和它同一张卡、同一升级级数的那一级比，两边用的是同一份。
 /// 启动时建一次，之后只读。
+///
+/// 各级都用复制品，不读规范实例本身的数值变量：规范实例上的数值变量是头一次读时才建的，读了就改了规范实例的状态，
+/// 而游戏会把规范实例原样放进可序列化的状态里（商店卡池），宿主要和实机的状态一致。复制只读规范实例的字段，
+/// 复制品的数值变量、关键词、费用等都在复制品自己身上新建（<c>CardModel.DeepCloneFields</c>），升级也只动复制品。
 /// </summary>
 internal sealed class CardLevels
 {
@@ -24,8 +28,7 @@ internal sealed class CardLevels
         foreach (CardModel card in ModelDb.All.OfType<CardModel>())
         {
             CardModel[] byLevel = new CardModel[card.MaxUpgradeLevel + 1];
-            byLevel[0] = card;
-            for (int level = 1; level <= card.MaxUpgradeLevel; level++)
+            for (int level = 0; level <= card.MaxUpgradeLevel; level++)
             {
                 CardModel upgraded = card.ToMutable();
                 for (int step = 0; step < level; step++)
