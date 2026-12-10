@@ -36,6 +36,7 @@ from neowmind.evaluation import (
     DEVELOPMENT_PREFIX,
     EVALUATION_INTERVAL,
     EVALUATIONS,
+    HISTORY_SEPARATOR,
     RUN_KINDS,
     RUN_TRIAL,
     checkpoint_run_kind,
@@ -909,10 +910,20 @@ def _bulk(relative: PurePosixPath) -> bool:
     return relative.name in BULK_DIRECTORIES
 
 
+def _moved_into_history(relative: str, packs: set[str]) -> bool:
+    """训练目录里这个文件是存档自己的包，随评测结果改名进了历史目录（训练目录是从存档放回来的，之后重评过）：把历史目录名
+    换回结果目录名，就是归档索引里的一个包名。存档里它还在原来的名字下，归档索引的历史项也按原来的名字找它。"""
+    parts = PurePosixPath(relative).parts
+    if len(parts) < 3 or parts[0] != EVALUATIONS or HISTORY_SEPARATOR not in parts[1]:
+        return False
+    return PurePosixPath(parts[0], parts[1].split(HISTORY_SEPARATOR, 1)[0], *parts[2:]).as_posix() in packs
+
+
 def _plan(out: Path, destination: Path, state: dict) -> tuple[list[str], list[tuple[str, list[Path], int, str]], list[str]]:
     """这次要拷的：单个的文件（新的或改过的），要打包的目录（新的、里面变了的、包不在另一块盘上了的），以及训练目录里
     另一块盘上还没有的存档自己的包。训练目录是从存档放回来的时候，里面有存档自己的包：它们按归档索引是存档的包，不当作
-    单个文件拷、不记进 copied；归档到一块没有它们的盘（例如换了新盘）时照原名拷过去，索引列着的包都在那块盘上。"""
+    单个文件拷、不记进 copied；归档到一块没有它们的盘（例如换了新盘）时照原名拷过去，索引列着的包都在那块盘上。重评之后
+    随结果目录改名进了历史目录的那些，按改名前的名字认，也不当作单个文件拷。"""
     packs = {name for names in state["pack_names"].values() for name in names} | {tar for entry in state["packed"].values() for tar in entry["tars"]}
     files: list[str] = []
     carried: list[str] = []
@@ -935,6 +946,8 @@ def _plan(out: Path, destination: Path, state: dict) -> tuple[list[str], list[tu
             if relative in packs:
                 if not (destination / relative).is_file():
                     carried.append(relative)
+                continue
+            if _moved_into_history(relative, packs):
                 continue
             status = (out / relative).stat()
             if state["copied"].get(relative) != [status.st_size, status.st_mtime_ns] or not (destination / relative).exists():

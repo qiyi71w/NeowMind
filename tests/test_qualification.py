@@ -682,6 +682,9 @@ def test_packs_of_a_run_restored_from_the_archive_stay_findable_after_again(qual
     for name in names:
         referred = destination / state["packed"][f"evaluations/{old.name}/{name}"]["tar"]
         assert referred.is_file() and digest(referred) == before[name]
+    # 随结果目录改名进了历史目录的那几个包不当作单个文件再拷一份：存档的历史目录下没有包，也不登记进 copied。
+    assert not list((destination / "evaluations" / old.name).rglob("*.tar.zst"))
+    assert not [relative for relative in state["copied"] if relative.endswith(".tar.zst")]
 
 
 def test_a_run_restored_from_the_archive_and_archived_to_a_new_disk_has_every_indexed_pack_there(qualified, copied, tmp_path):
