@@ -301,6 +301,7 @@ def summarize(results: Path, kind: str, steps: int, group_size: int) -> dict:
                 "groups_done": len(done),
                 "evaluation_steps": sum(group["evaluation_steps"] for group in done),
                 "seconds": wall_seconds(done),
+                "attention_count_max": max((group["attention_count_max"] for group in done), default=None),
             }
         pools[pool] = by_ascension
     summary = {
