@@ -29,7 +29,7 @@ from neowmind.checkpoint import read_checkpoint, write_checkpoint
 from neowmind.evaluation import ADMITTED_BY, DEVELOPMENT, RUN_FINAL, run_id, run_name
 from neowmind.evaluation_pools import load_pools
 from neowmind.qualification import IMAGE_VARIABLE, NoRecord, Round, RecordExists, admit, keep_round, key_name, publish, record_digest
-from neowmind.retention import ARCHIVE_VARIABLE, Storage, archive_run, copy_to_external, read_state
+from neowmind.retention import ARCHIVE_VARIABLE, Storage, archive_run, copy_to_external, read_state, write_state
 from neowmind.train import current_key, read_environment
 
 SEEDS = load_pools()[DEVELOPMENT]
@@ -501,7 +501,8 @@ def test_again_stopped_half_way_under_one_key_is_finished_by_again_under_the_nex
     assert files(halfway) == half and admitted_by(halfway) == {shorter} and len(groups(halfway)) == 500 // GROUP
 
 
-def test_packs_of_old_results_archived_before_again_are_found_from_the_history_and_kept(qualified, copied, short_run_records, tmp_path):
+@pytest.mark.parametrize("index", ["current", "without_pack_names"])
+def test_packs_of_old_results_archived_before_again_are_found_from_the_history_and_kept(qualified, copied, short_run_records, tmp_path, index):
     archive = tmp_path / "archive"
     archive.mkdir()
     environment = {**qualified.environment(), ARCHIVE_VARIABLE: str(archive)}
@@ -516,6 +517,11 @@ def test_packs_of_old_results_archived_before_again_are_found_from_the_history_a
     destination = archive / "runs" / "qualification-test"
     packs = {relative: entry["tar"] for relative, entry in read_state(copied)["packed"].items() if relative.startswith(f"evaluations/{stem}/")}
     digests = {tar: hashlib.sha256((destination / tar).read_bytes()).hexdigest() for tar in packs.values()}
+    if index == "without_pack_names":
+        # 升级前写下的归档索引没有 pack_names：新包照样不能占用旧包的名字。
+        state = read_state(copied)
+        del state["pack_names"]
+        write_state(copied, state)
 
     arguments = command("evaluate", qualified, *qualified.qualification(short_run_records), "--checkpoint", str(copied / "checkpoints" / FIRST))
     done = subprocess.run([*arguments, "--again", "--step-limit", "9"], cwd=REPO_ROOT, env=environment, timeout=600, capture_output=True, text=True)

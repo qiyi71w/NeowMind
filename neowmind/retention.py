@@ -947,16 +947,18 @@ def move_results(out: Path, source: Path, target: Path) -> None:
     """把训练目录里的一个评测结果目录整个改名成 target（target 要还不在）。
 
     归档索引里 source 下各目录现在这份内容打的包（可能已从训练目录清掉）整项改记到 target 名下：从 target 按归档索引找得到
-    它们，source 名下不再有，之后 source 路径下的新内容另打新包。包名按路径记在 pack_names 里，source 路径用过的包名留着，
-    新包接着编号，不覆盖已有的包。source 下拷进存档的单个文件下次归档时从存档里删掉（它们随 target 另拷一份）：存档里的
-    source 目录和训练目录里的一样，不留旧结果。"""
+    它们，source 名下不再有，之后 source 路径下的新内容另打新包。包名按路径记在 pack_names 里，source 路径用过的包名留着
+    （升级前的索引没记 pack_names，就按搬走的包补上），新包接着编号，不覆盖已有的包。source 下拷进存档的单个文件下次归档时
+    从存档里删掉（它们随 target 另拷一份）：存档里的 source 目录和训练目录里的一样，不留旧结果。"""
     if target.exists():
         raise RetentionError(f"{target} 已经在了：不覆盖")
     state = read_state(out)
     prefix = f"{source.relative_to(out).as_posix()}/"
     base = target.relative_to(out).as_posix()
     for relative in [relative for relative in state["packed"] if relative.startswith(prefix)]:
-        state["packed"][f"{base}/{relative[len(prefix):]}"] = state["packed"].pop(relative)
+        entry = state["packed"].pop(relative)
+        state["pack_names"].setdefault(relative, list(entry["tars"]))
+        state["packed"][f"{base}/{relative[len(prefix):]}"] = entry
     for relative in [relative for relative in state["copied"] if relative.startswith(prefix)]:
         del state["copied"][relative]
         state["stale"].append(relative)
