@@ -1533,11 +1533,11 @@ class Controller:
         groups = sorted({path.relative_to(base).as_posix() for base in bases for path in base.glob(EVALUATION_GROUPS)})
         if not groups:
             return
-        files, directories = self._archive_evidence()
+        evidence = self._archive_evidence()
         dropped: dict[str, list[str]] = {}
         for relative in groups:
             point = relative.rsplit("/", 2)[0]
-            if all(self._group_archived(base / relative, point, files, directories) for base in bases if (base / relative).is_file()):
+            if all(self._group_archived(base / relative, point, *evidence) for base in bases if (base / relative).is_file()):
                 continue
             for base in bases:
                 (base / relative).unlink(missing_ok=True)
@@ -1547,15 +1547,17 @@ class Controller:
                 (base / point / EVALUATION_SUMMARY).unlink(missing_ok=True)
             log(f"{point} 的组 {'、'.join(names)} 的每局文件没进存档，删掉组的结果和这个评测点的汇总，下一会话重评")
 
-    def _archive_evidence(self) -> tuple[dict[str, float], dict[str, float]]:
+    def _archive_evidence(self) -> tuple[dict[str, float], dict[str, float], dict[str, float]]:
         """按训练目录的归档索引，评测的每局文件进了哪些已经拉到服务器或传到 Drive 的包。这里只看文件在不在存档里，不写
         Drive。传过的只算账本记着传到当前目标、核对过的：旧格式账本还没采纳（Drive 一时查不了）、或者记的是别的目标时，
         它声称已传的包不算。
 
-        - files：每局文件（相对训练目录）→ 装着它的这些包里最晚的打包时刻。包里记了文件名和打包时刻（members）时用。
-        - directories：训练程序早于"包里记文件名"时打的目录（整个目录的索引条目都没有 members）→ 最近一次归档成功的
-          开始时刻（秒）。每次归档都把目录里当时有的文件打进包，这个目录打过的包又都拉到或传过了，那时已经写下的每局
-          文件就都在存档里。"""
+        - landed：每局文件（相对训练目录）→ 装着它的、拉到或传过的包里最晚的打包时刻。包里记了文件名和打包时刻
+          （members）时用。
+        - listed：同上，但不管包落没落地：哪些文件有记了名字的包装着。
+        - directories：打过不记文件名的包（训练程序早于"包里记文件名"时打的）的目录 → 最近一次归档成功的开始时刻（秒）；
+          这些包都拉到或传过了才算。每次归档都把目录里当时有的文件打进包，归档开始之前写下的每局文件，不在记了名字的包里，
+          就在这些不记名字的包里。同一个目录先由旧训练程序、再由新的归档时，两种包都有。"""
         try:
             index = json.loads((self.config.mirror / "archive.json").read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -1567,37 +1569,43 @@ class Controller:
             archived_at = None
         with self.transfers_lock:
             transfers = self._transfers()
-        landed = transfers["pulled"].keys() | self._uploaded_here(transfers).keys()
-        files: dict[str, float] = {}
+        landed_tars = transfers["pulled"].keys() | self._uploaded_here(transfers).keys()
+        landed: dict[str, float] = {}
+        listed: dict[str, float] = {}
         directories: dict[str, float] = {}
         for directory, entry in (index.get("packed") or {}).items():
             if not directory.startswith("evaluations/"):
                 continue
-            members = entry.get("members")
-            if members is None:
-                if archived_at is not None and set(entry.get("tars") or [entry.get("tar")]) <= landed:
-                    directories[directory] = archived_at
-                continue
+            members = entry.get("members") or {}
+            unnamed = set(entry.get("tars") or [entry.get("tar")]) - members.keys()
+            if unnamed and archived_at is not None and unnamed <= landed_tars:
+                directories[directory] = archived_at
             for tar, member in members.items():
-                if tar in landed:
-                    for name in member["files"]:
-                        key = f"{directory}/{name}"
-                        files[key] = max(files.get(key, member["packed_at"]), member["packed_at"])
-        return files, directories
+                for name in member["files"]:
+                    key = f"{directory}/{name}"
+                    listed[key] = max(listed.get(key, member["packed_at"]), member["packed_at"])
+                    if tar in landed_tars:
+                        landed[key] = max(landed.get(key, member["packed_at"]), member["packed_at"])
+        return landed, listed, directories
 
     @staticmethod
-    def _group_archived(path: Path, point: str, files: dict[str, float], directories: dict[str, float]) -> bool:
-        """这一组的结果（path）写下之后，它的每局文件都打进了已经拉到或传过的包。旧格式的目录只记到秒，同一秒里组的结果
-        和归档开始分不清先后：结果要写在归档开始的那一秒之前才算。"""
+    def _group_archived(path: Path, point: str, landed: dict[str, float], listed: dict[str, float], directories: dict[str, float]) -> bool:
+        """这一组的结果（path）写下之后，它的每局文件都打进了已经拉到或传过的包。记了名字的包里有这一版（打包时刻不早于
+        结果）时就看那个包落没落地；没有时只能在不记名字的包里：那些包都落了地、结果写在最近一次归档开始的那一秒之前才算
+        （索引只记到秒，同一秒里分不清先后）。"""
         try:
             written = path.stat().st_mtime
             names = run_files(json.loads(path.read_text(encoding="utf-8")))
         except (OSError, ValueError, KeyError, TypeError):
             return False
-        return all(
-            files.get(f"{point}/{name}", -1.0) >= written or directories.get(f"{point}/{name.split('/')[0]}", -1.0) > written
-            for name in names
-        )
+
+        def archived(name: str) -> bool:
+            key = f"{point}/{name}"
+            if listed.get(key, -1.0) >= written:
+                return landed.get(key, -1.0) >= written
+            return directories.get(f"{point}/{name.split('/')[0]}", -1.0) > written
+
+        return all(archived(name) for name in names)
 
     def launch(self, connection: Connection, session: dict) -> None:
         config = self.config

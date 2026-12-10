@@ -1898,6 +1898,46 @@ def test_a_group_ended_after_the_last_archive_by_an_older_training_program_is_ow
     assert not (restored / "summary.json").exists() and not (results / "summary.json").exists()
 
 
+def test_groups_packed_by_an_older_and_then_a_newer_training_program_are_kept_when_both_packs_landed(world, tmp_path):
+    config = world.config()
+    controller = colab_control.Controller(config)
+    first_segment(config, config.mirror)
+    a, b, c = evaluation_groups(RUN_TRIAL, 1_000_000, 10)[:3]
+    results = results_directory(config.mirror, CHECKPOINT)
+
+    def evaluate(group):
+        for name in evaluated_group(results, group):
+            for directory, suffix in (("records", "record"), ("states", "states"), ("decisions", "decisions")):
+                (results / directory).mkdir(exist_ok=True)
+                (results / directory / f"{name}.{suffix}").write_text("bytes")
+
+    evaluate(a)
+    earlier = time.time() - 5
+    os.utime(group_path(results, a), (earlier, earlier))
+    # 旧训练程序归档 A：包里不记文件名。
+    archive_run(config.mirror, Storage(archive=tmp_path / "archive"))
+    index = json.loads((config.mirror / "archive.json").read_text())
+    for entry in index["packed"].values():
+        entry.pop("members", None)
+    (config.mirror / "archive.json").write_text(json.dumps(index))
+    # 换成新训练程序之后评完 B、再归档：同一个目录里，新包记了 B 的文件名，旧包照旧。
+    evaluate(b)
+    archive_run(config.mirror, Storage(archive=tmp_path / "archive"))
+    index = json.loads((config.mirror / "archive.json").read_text())
+    tars = [tar for directory, entry in index["packed"].items() if directory.startswith("evaluations/") for tar in entry["tars"]]
+    assert len(tars) == 6
+    controller._save_transfers({"pulled": {}, "uploaded": {tar: "5 1" for tar in tars}, "drive": config.drive_run})
+    # C 在最后一次归档之后才评完，只有结果，包没落地。
+    evaluated_group(results, c)
+    later = datetime.fromisoformat(index["last_archive"]["at"]).timestamp() + 2
+    os.utime(group_path(results, c), (later, later))
+
+    out = restore_on_a_fresh_runtime(world, config, controller)
+
+    owed = owed_groups(results_directory(out, CHECKPOINT), RUN_TRIAL, 1_000_000, 10)
+    assert a not in owed and b not in owed and c in owed
+
+
 # 照 neowmind/train.py 的信号检查：一个训练段，不写检查点；没有检查点时 archive.json 只由收场的归档写，归档在写下它之前
 # 失败时就没有。宿主写的对局记录在训练段的 records/ 下。控制端补做归档也失败。
 PROBE_TRAINER = r'''#!/usr/bin/env python3
