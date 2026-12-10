@@ -239,20 +239,6 @@ def newest_checkpoint(directory: Path) -> str | None:
     return found[-1][2] if found else None
 
 
-def without_fork_source(arguments: tuple[str, ...] | list[str]) -> list[str]:
-    """训练命令的参数去掉 --fork-from <来源> 和 --fork-from=<来源>。"""
-    kept: list[str] = []
-    skip = False
-    for argument in arguments:
-        if skip:
-            skip = False
-        elif argument == "--fork-from":
-            skip = True
-        elif not argument.startswith("--fork-from="):
-            kept.append(argument)
-    return kept
-
-
 def rolled_away(relative: str, floor: int | None) -> bool:
     """按控制端的轮换规则 Drive 上已经删了的文件：比训练目录里还有的续训检查点（最旧的序号是 floor）都旧的续训检查点。
     训练目录里一份续训检查点都没有（floor 是 None）时不删。"""
@@ -340,6 +326,7 @@ class Config:
     drive: str  # rclone 的目标，例如 neowmind-drive:NeowMind；这一遍放在它下面的 runs/<流名>/
     identity: Path  # 给 colab ssh 的私钥
     push_url_file: Path | None = None  # 放 Uptime Kuma push 地址的文件；没有就不推
+    fork_from: Path | None = None  # 分出的试跑的来源：服务器上另一条运行的一份检查点；控制端传到运行时上、给 --fork-from
     host_package: str = "neowmind-host.tar.gz"
     game_package: str = "sts2-v0.111.1.tar"
     gpu: str = "G4"
@@ -369,7 +356,7 @@ class Config:
         unknown = set(raw) - known
         if unknown:
             raise ControlError(f"配置里有不认识的项：{', '.join(sorted(unknown))}")
-        for name in ("home", "identity", "push_url_file"):
+        for name in ("home", "identity", "push_url_file", "fork_from"):
             if raw.get(name) is not None:
                 raw[name] = base / Path(raw[name]).expanduser()
         raw["train_arguments"] = tuple(raw.get("train_arguments", ()))
@@ -377,9 +364,14 @@ class Config:
         check_stream_name(config.stream)
         if not COMMIT.fullmatch(config.commit):
             raise ControlError(f"commit 要写完整的 40 位 SHA：{config.commit}")
-        reserved = {"--host", "--out", "--stream"} & {argument.split("=", 1)[0] for argument in config.train_arguments}
+        given = {argument.split("=", 1)[0] for argument in config.train_arguments}
+        if "--fork-from" in given:
+            raise ControlError("--fork-from 由控制端给，train_arguments 里不能写：分出的来源写在配置的 fork_from 里")
+        reserved = {"--host", "--out", "--stream"} & given
         if reserved:
             raise ControlError(f"{', '.join(sorted(reserved))} 由控制端给，train_arguments 里不能写")
+        if config.fork_from is not None and not config.fork_from.is_file():
+            raise ControlError(f"fork_from 要写服务器上一份检查点文件：{config.fork_from}")
         if config.target_steps <= 0:
             raise ControlError("--target-steps 要大于 0")
         # 仓库地址和程序包会原样送到运行时上，运行时别人也看得见：地址里不能带凭据，程序包只能是 packages/ 里的文件名。
@@ -1502,7 +1494,7 @@ class Controller:
     # ---- 准备运行时 ----
 
     def prepare(self, connection: Connection, session: dict, directory: Path) -> None:
-        """装工具、记环境、传程序包、取代码装依赖、放回训练目录、起训练。"""
+        """装工具、记环境、传程序包、取代码装依赖、放回训练目录（和分出的来源）、起训练。"""
         config = self.config
         directory.mkdir(parents=True, exist_ok=True)
         self.notifier.status = f"准备运行时：{session['name']}"
@@ -1570,7 +1562,7 @@ class Controller:
         """把服务器上的训练目录镜像放回运行时，同一条训练命令就从最新的一份检查点接着训。放回之前先逐组核对评测结果（见
         _drop_groups_without_records）。上一台在拉存档之前没了时，镜像那次删掉、改掉的旧文件先放回去，再放镜像（同名的
         以镜像为准）：留存会把它们重新归档。宿主构建的包放回运行时的存档目录：训练目录里一直留着宿主构建，包在存档里时
-        归档不会重打一份。"""
+        归档不会重打一份。分出的试跑还没有自己的检查点时，把来源检查点传上去（见 _fork_source）。"""
         config = self.config
         self._drop_groups_without_records()
         connection.run(f"mkdir -p {shlex.quote(config.remote_out)} {shlex.quote(config.remote_archive)}")
@@ -1581,6 +1573,32 @@ class Controller:
         builds = config.stage / HOST_BUILDS
         if builds.is_dir():
             connection.rsync(f"{builds}", connection.remote(f"{config.remote_archive}/"))
+        fork = self._fork_source()
+        if fork is not None:
+            self.upload_fork_source(connection, *fork)
+
+    def _fork_source(self) -> tuple[Path, str] | None:
+        """分出的来源在服务器上的文件和这个会话的训练命令带的 --fork-from：配置里声明了来源、镜像里还没有这条运行自己的
+        检查点时，--fork-from 是来源传到运行时上的位置（remote_root 下的 fork-source/，保留原文件名：训练程序把来源的文件名
+        记进训练段记录的 started_from）；有了自己的检查点就从它接着训，不带（训练程序会拒绝），返回 None。"""
+        config = self.config
+        if config.fork_from is None or newest_checkpoint(config.mirror / "checkpoints"):
+            return None
+        return config.fork_from, f"{config.remote_root}/fork-source/{config.fork_from.name}"
+
+    def upload_fork_source(self, connection: Connection, local: Path, remote: str) -> None:
+        """把服务器上分出的来源检查点 local 传到运行时上的 remote，两端比 SHA-256。服务器上的来源没了、读不了时停下等作者：
+        换一台也传不上去。"""
+        try:
+            with local.open("rb") as file:
+                expected = hashlib.file_digest(file, "sha256").hexdigest()
+        except OSError as error:
+            raise ControlError(f"分出的来源检查点在服务器上读不了：{local}（{error}）；放回这份文件或改配置里的 fork_from 再 resume") from error
+        connection.run(f"mkdir -p {shlex.quote(remote.rsplit('/', 1)[0])}")
+        connection.rsync("--partial", str(local), connection.remote(remote), timeout=3 * 3600)
+        found = connection.run(f"sha256sum {shlex.quote(remote)}", timeout=600).split()[0]
+        if found != expected:
+            raise RemoteError(f"分出的来源 {local.name} 传到运行时上的 SHA-256 和服务器上的不一样")
 
     def _drop_groups_without_records(self) -> None:
         """逐组核对镜像（和 dropped/）里的评测结果：一组评完时评测端写下的每局文件（见 run_files），都要能在这一组的结果
@@ -1671,13 +1689,14 @@ class Controller:
         config = self.config
         count = sum(1 for entry in self.state.data["sessions"]) + 1
         own = newest_checkpoint(config.mirror / "checkpoints")
-        # 分出的运行有了自己的检查点之后，接着训不带 --fork-from（训练程序会拒绝）；还没有时照旧从来源分出。
-        train_arguments = without_fork_source(config.train_arguments) if own else list(config.train_arguments)
+        fork = self._fork_source()
+        source = fork[1] if fork else None
         arguments = [
             "--host", f"{config.remote_root}/host/neowmind-host",
             "--out", config.remote_out,
             "--stream", config.stream,
-            *train_arguments,
+            *config.train_arguments,
+            *(("--fork-from", source) if source else ()),
         ]  # fmt: skip
         log_path = f"{config.remote_root}/train-{count:03d}.log"
         pid = connection.script(LAUNCH_SCRIPT, config.remote_root, log_path, *arguments).strip()
@@ -1686,7 +1705,7 @@ class Controller:
         session["phase"] = "training"
         self.state.save()
         self.notifier.status = f"训练中：{session['name']}"
-        log(f"在 {session['name']} 上起了训练（进程 {pid}），从 {own or '零'} 起")
+        log(f"在 {session['name']} 上起了训练（进程 {pid}），从 {own or source or '零'} 起")
 
     # ---- 拉取和上传 ----
 
