@@ -54,6 +54,9 @@ internal static class ScenarioChecks
     /// <summary>选 PAYMENT_PLAN 后写死的规则在小游戏里揭开了诅咒的一个种子。</summary>
     private const string CrystalSphereCurseSeed = "U47VQXLTP6NB";
 
+    /// <summary>对拍的核对场景：两边的事件写到 --lockstep-out，不发帧、不写走向文件。</summary>
+    private const string LockstepShopName = "lockstep-shop";
+
     private const int EntityBase = Wire.GlobalFieldCount + Wire.FactSlotCount * Wire.FactFieldCount;
 
     private static readonly Dictionary<string, Func<Scenario, JsonObject>> Scenarios = new(StringComparer.Ordinal)
@@ -65,7 +68,7 @@ internal static class ScenarioChecks
         ["won-before-first-turn"] = WonBeforeFirstTurn,
         ["treasure"] = Treasure,
         ["shop"] = Shop,
-        ["lockstep-shop"] = LockstepShop,
+        [LockstepShopName] = LockstepShop,
         ["rest-site"] = RestSiteOptions,
         ["potions"] = Potions,
         ["driftwood-reroll"] = DriftwoodReroll,
@@ -88,6 +91,18 @@ internal static class ScenarioChecks
         if (!Scenarios.TryGetValue(name, out Func<Scenario, JsonObject>? check))
         {
             throw new HostFailure(ExitCode.Usage, $"没有叫 {name} 的布置，有：{string.Join("、", Scenarios.Keys)}。");
+        }
+        // 不支持的组合在启动游戏、握手、建目录之前就拒绝。
+        if (name == LockstepShopName)
+        {
+            if (socketPath != null || traceDir != null)
+            {
+                throw new HostFailure(ExitCode.Usage, $"{name} 不发帧、不写走向文件：不接受 --socket 和 --trace-dir。");
+            }
+            if (lockstepDir == null)
+            {
+                throw new HostFailure(ExitCode.Usage, $"{name} 要给 --lockstep-out <目录>，两边的事件写在那里。");
+            }
         }
         GameRuntime runtime = GameRuntime.Start(gameDir, languageOverride: null);
         Vocabulary vocabulary = Vocabulary.Build(runtime.Pack);
@@ -454,7 +469,7 @@ internal static class ScenarioChecks
     // 药水栏满、金币够时点一瓶药水，再买一张牌。前两种重走照记录走完，最后一种宿主在那瓶药水上停下。
     private static JsonObject LockstepShop(Scenario scenario)
     {
-        string root = scenario.LockstepDir ?? throw new HostFailure(ExitCode.Usage, "lockstep-shop 要给 --lockstep-out <目录>，两边的事件写在那里。");
+        string root = scenario.LockstepDir!;
         JsonObject facts = [];
 
         facts["lords_parasol"] = RecordAndReplay(scenario, Path.Combine(root, "lords-parasol"), static (s, _) =>

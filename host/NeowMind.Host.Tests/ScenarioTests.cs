@@ -64,6 +64,23 @@ public class ScenarioTests
         Assert.Equal(Int(facts["last_step_seen"]) + 1, Int(facts["steps"]));
     }
 
+    [Fact]
+    public void 对拍的核对场景给了套接字或走向目录时_在建目录和连接之前以用法错误拒绝()
+    {
+        using TemporaryDirectory work = new();
+        string trace = Path.Combine(work.Path, "trace");
+        string lockstep = Path.Combine(work.Path, "lockstep");
+        string socket = Path.Combine(work.Path, "nobody.sock");
+
+        foreach (string[] extra in (string[][])[["--trace-dir", trace], ["--socket", socket]])
+        {
+            HostRun run = HostRun.Execute(["check-scenario", "--scenario", "lockstep-shop", "--lockstep-out", lockstep, .. extra]);
+
+            Assert.True(run.ExitCode == 2, $"{extra[0]}：退出码 {run.ExitCode}\n{run.Error}");
+            Assert.Empty(Directory.EnumerateFileSystemEntries(work.Path));
+        }
+    }
+
     private static void AssertWholeRun(JsonObject facts, int bossesInLastAct)
     {
         Assert.Equal("victory", facts["end_reason"]!.GetValue<string>());
