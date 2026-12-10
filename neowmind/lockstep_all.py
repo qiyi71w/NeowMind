@@ -31,8 +31,51 @@ MAJORITY_ASCENSION, REQUIRED_ASCENSION = 0, 10
 FLOOR_ROOM_TYPES = ("monster", "elite", "rest_site", "shop", "treasure", "event", "boss")
 REPORTED_ROOM_TYPES = (*FLOOR_ROOM_TYPES, lockstep.ANCIENT)
 
-# "正式对拍局要碰到的情形"（docs/host-design.md）里比对程序从事件流判断不了有没有走过的，一律列为未验证。
-UNJUDGED_SITUATIONS = ("怪物的下一招靠随机决定", "选牌时取消")
+# "正式对拍局要碰到的情形"（docs/host-design.md）：通过记录里的标识（coverage.situations 的键，unverified.situations、
+# unverified.unjudged 里的项）对应覆盖报告和结果报告里显示的名字，顺序同文档。
+SITUATION_LABELS = {
+    "cards_exhausted": "打出会消耗的牌",
+    "play_or_end_after_exhaust_in_same_turn": "同一回合消耗之后再出牌或结束回合",
+    "multi_turn_combats": "多回合的战斗",
+    "cards_played_while_previous_action_animates": "前一个动作还在播动画时连着出牌",
+    "end_turn_with_actions_pending": "动作队列里还有没执行完的动作时按结束回合",
+    "different_targets_in_one_combat": "同一场战斗换着打不同的敌人",
+    "potion_targeting_enemy": "药水指向敌人",
+    "potion_on_self": "对自己用的药水",
+    "potion_discarded": "丢掉药水",
+    "draw_pile_empty": "抽牌堆抽空",
+    "discard_pile_shuffled_back": "弃牌堆洗回去",
+    "choose_from_hand": "从手牌选牌",
+    "choose_from_deck_upgrade": "从牌组选：升级",
+    "choose_from_deck_removal": "从牌组选：删牌",
+    "choose_from_deck_transformation": "从牌组选：变化",
+    "card_taken_from_combat_reward": "战斗奖励里选牌",
+    "card_reward_skipped": "跳过选牌奖励",
+    "neow_option_kinds": "Neow 的不同选项（选过几种）",
+    "multi_step_event_options": "事件里有多步选项的",
+    "rest_site_rest": "休息点休息",
+    "rest_site_smith": "休息点升级",
+    "treasure_relic_taken": "宝箱选遗物",
+    "treasure_skipped": "宝箱跳过",
+    "shop_card_bought": "商店买牌",
+    "shop_relic_bought": "商店买遗物",
+    "shop_potion_bought": "商店买药水",
+    "shop_card_removal": "商店删牌",
+    "next_act": "进下一幕",
+    "gold_reward_taken": "领金币奖励",
+    "relic_reward_taken": "领遗物奖励",
+    "potion_reward_taken": "领药水奖励",
+    "rewards_skipped": "跳过一组奖励",
+    "run_finished": "打到一局结束",
+    "monster_move_chosen_by_rng": "怪物的下一招靠随机决定",
+    "card_selection_cancelled": "选牌时取消",
+}
+
+# 上面的情形里比对程序从事件流判断不了有没有走过的，一律列为未验证。
+UNJUDGED_SITUATIONS = ("monster_move_chosen_by_rng", "card_selection_cancelled")
+
+# 商店里删牌的那一格：打开删牌界面后可以取消，选了牌才算删了。
+SHOP_CARD_REMOVAL = "MerchantCardRemovalEntry"
 
 # 退出码：0 全部通过且覆盖面达到硬下限；1 有记录不一致；2 拒绝比；3 宿主出错；4 全部通过但覆盖面没到硬下限（照写通过记录）。
 EXIT_FLOOR_NOT_MET = 4
@@ -131,6 +174,11 @@ def shuffle_counter(capture: dict[str, Any]) -> int | None:
     return next((rng.get("counter") for name, rng in rngs if name == "Shuffle"), None)
 
 
+def chose_cards(result: dict[str, Any]) -> bool:
+    """选牌结果里有选中的牌：按选项序号（负数是没选）、按牌组里的牌、按本场战斗的牌，三种形式里有一个有效的选择。"""
+    return any(index >= 0 for index in result.get("indexes") or []) or bool(result.get("deckCards")) or bool(result.get("combatCards"))
+
+
 def situations(events: list[dict[str, Any]], refused: set[int]) -> dict[str, int]:
     """数"正式对拍局要碰到的情形"里能从事件流判断的部分（细分的计数，汇总成表见 situation_rows）。
     refused 是游戏没给的领奖励点击（记录里的序号），不算领到。"""
@@ -145,7 +193,9 @@ def situations(events: list[dict[str, Any]], refused: set[int]) -> dict[str, int
     exhausting: dict[tuple[int, int], set[Any]] = {}  # 每场战斗里打完、结果牌堆是消耗堆、还没进消耗堆的牌（联机牌号）
     exhaust_turns: set[tuple[tuple[int, int], int]] = set()
     longest: dict[tuple[int, int], int] = {}  # 每场战斗打到第几回合
-    targets: dict[tuple[int, int], set[int]] = {}  # 每场战斗出牌指向过的敌人
+    targets: dict[tuple[int, int], set[int]] = {}  # 每场战斗执行完、没被取消的出牌指向过的敌人
+    aimed: dict[int, tuple[tuple[int, int], int]] = {}  # 排进队列、指向敌人的出牌（动作编号）：哪场战斗、指向谁
+    removal: dict[str, Any] | None = None  # 商店里点了删牌、还没等到选牌结果的那次购买
     event_steps: tuple[str | None, int] | None = None  # 当前事件和在里面选了几次
     card_reward: tuple[int, list[dict[str, Any]]] | None = None  # 最近一次选牌奖励：摆出几张牌、额外选项
     for event in lockstep.outermost_requests(events):
@@ -166,9 +216,12 @@ def situations(events: list[dict[str, Any]], refused: set[int]) -> dict[str, int
                 if action.get("player_driven"):
                     pending.add(action["id"])
                 if action["type"] == "PlayCardAction" and net.get("targetId") is not None and previous is not None:
-                    targets.setdefault(previous[0], set()).add(net["targetId"])
+                    aimed[action["id"]] = (previous[0], net["targetId"])
         elif kind == "action_executed":
             pending.discard(event["action"]["id"])
+            aim = aimed.pop(event["action"]["id"], None)
+            if aim is not None and event["action"].get("state") != "Canceled":
+                targets.setdefault(aim[0], set()).add(aim[1])
         elif kind == "capture" and (event.get("location") or {}).get("room") == "CombatRoom":
             players = (event.get("net_state") or {}).get("Players") or []
             if players:
@@ -201,6 +254,7 @@ def situations(events: list[dict[str, Any]], refused: set[int]) -> dict[str, int
                         add("弃牌堆洗回抽牌堆")
                 previous = (battle, turn, piles, shuffles)
         elif kind == "decision":
+            removal = None
             type_ = event["action"]["type"]
             if event.get("in_combat") and previous is not None and (previous[0], previous[1]) in exhaust_turns and type_ in ("PlayCardAction", "EndPlayerTurnAction"):
                 add("同一回合消耗之后再出牌或结束回合")
@@ -217,6 +271,11 @@ def situations(events: list[dict[str, Any]], refused: set[int]) -> dict[str, int
                 add(f"Neow 选项 {options[event['index']].get('TextKey') if event['index'] < len(options) else event['index']}")
         elif kind == "choice_request":
             add(lockstep.occasion_label(event))
+        elif kind == "choice_result" and removal is not None:
+            # 删牌按随后的选牌结果算：选了牌是删了，取消（没选）不算。
+            if chose_cards(event["result"]):
+                add(lockstep.occasion_label(removal))
+            removal = None
         elif kind == "choice_options" and event.get("screen") == "NCardRewardSelectionScreen":
             card_reward = (len(event["args"].get("options") or []), event["args"].get("extraOptions") or [])
         elif kind == "choice_result" and card_reward is not None:
@@ -230,6 +289,8 @@ def situations(events: list[dict[str, Any]], refused: set[int]) -> dict[str, int
             card_reward = None
         elif kind == "reward_select" and event["seq"] in refused:
             continue
+        elif kind == "merchant_purchase" and event["entry"].get("$type") == SHOP_CARD_REMOVAL:
+            removal = event
         elif kind in ("rest_option", "treasure_pick", "merchant_purchase", "reward_select"):
             add(lockstep.occasion_label(event))
         elif kind in ("reward_skip", "act_ready", "run_ended"):
@@ -244,45 +305,45 @@ def situations(events: list[dict[str, Any]], refused: set[int]) -> dict[str, int
 
 
 def situation_rows(totals: dict[str, int]) -> list[tuple[str, int]]:
-    """"正式对拍局要碰到的情形"里能判断的各项走到了几次，顺序同 docs/host-design.md。"""
+    """"正式对拍局要碰到的情形"里能判断的各项（标识见 SITUATION_LABELS）走到了几次，顺序同 docs/host-design.md。"""
 
     def chosen(predicate: Callable[[str], bool]) -> int:
         return sum(n for key, n in totals.items() if key.startswith("选牌 ") and predicate(key.removeprefix("选牌 ")))
 
     return [
-        ("打出会消耗的牌", totals.get("打出的牌被消耗", 0)),
-        ("同一回合消耗之后再出牌或结束回合", totals.get("同一回合消耗之后再出牌或结束回合", 0)),
-        ("多回合的战斗", totals.get("多回合的战斗", 0)),
-        ("前一个动作还在播动画时连着出牌", totals.get("前一个动作没完时连着出牌", 0)),
-        ("动作队列里还有没执行完的动作时按结束回合", totals.get("队列没空时按结束回合", 0)),
-        ("同一场战斗换着打不同的敌人", totals.get("同一场战斗打过不同的敌人", 0)),
-        ("药水指向敌人", totals.get("用药水指向敌人", 0)),
-        ("对自己用的药水", totals.get("用药水对自己", 0)),
-        ("丢掉药水", totals.get("丢药水", 0)),
-        ("抽牌堆抽空", totals.get("抽牌堆抽空", 0)),
-        ("弃牌堆洗回去", totals.get("弃牌堆洗回抽牌堆", 0)),
-        ("从手牌选牌", chosen(lambda method: method.startswith("FromHand"))),
-        ("从牌组选：升级", chosen(lambda method: method == "FromDeckForUpgrade")),
-        ("从牌组选：删牌", chosen(lambda method: method == "FromDeckForRemoval")),
-        ("从牌组选：变化", chosen(lambda method: method == "FromDeckForTransformation")),
-        ("战斗奖励里选牌", totals.get("选牌奖励选了牌", 0)),
-        ("跳过选牌奖励", totals.get("选牌奖励额外选项 Skip", 0)),
-        ("Neow 的不同选项（选过几种）", sum(1 for key in totals if key.startswith("Neow 选项 "))),
-        ("事件里有多步选项的", totals.get("事件里多步选项", 0)),
-        ("休息点休息", totals.get("休息点 HealRestSiteOption", 0)),
-        ("休息点升级", totals.get("休息点 SmithRestSiteOption", 0)),
-        ("宝箱选遗物", totals.get("宝箱 选遗物", 0)),
-        ("宝箱跳过", totals.get("宝箱 跳过", 0)),
-        ("商店买牌", totals.get("商店 MerchantCardEntry", 0)),
-        ("商店买遗物", totals.get("商店 MerchantRelicEntry", 0)),
-        ("商店买药水", totals.get("商店 MerchantPotionEntry", 0)),
-        ("商店删牌", totals.get("商店 MerchantCardRemovalEntry", 0)),
-        ("进下一幕", totals.get("act_ready", 0)),
-        ("领金币奖励", totals.get("领奖励 GoldReward", 0)),
-        ("领遗物奖励", totals.get("领奖励 RelicReward", 0)),
-        ("领药水奖励", totals.get("领奖励 PotionReward", 0)),
-        ("跳过一组奖励", totals.get("reward_skip", 0)),
-        ("打到一局结束", totals.get("run_ended", 0)),
+        ("cards_exhausted", totals.get("打出的牌被消耗", 0)),
+        ("play_or_end_after_exhaust_in_same_turn", totals.get("同一回合消耗之后再出牌或结束回合", 0)),
+        ("multi_turn_combats", totals.get("多回合的战斗", 0)),
+        ("cards_played_while_previous_action_animates", totals.get("前一个动作没完时连着出牌", 0)),
+        ("end_turn_with_actions_pending", totals.get("队列没空时按结束回合", 0)),
+        ("different_targets_in_one_combat", totals.get("同一场战斗打过不同的敌人", 0)),
+        ("potion_targeting_enemy", totals.get("用药水指向敌人", 0)),
+        ("potion_on_self", totals.get("用药水对自己", 0)),
+        ("potion_discarded", totals.get("丢药水", 0)),
+        ("draw_pile_empty", totals.get("抽牌堆抽空", 0)),
+        ("discard_pile_shuffled_back", totals.get("弃牌堆洗回抽牌堆", 0)),
+        ("choose_from_hand", chosen(lambda method: method.startswith("FromHand"))),
+        ("choose_from_deck_upgrade", chosen(lambda method: method == "FromDeckForUpgrade")),
+        ("choose_from_deck_removal", chosen(lambda method: method == "FromDeckForRemoval")),
+        ("choose_from_deck_transformation", chosen(lambda method: method == "FromDeckForTransformation")),
+        ("card_taken_from_combat_reward", totals.get("选牌奖励选了牌", 0)),
+        ("card_reward_skipped", totals.get("选牌奖励额外选项 Skip", 0)),
+        ("neow_option_kinds", sum(1 for key in totals if key.startswith("Neow 选项 "))),
+        ("multi_step_event_options", totals.get("事件里多步选项", 0)),
+        ("rest_site_rest", totals.get("休息点 HealRestSiteOption", 0)),
+        ("rest_site_smith", totals.get("休息点 SmithRestSiteOption", 0)),
+        ("treasure_relic_taken", totals.get("宝箱 选遗物", 0)),
+        ("treasure_skipped", totals.get("宝箱 跳过", 0)),
+        ("shop_card_bought", totals.get("商店 MerchantCardEntry", 0)),
+        ("shop_relic_bought", totals.get("商店 MerchantRelicEntry", 0)),
+        ("shop_potion_bought", totals.get("商店 MerchantPotionEntry", 0)),
+        ("shop_card_removal", totals.get(f"商店 {SHOP_CARD_REMOVAL}", 0)),
+        ("next_act", totals.get("act_ready", 0)),
+        ("gold_reward_taken", totals.get("领奖励 GoldReward", 0)),
+        ("relic_reward_taken", totals.get("领奖励 RelicReward", 0)),
+        ("potion_reward_taken", totals.get("领奖励 PotionReward", 0)),
+        ("rewards_skipped", totals.get("reward_skip", 0)),
+        ("run_finished", totals.get("run_ended", 0)),
     ]
 
 
@@ -329,7 +390,7 @@ def coverage_of(outcomes: list[Compared]) -> dict[str, Any]:
         "unverified": {
             "rooms": [room for room in REPORTED_ROOM_TYPES if rooms.get(room, 0) == 0],
             "occasions": [kind for kind in lockstep.OCCASION_KINDS if kind not in compared_kinds],
-            "situations": [name for name, n in rows if n <= 0],
+            "situations": [situation for situation, n in rows if n <= 0],
             "unjudged": list(UNJUDGED_SITUATIONS),
         },
     }
@@ -393,7 +454,7 @@ def report(passed: dict[str, Any], outcomes: list[Compared]) -> str:
         "## 硬下限（只算正式记录）",
         table(["条件", "实际", "结论"], [[c["condition"], c["actual"], "达到" if c["met"] else "**没达到**"] for c in passed["hard_floor"]["conditions"]]),
         "## 要碰到的情形（全部记录合计）",
-        table(["情形", "次数"], coverage["situations"].items()),
+        table(["情形", "次数"], [[SITUATION_LABELS[situation], n] for situation, n in coverage["situations"].items()]),
         "## 未验证",
     ]
     unverified = coverage["unverified"]
@@ -402,8 +463,8 @@ def report(passed: dict[str, Any], outcomes: list[Compared]) -> str:
             [
                 f"- 没比到的房间：{'、'.join(unverified['rooms']) or '无'}",
                 f"- 没比到的场合：{'、'.join(unverified['occasions']) or '无'}",
-                f"- 没走到的情形：{'、'.join(unverified['situations']) or '无'}",
-                f"- 比对程序判断不了有没有走到、按未验证算的情形：{'、'.join(unverified['unjudged'])}",
+                f"- 没走到的情形：{'、'.join(SITUATION_LABELS[s] for s in unverified['situations']) or '无'}",
+                f"- 比对程序判断不了有没有走到、按未验证算的情形：{'、'.join(SITUATION_LABELS[s] for s in unverified['unjudged'])}",
             ]
         )
     )
@@ -457,6 +518,12 @@ def main(argv: list[str] | None = None) -> int:
             compared, stream = load(role, record_dir)
         except (OSError, lockstep.RecordError) as error:
             print(f"拒绝比：读不了记录 {record_dir}：{error}", file=sys.stderr)
+            return 2
+        # 记录 mod 的挂钩没装上：读出记录后第一个查，在其他拒绝的原因和宿主重走之前。
+        try:
+            lockstep.check_recorder_hooks(compared.events)
+        except lockstep.RecordError as error:
+            print(f"拒绝比：{record_dir}：{error}", file=sys.stderr)
             return 2
         if stream in seen:
             print(f"拒绝比：{record_dir} 和 {seen[stream]} 是同一份记录（解压后的事件流相同），一份记录只能算一次。", file=sys.stderr)

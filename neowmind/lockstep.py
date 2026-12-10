@@ -113,6 +113,9 @@ WINDOW_END_KINDS = {
     "run_cleanup": "这一局被清理（关掉了游戏）",
 }
 
+# 记录里一局的结局（run_ended 的 victory）对应宿主停下的原因。宿主触到单局步数上限（step_limit）与哪种结局都对不上：记录方没有步数上限。
+RUN_OUTCOMES = {True: "victory", False: "death"}
+
 # 不比的字段。键是字段名，值是不比的理由（都不是规则状态）。只在下面写明的位置上不比。
 RUN_SAVE_EXCLUDED = {
     "save_time": "存档时刻，墙钟时间",
@@ -201,10 +204,11 @@ class HostError(Exception):
 
 @dataclass
 class Window:
-    """一局里拿去比的范围：序号小于 until_seq 的事件。"""
+    """一局里拿去比的范围：序号小于 until_seq 的事件。record_goes_on：记录在范围之后接着打这一局，只是不比（试录只比到第一场战斗结束）。"""
 
     until_seq: int
     reason: str
+    record_goes_on: bool = False
 
 
 @dataclass
@@ -254,6 +258,8 @@ class Result:
     uncovered: list[str] = field(default_factory=list)
     beyond: list[str] = field(default_factory=list)
     mismatch: Mismatch | None = None
+    # 记录到尽头时还有排进队列、没执行完的动作：记录停在结算途中。
+    settling: bool = False
 
     def count(self, event: dict[str, Any], side: Side) -> None:
         self.compared[event["kind"]] = self.compared.get(event["kind"], 0) + 1
@@ -293,9 +299,14 @@ class Result:
         return self.aligned[-1] if self.aligned else (-1, -1)
 
     def after_window(self, host_event: dict[str, Any]) -> bool:
-        """宿主一侧的这个事件在记录的有效范围之后：宿主用完了记录里的输入、在走到下一个决策点之前接着结算，
-        而记录在这之前已经因为退出、调试命令或者断掉而停了。"""
-        return self.host_end.get("reason") == "record_end" and host_event["seq"] > self.last_aligned()[1]
+        """宿主一侧的这个事件在比的范围之后，不比：宿主用完了记录里的输入、在走到下一个决策点之前接着走，这个事件在最后一对对上的比对点之后，
+        而记录在这之前停了，停的时候还有排进队列、没执行完的动作（在一个动作结算到一半时退出、用了调试命令或者断掉）；
+        或者记录在范围之后接着打（试录）。记录停的时候动作都结算完了，宿主多出来的都是记录在有效范围里该有的。"""
+        return (
+            (self.settling or self.window.record_goes_on)
+            and self.host_end.get("reason") == "record_end"
+            and host_event["seq"] > self.last_aligned()[1]
+        )
 
 
 def event_lines(raw: bytes, compressed: bool) -> bytes:
@@ -374,15 +385,28 @@ def first_combat_window(events: list[dict[str, Any]]) -> Window:
     )
     if end is None:
         raise RecordError(f"试录在有效范围里（第 {window.until_seq} 号事件之前）没有打完第一场战斗。")
-    return Window(end["seq"] + 1, f"试录只比到第一场战斗结束（第 {end['seq']} 号事件是这场战斗收尾时的存档）")
+    return Window(end["seq"] + 1, f"试录只比到第一场战斗结束（第 {end['seq']} 号事件是这场战斗收尾时的存档）", record_goes_on=True)
+
+
+def launch_of(record: list[dict[str, Any]]) -> dict[str, Any]:
+    launch = next((e for e in record if e["kind"] == "launch"), None)
+    if launch is None:
+        raise RecordError("记录里没有 launch 事件。")
+    return launch
+
+
+def check_recorder_hooks(record: list[dict[str, Any]]) -> None:
+    """记录 mod 的挂钩都要装上（launch 的 patches 里 error 都是空的），否则拒绝比：没装上的挂钩不写事件，记录会缺东西。
+    读出记录后第一个查，在其他检查和宿主重走之前。"""
+    failed = [patch for patch in launch_of(record).get("patches") or [] if patch.get("error")]
+    if failed:
+        first = failed[0]
+        raise RecordError(f"记录 mod 有 {len(failed)} 个挂钩没装上（第一个是 {first.get('target')}：{first['error']}），记录可能缺事件，要修了记录 mod 重录。")
 
 
 def check_identity(record: list[dict[str, Any]], host_head: dict[str, Any]) -> None:
     """记录与宿主加载的游戏、档案要相同，否则拒绝比。"""
-    launch = next((e for e in record if e["kind"] == "launch"), None)
-    if launch is None:
-        raise RecordError("记录里没有 launch 事件。")
-    game, host_game = launch["game"], host_head["game"]
+    game, host_game = launch_of(record)["game"], host_head["game"]
     for key, name in (("version", "游戏版本"), ("main_assembly_sha256", "主程序集 SHA-256")):
         if game.get(key) != host_game.get(key):
             raise RecordError(f"{name}不同，拒绝比：记录 {game.get(key)}，宿主 {host_game.get(key)}。")
@@ -392,10 +416,7 @@ def check_identity(record: list[dict[str, Any]], host_head: dict[str, Any]) -> N
 
 def profile_sha256(record: list[dict[str, Any]]) -> dict[str, str]:
     """记录开局时档案各文件的 SHA-256（记录 mod 抄下的档案副本），键是档案里的相对路径。"""
-    launch = next((e for e in record if e["kind"] == "launch"), None)
-    if launch is None:
-        raise RecordError("记录里没有 launch 事件。")
-    return {entry["path"].removeprefix("default/1/"): entry["sha256"] for entry in launch["profile_copy"]}
+    return {entry["path"].removeprefix("default/1/"): entry["sha256"] for entry in launch_of(record)["profile_copy"]}
 
 
 def cut_of(window: Window, host_end: dict[str, Any]) -> int:
@@ -525,7 +546,9 @@ def compare(record: list[dict[str, Any]], host: list[dict[str, Any]], window: Wi
 
     in_window = [e for e in record if e.get("run") == 0 and e["seq"] < cut_of(window, host_end)]
     sides = (Side.of(in_window), Side.of(host))
-    result = Result(passed=False, window=window, host_end=host_end)
+    enqueued = {e["action"]["id"] for e in in_window if e["kind"] == "action_enqueued"}
+    executed = {e["action"]["id"] for e in in_window if e["kind"] == "action_executed"}
+    result = Result(passed=False, window=window, host_end=host_end, settling=bool(enqueued - executed))
     record_offers = offers_of(in_window)
     # 宿主在照记录作答时才写下摆出的牌；作答之前停下的（玩家选定在比的范围之外），那次摆出的牌不算宿主缺的。
     results = [e["seq"] for e in in_window if e["kind"] == "choice_result"]
@@ -543,6 +566,7 @@ def compare(record: list[dict[str, Any]], host: list[dict[str, Any]], window: Wi
                 point=host_end.get("next_record_kind"),
             )
         )
+    found.append(outcome_mismatch(record, window, host_end, sides[0]))
     aligned = {rec for rec, _ in result.aligned}
     result.rooms, result.max_act = rooms_compared([e for e in in_window if e["seq"] in aligned], sides[0])
     mismatches = [m for m in found if m is not None]
@@ -552,6 +576,18 @@ def compare(record: list[dict[str, Any]], host: list[dict[str, Any]], window: Wi
         result.mismatch = Mismatch(what=f"宿主没能照记录走下去：{host_end.get('message')}", record_seq=host_end.get("next_record_seq"))
     result.passed = result.mismatch is None
     return result
+
+
+def outcome_mismatch(record: list[dict[str, Any]], window: Window, host_end: dict[str, Any], record_side: Side) -> Mismatch | None:
+    """记录的有效范围里这一局结束了（run_ended）：宿主停下的原因要是同一个结局，不然在结局那一点报差。
+    记录没有结局（退到主菜单等）时不比；宿主出错停下的另报出错。"""
+    ended = next((e for e in record if e["kind"] == "run_ended" and e.get("run") == 0 and e["seq"] < window.until_seq), None)
+    if ended is None or host_end.get("reason") == "failure":
+        return None
+    expected = RUN_OUTCOMES[bool(ended.get("victory"))]
+    if host_end.get("reason") == expected:
+        return None
+    return Mismatch(what=f"结局不同：记录这一局是 {expected}，宿主停下的原因是 {host_end.get('reason')}", record_seq=ended["seq"], **record_side.locate(ended))
 
 
 def rooms_compared(events: list[dict[str, Any]], side: Side) -> tuple[dict[str, int], int | None]:
@@ -750,16 +786,16 @@ def compare_actions(record: list[dict[str, Any]], host: list[dict[str, Any]], si
             found.append(field_mismatch(difference, rec, hst, record_side.locate(rec)))
             break
         result.actions += 1
-    else:
-        # 记录这边全对上了，宿主这边没被对上的才是多出来的。
-        for hst in host:
-            if (hst["kind"], hst["action"]["id"]) in seen:
-                continue
-            if result.after_window(hst):
-                result.beyond.append(f"宿主第 {hst['seq']} 号 {point_name(hst)}")
-                continue
-            found.append(Mismatch(what="宿主多了这个动作事件", host_seq=hst["seq"], **host_side.locate(hst)))
-            break
+    # 记录里没有的宿主动作事件是多出来的。记录这边先报出了问题也照样找：多出来的那个可能更早。
+    recorded = {(rec["kind"], rec["action"]["id"]) for rec in record}
+    for hst in host:
+        if (hst["kind"], hst["action"]["id"]) in recorded:
+            continue
+        if result.after_window(hst):
+            result.beyond.append(f"宿主第 {hst['seq']} 号 {point_name(hst)}")
+            continue
+        found.append(Mismatch(what="宿主多了这个动作事件", host_seq=hst["seq"], **host_side.locate(hst)))
+        break
     return found
 
 
@@ -788,10 +824,13 @@ def compare_offers(record: list[dict[str, Any]], host: list[dict[str, Any]], sid
 def offers_of(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """记录里选牌界面摆出的牌，写成与宿主一侧 choice_offer 同样的形式。
     只给了牌堆和过滤条件的界面取过滤后可选的牌（eligible），其余取界面收到的牌。
-    选牌奖励界面第一次打开时会用同一组牌再刷新一次（RefreshOptions），不算又摆了一次。"""
+    选牌奖励界面第一次打开时会用同一组牌再刷新一次（RefreshOptions），不算又摆了一次。
+    整包选牌的界面（收到的是 bundles）不算：几包牌是选牌请求（choice_request）的参数，在那个比对点上比。"""
     offers: list[dict[str, Any]] = []
     for event in of_kinds(events, {"choice_options"}):
         args = event.get("args") or {}
+        if "bundles" in args:
+            continue
         cards = event["eligible"] if "eligible" in event else args.get("cards", args.get("options"))
         if event.get("method") == "RefreshOptions" and offers and offers[-1]["cards"] == cards and offers[-1].get("extra_options") == args.get("extraOptions"):
             continue
@@ -1082,6 +1121,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         record = read_events(args.record / EVENTS_FILE)
+        check_recorder_hooks(record)
         window = first_combat_window(record) if args.trial else window_of(record)
         if args.host_capture is not None:
             host = read_events(args.host_capture)

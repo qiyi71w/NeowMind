@@ -4,6 +4,7 @@ import errno
 import gzip
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -42,7 +43,7 @@ def make_events(rooms: list[tuple[int, str, str]], ascension: int = 0, seed: str
         history[act].append({"map_point_type": kind, "rooms": [{"room_type": "event" if kind == "ancient" else kind}]})
         located.append({"act": act, "act_floor": len(history[act]), "map_coord": None, "room": room})
     events: list[dict[str, Any]] = [
-        {"seq": 0, "kind": "launch", "run": -1, "ms": 0, "game": GAME, "profile_copy": PROFILE},
+        {"seq": 0, "kind": "launch", "run": -1, "ms": 0, "game": GAME, "profile_copy": PROFILE, "patches": [{"target": "MegaCrit.Sts2.Core.Runs.RunManager.OnEnded", "error": None}]},
         {"seq": 1, "kind": "run_started", "run": 0, "ms": 0, "from_save": False, "loaded_mods": ["NeowMindRecorder"], "players": [{"net_id": 1}], "seed": seed, "ascension": ascension},
     ]
     for location in located:
@@ -64,8 +65,8 @@ def make_events(rooms: list[tuple[int, str, str]], ascension: int = 0, seed: str
     return events
 
 
-def host_of(events: list[dict[str, Any]], notes: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
-    """宿主照这份记录重走时写的比对输入：同样的比对点和摆出的牌，另加宿主自己记下的输入（notes）；停在记录用完输入的地方。"""
+def host_of(events: list[dict[str, Any]], notes: list[dict[str, Any]] | None = None, reason: str = "record_end") -> list[dict[str, Any]]:
+    """宿主照这份记录重走时写的比对输入：同样的比对点和摆出的牌，另加宿主自己记下的输入（notes）；默认停在记录用完输入的地方。"""
     host: list[dict[str, Any]] = [
         {"seq": -2, "kind": "host_lockstep", "game": GAME, "profile_sha256": {"settings.save": "cd" * 32}, "until_seq": None},
         {"seq": -1, "kind": "host_run_started", "local_net_id": 1},
@@ -76,7 +77,7 @@ def host_of(events: list[dict[str, Any]], notes: list[dict[str, Any]] | None = N
         elif event["kind"] == "choice_options":
             host.append({"seq": event["seq"], "kind": "choice_offer", "cards": event["args"]["options"], "extra_options": event["args"]["extraOptions"]})
     host += notes or []
-    host.append({"seq": 10_000, "kind": "host_end", "reason": "record_end", "message": None, "next_record_seq": None})
+    host.append({"seq": 10_000, "kind": "host_end", "reason": reason, "message": None, "next_record_seq": None})
     return host
 
 
@@ -380,7 +381,7 @@ def test_situations_count_rewards_taken_and_cards_picked(tmp_path: Path) -> None
 
     assert code == lockstep_all.EXIT_FLOOR_NOT_MET
     situations = json.loads(out.read_text(encoding="utf-8"))["coverage"]["situations"]
-    assert (situations["领药水奖励"], situations["战斗奖励里选牌"], situations["跳过选牌奖励"]) == (1, 0, 0)
+    assert (situations["potion_reward_taken"], situations["card_taken_from_combat_reward"], situations["card_reward_skipped"]) == (1, 0, 0)
 
 
 def test_only_a_card_sent_to_exhaust_by_its_own_play_counts_as_played_and_exhausted(tmp_path: Path) -> None:
@@ -406,7 +407,103 @@ def test_only_a_card_sent_to_exhaust_by_its_own_play_counts_as_played_and_exhaus
     code, out = run(tmp_path, fake_host(tmp_path), [formal])
 
     assert code == lockstep_all.EXIT_FLOOR_NOT_MET
-    assert json.loads(out.read_text(encoding="utf-8"))["coverage"]["situations"]["打出会消耗的牌"] == 1
+    assert json.loads(out.read_text(encoding="utf-8"))["coverage"]["situations"]["cards_exhausted"] == 1
+
+
+def test_a_run_ended_the_same_way_on_both_sides_counts_as_finished_once(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    events = make_events([(0, "monster", "CombatRoom")])
+    events.insert(-1, {"seq": len(events) - 1, "kind": "run_ended", "run": 0, "ms": 0, "victory": True})
+    events[-1]["seq"] = len(events) - 1
+    formal = store(tmp_path / "formal-01" / "record", events, host_of(events, reason="victory"))
+
+    code, out = run(tmp_path, fake_host(tmp_path), [formal])
+
+    assert code == lockstep_all.EXIT_FLOOR_NOT_MET
+    coverage = json.loads(out.read_text(encoding="utf-8"))["coverage"]
+    assert coverage["situations"]["run_finished"] == 1
+    assert "run_finished" not in coverage["unverified"]["situations"]
+    # 通过记录里是标识，覆盖报告显示中文名。
+    report = capsys.readouterr().out
+    assert "| 打到一局结束 | 1 |" in report
+    assert "- 比对程序判断不了有没有走到、按未验证算的情形：怪物的下一招靠随机决定、选牌时取消" in report
+
+
+@pytest.mark.parametrize(
+    ("result", "removed"),
+    [
+        ({"type": "Index", "indexes": []}, 0),
+        ({"type": "Index", "indexes": [-1]}, 0),
+        ({"type": "Index", "indexes": [2]}, 1),
+        ({"type": "DeckCard", "deckCards": [{"DeckIndex": 2}]}, 1),
+        ({"type": "CombatCard", "combatCards": [{"CombatCardIndex": 7}]}, 1),
+    ],
+    ids=["cancelled", "nothing-chosen", "by-index", "deck-card", "combat-card"],
+)
+def test_a_shop_removal_counts_only_once_a_card_is_removed(tmp_path: Path, result: dict[str, Any], removed: int) -> None:
+    # 打开删牌界面后可以取消；点了这一格照样是一次商店里的决策。
+    events = make_events([(0, "shop", "MerchantRoom")])[:-1]
+    n = len(events)
+    events += [
+        {"seq": n, "kind": "merchant_purchase", "run": 0, "ms": 0, "entry": {"$type": "MerchantCardRemovalEntry"}, "cancelable": True},
+        {"seq": n + 1, "kind": "merchant_card_removal", "run": 0, "ms": 0, "gold_cost": 75, "cancelable": True},
+        {"seq": n + 2, "kind": "choice_request", "run": 0, "ms": 0, "method": "FromDeckForRemoval", "args": {}},
+        {"seq": n + 3, "kind": "choice_result", "run": 0, "ms": 0, "result": result},
+        {"seq": n + 4, "kind": "main_menu", "run": 0, "ms": 0},
+    ]
+    formal = store(tmp_path / "formal-01" / "record", events)
+
+    code, out = run(tmp_path, fake_host(tmp_path), [formal])
+
+    assert code == lockstep_all.EXIT_FLOOR_NOT_MET
+    coverage = json.loads(out.read_text(encoding="utf-8"))["coverage"]
+    assert coverage["situations"]["shop_card_removal"] == removed
+    assert coverage["decisions"]["shop"]["商店 MerchantCardRemovalEntry"] == 1
+
+
+def combat_capture(seq: int) -> dict[str, Any]:
+    return {"seq": seq, "kind": "capture", "run": 0, "location": {"act": 0, "act_floor": 2, "room": "CombatRoom"}, "net_state": {"Players": [{"turnNumber": 1, "piles": []}]}, "extra": {}, "point": {"source": "checksum"}}
+
+
+def card_play(seq: int, kind: str, action_id: int, target: int, state: str = "Finished") -> dict[str, Any]:
+    action = {"type": "PlayCardAction", "id": action_id, "player_driven": True, "state": state, "net_action": {"targetId": target}}
+    return {"seq": seq, "kind": kind, "run": 0, "in_combat": True, "action": action}
+
+
+@pytest.mark.parametrize(("second", "different_targets"), [("Finished", 1), ("Canceled", 0)])
+def test_only_card_plays_that_finished_count_as_targets_fought(second: str, different_targets: int) -> None:
+    # 第二张牌在第一张没执行完时排进队列（连点），之后执行完或被取消。
+    events = [
+        combat_capture(0),
+        card_play(1, "action_enqueued", 1, 101),
+        card_play(2, "action_enqueued", 2, 102),
+        card_play(3, "action_executed", 1, 101),
+        card_play(4, "action_executed", 2, 102, state=second),
+    ]
+    rows = dict(lockstep_all.situation_rows(lockstep_all.situations(events, set())))
+    assert rows["different_targets_in_one_combat"] == different_targets
+    assert rows["cards_played_while_previous_action_animates"] == 1
+
+
+def test_every_situation_has_a_snake_case_key_and_a_label() -> None:
+    # 对照表覆盖能判断的每一行和判断不了的每一项，不多不少；标识是英文 snake_case。
+    keys = [key for key, _ in lockstep_all.situation_rows({})] + list(lockstep_all.UNJUDGED_SITUATIONS)
+    assert keys == list(lockstep_all.SITUATION_LABELS)
+    assert all(re.fullmatch(r"[a-z]+(_[a-z]+)*", key) for key in keys)
+
+
+def test_a_record_whose_recorder_hook_failed_is_refused_before_any_replay(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    # 挂钩没装上的记录先于其他拒绝的原因（这局从存档继续）报出，宿主一次也不起，不写通过记录。
+    good = store(tmp_path / "formal-01" / "record", make_events([(0, "monster", "CombatRoom")]))
+    events = make_events([(0, "monster", "CombatRoom")], seed="BROKEN")
+    events[0]["patches"] += [{"target": "Merchant.OnTryPurchaseWrapper", "error": "找不到方法"}]
+    events[1]["from_save"] = True
+    broken = store(tmp_path / "formal-02" / "record", events)
+
+    code, out = run(tmp_path, fake_host(tmp_path), [good, broken])
+
+    assert (code, out.exists()) == (2, False)
+    assert not (tmp_path / "captures").exists()
+    assert f"拒绝比：{broken}：记录 mod 有 1 个挂钩没装上（第一个是 Merchant.OnTryPurchaseWrapper：找不到方法）" in capsys.readouterr().err
 
 
 def test_host_built_from_another_commit_is_refused_before_replaying(tmp_path: Path) -> None:

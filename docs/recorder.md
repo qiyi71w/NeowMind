@@ -71,7 +71,7 @@ pwsh -NoLogo -NoProfile -NonInteractive -File launch-recording.ps1 `
 
 ### 局头
 
-- `launch`：mod 初始化时写一次。游戏版本、commit、发布信息里的主程序集哈希、主程序集文件的 SHA-256、用户数据目录、命令行参数、档案副本里每个文件的路径和 SHA-256、每个挂钩装没装上（`patches`，`error` 为 null 表示装上了）。
+- `launch`：mod 初始化时写一次。游戏版本、commit、发布信息里的主程序集哈希、主程序集文件的 SHA-256、用户数据目录、命令行参数、档案副本里每个文件的路径和 SHA-256、每个挂钩装没装上（`patches`，`error` 为 null 表示装上了；有一个没装上，对拍比对就拒绝比这份记录）。
 - `run_setup`：新开一局（`from_save: false`）或从存档继续（`from_save: true`，带存档原文）。
 - `run_started`：一局开始。游戏身份、全部 mod 及各自的来源和状态、已加载的 mod、种子（字符串和数值）、角色、进阶、模式、修饰、玩家、平台，以及开局这一刻档案各文件的 SHA-256（与启动时的副本对照，看开局前游戏有没有改写档案）。
 
