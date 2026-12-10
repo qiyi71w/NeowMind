@@ -27,7 +27,7 @@ internal static class LockstepReplay
     {
         CharacterModel character = ModelDb.AllCharacters.FirstOrDefault(candidate => candidate.Id.ToString() == record.Character)
             ?? throw new HostFailure(ExitCode.LockstepRecord, $"对拍记录里的角色 {record.Character} 不是一个可选的角色。");
-        RunSession session = new(runtime, vocabulary, Wire.DefaultEntityLimit, Wire.DefaultCandidateLimit);
+        RunSession session = new(runtime, vocabulary, CardLevels.Build(), Wire.DefaultEntityLimit, Wire.DefaultCandidateLimit);
 
         using CaptureLog? log = capture == null ? null : new CaptureLog(capture);
         LockstepInputs inputs = new(record)

@@ -28,6 +28,7 @@ internal sealed class ContentTable
     private static readonly OpCode[] TwoByteOpCodes = new OpCode[0x100];
 
     private readonly Vocabulary _vocabulary;
+    private readonly CardLevels _cardLevels;
     private readonly SortedSet<string> _commands = new(StringComparer.Ordinal);
     private readonly SortedSet<string> _hooks = new(StringComparer.Ordinal);
     private readonly SortedSet<int> _names = [];
@@ -48,18 +49,20 @@ internal sealed class ContentTable
         }
     }
 
-    private ContentTable(Vocabulary vocabulary)
+    private ContentTable(Vocabulary vocabulary, CardLevels cardLevels)
     {
         _vocabulary = vocabulary;
+        _cardLevels = cardLevels;
     }
 
     public byte[] Bytes { get; private set; } = [];
 
     public byte[] Sha256 { get; private set; } = [];
 
-    public static ContentTable Build(Vocabulary vocabulary)
+    /// <param name="cardLevels">卡各升级级数的牌面：每张卡各级的行照它写，编码器拿牌面和它比的也是这一份。</param>
+    public static ContentTable Build(Vocabulary vocabulary, CardLevels cardLevels)
     {
-        ContentTable table = new(vocabulary);
+        ContentTable table = new(vocabulary, cardLevels);
         Dictionary<string, AbstractModel> models = new(StringComparer.Ordinal);
         foreach (AbstractModel model in ModelDb.All)
         {
@@ -103,16 +106,9 @@ internal sealed class ContentTable
                 writer.WriteBoolean("has_turn_end_in_hand_effect", card.HasTurnEndInHandEffect);
                 WriteIds(writer, "tags", card.Tags.Select(tag => _vocabulary.Enum(tag)));
                 writer.WriteStartArray("levels");
-                WriteCardLevel(writer, card);
-                if (card.MaxUpgradeLevel > 0)
+                foreach (CardModel level in _cardLevels.Of(card))
                 {
-                    CardModel upgraded = card.ToMutable();
-                    for (int level = 1; level <= card.MaxUpgradeLevel; level++)
-                    {
-                        upgraded.UpgradeInternal();
-                        upgraded.FinalizeUpgradeInternal();
-                        WriteCardLevel(writer, upgraded);
-                    }
+                    WriteCardLevel(writer, level);
                 }
                 writer.WriteEndArray();
                 WriteSignature(writer, model);

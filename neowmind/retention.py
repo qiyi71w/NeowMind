@@ -62,8 +62,8 @@ HOST_BUILDS = "host-builds"
 SUMMARIES_FILE = "summaries.jsonl"
 BATCHES_FILE = "batches.jsonl"
 # 一个文件一局（或一次启动）的目录。归档时各打成一个 zstd 压缩的 tar：往另一块盘逐个拷，每个文件约 30 ms；对局记录
-# 压缩后约为原来的 1/3.5。
-BULK_DIRECTORIES = ("records", "states", "decisions", "ledgers", "logs")
+# 压缩后约为原来的 1/3.5。crashes/ 是宿主在一局当中出错停下时留下的半截对局记录，一次启动至多一份。
+BULK_DIRECTORIES = ("records", "states", "decisions", "ledgers", "logs", "crashes")
 _BULK_TAR = re.compile(rf"(?:{'|'.join(BULK_DIRECTORIES)})(?:\.\d+)?\.tar\.zst")
 _SEGMENT = re.compile(r"segment-(\d{4})")
 

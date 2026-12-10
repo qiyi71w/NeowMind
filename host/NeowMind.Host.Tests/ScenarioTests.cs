@@ -271,6 +271,28 @@ public class ScenarioTests
         Assert.Equal(Int(facts["combat_potions_before"]) - 1, Int(facts["combat_potions_after"]));
     }
 
+    [Fact]
+    public void 普通商店里FoulPotion能扔向商人换100金币_扔一次是一步_别的房间不能用只能丢()
+    {
+        JsonObject facts = Check("shop-foul-potion");
+
+        Assert.Contains(Strings(facts["shop_labels"]), static label => label.StartsWith("use_potion POTION.FOUL_POTION", StringComparison.Ordinal));
+        Assert.StartsWith("use_potion POTION.FOUL_POTION", facts["chosen"]!.GetValue<string>(), StringComparison.Ordinal);
+        Assert.Equal(100, Int(facts["gold_change"]));
+        // 上限一步：扔完就触顶，扔出去的那瓶不在栏里了。
+        Assert.Equal(1, Int(facts["steps"]));
+        Assert.Equal("step_limit", facts["end_reason"]!.GetValue<string>());
+        Assert.DoesNotContain("POTION.FOUL_POTION", Strings(facts["potions_after"]));
+        foreach ((string room, string occasion) in (ReadOnlySpan<(string, string)>)[("neow", "EventOption"), ("rest_site", "RestSite")])
+        {
+            JsonNode elsewhere = facts["elsewhere"]![room]!;
+            Assert.Equal(occasion, elsewhere["occasion"]!.GetValue<string>());
+            string[] labels = Strings(elsewhere["labels"]);
+            Assert.DoesNotContain(labels, static label => label.StartsWith("use_potion POTION.FOUL_POTION", StringComparison.Ordinal));
+            Assert.Contains(labels, static label => label.StartsWith("discard_potion POTION.FOUL_POTION", StringComparison.Ordinal));
+        }
+    }
+
     // ---------- 动作表示的验收 ----------
 
     [Fact]
@@ -321,6 +343,20 @@ public class ScenarioTests
         // 第几个候选动作绑哪一张不随堆里的先后变：两局都选第一个，拿到的是同一张。
         Assert.Equal(Strings(firstOnTop["bound"]), Strings(secondOnTop["bound"]));
         Assert.Equal(firstOnTop["chosen"]!.GetValue<string>(), secondOnTop["chosen"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public void 第一行_弃牌堆里两张Rampage牌面伤害15和10_两个候选动作所指的记录只在伤害变化那一格不同()
+    {
+        JsonObject facts = Check("discard-rampage");
+
+        JsonArray candidates = facts["candidates"]!.AsArray();
+        Assert.Equal(2, candidates.Count);
+        Assert.All(candidates, static candidate => Assert.Equal("CARD.RAMPAGE", candidate!["card"]!.GetValue<string>()));
+        // 两张都没升级：伤害变化是牌面伤害减内容表第 0 级的 10。
+        Assert.Equal([(10, 0), (15, 5)], candidates.Select(static candidate => (Int(candidate!["damage"]), Int(candidate["damage_change"]))).Order().ToArray());
+        Assert.All(candidates, static candidate => Assert.Equal((0, 0), (Int(candidate!["block_change"]), Int(candidate["other_change"]))));
+        Assert.Equal([EntityField.FirstValue + EntityValue.CardDamageChange], Ints(facts["differing_fields"]));
     }
 
     [Fact]

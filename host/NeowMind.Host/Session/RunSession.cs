@@ -90,6 +90,8 @@ internal sealed class RunSession : IPlayerAtScreens
     private StringBuilder? _lockstep;
     private Outcome? _outcome;
     private HostFailure? _failure;
+    // 一局开了局、还没打完：这期间宿主出错停下时，这一局留一份半截对局记录。
+    private bool _playing;
     private ulong _runId;
     private int _stepLimit;
     private int _steps;
@@ -143,12 +145,12 @@ internal sealed class RunSession : IPlayerAtScreens
     /// </summary>
     internal HiddenStatePerturbation? Permutation { get; set; }
 
-    public RunSession(GameRuntime runtime, Vocabulary vocabulary, int entityLimit, int candidateLimit)
+    public RunSession(GameRuntime runtime, Vocabulary vocabulary, CardLevels cardLevels, int entityLimit, int candidateLimit)
     {
         _runtime = runtime;
         _loop = runtime.Loop;
         _vocabulary = vocabulary;
-        _encoder = new ObservationEncoder(vocabulary);
+        _encoder = new ObservationEncoder(vocabulary, cardLevels);
         _assembler = new FrameAssembler(entityLimit, candidateLimit);
         _frame = new byte[_assembler.StepBytes];
         _selector = new Selector(this);
@@ -172,6 +174,7 @@ internal sealed class RunSession : IPlayerAtScreens
     /// 只给对拍重走（lockstep）：打赢最终 Boss 之后不就此结束，照原版接着走那场战斗的终结奖励、最后那个事件，
     /// 直到游戏宣布通关才以通关结束，实机记录里玩家在这一段的输入也照记录走。之后的每一步照常计步。其余入口不给，打赢最终 Boss 就结束。
     /// </param>
+    /// <param name="expectedEndsEarly">重走的原记录是半截的（见 <see cref="RunRecord" />）。</param>
     public RunResult Play(
         RunHeader header,
         CharacterModel character,
@@ -182,11 +185,13 @@ internal sealed class RunSession : IPlayerAtScreens
         RoomStates? roomStates = null,
         Action<RunSession>? arrange = null,
         StepMeter? meter = null,
-        bool finishRun = false)
+        bool finishRun = false,
+        bool expectedEndsEarly = false)
     {
         _source = source;
         _meter = meter;
-        _record = new RunRecord(header, expectedRecord);
+        _record = new RunRecord(header, expectedRecord, expectedEndsEarly);
+        _playing = true;
         _lockstep = lockstep ? new StringBuilder() : null;
         _roomStates = roomStates;
         _outcome = null;
@@ -277,8 +282,22 @@ internal sealed class RunSession : IPlayerAtScreens
 
         Outcome outcome = _outcome!;
         _record.Outcome(outcome);
-        return new RunResult(outcome, _record.ToBytes(), _lockstep == null ? null : Encoding.ASCII.GetBytes(_lockstep.ToString()));
+        RunResult result = new(outcome, _record.ToBytes(), _lockstep == null ? null : Encoding.ASCII.GetBytes(_lockstep.ToString()));
+        _playing = false;
+        return result;
     }
+
+    /// <summary>
+    /// 宿主在一局当中出错、要停下时：这一局的半截对局记录（到停下为止写下的各行，末尾一行是退出码和错误信息）。
+    /// 不在一局当中（还没开局，或者上一局已经打完）时是 null。
+    /// </summary>
+    public byte[]? PartialRecord(ExitCode code, string message) => _playing ? _record.ToPartialBytes(code, message) : null;
+
+    /// <summary>这一局到现在走过的模拟步数。</summary>
+    public int Steps => _steps;
+
+    /// <summary>重走时：原记录的各行是不是都已核对过（半截记录重走到了记录的故障点）。</summary>
+    public bool RecordChecked => _record.ExpectedAllChecked;
 
     private void Drive()
     {

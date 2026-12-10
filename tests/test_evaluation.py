@@ -356,6 +356,11 @@ def test_a_host_crash_or_the_step_limit_in_an_evaluation_game_counts_as_a_loss(c
     assert (reading["ascension_0"]["host_crashes"], reading["ascension_0"]["step_limit_runs"]) == (0, 500)
     session = json.loads((directory / "session-0001.json").read_text())
     assert session["result"] == "completed" and 9 in sum(session["host_exit_codes"].values(), [])
+    # 出错停下的那台宿主留下那一局的半截对局记录，和这次启动的宿主日志同名（评测没有计步账本）。
+    crashes = list((directory / "crashes").iterdir())
+    assert len(crashes) == 1 and crashes[0].name.startswith("session-0001-host-")
+    assert (directory / "logs" / f"{crashes[0].stem}.log").is_file()
+    assert crashes[0].read_text().splitlines()[-1] == "failure 9 假宿主按配置退出"
 
 
 @pytest.mark.parametrize("entry", ["evaluate", "evaluate-host-not-on-path", "train"])

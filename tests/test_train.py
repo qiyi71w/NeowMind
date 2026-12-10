@@ -227,6 +227,13 @@ def test_killing_a_host_between_steps_costs_only_its_unfinished_run(tmp_path, fa
     # 崩溃的那一局没有结局，也就没有每局摘要：它是那次启动的第 3 局。
     crashed_run = books["slot-01-launch-0001.ledger"].run_id
     assert crashed_run not in {summary["seed_index"] for summary in lines(segment / "summaries.jsonl")}
+    # 崩溃的那一次启动在那一局里留下半截对局记录（到退出为止的各行和一行故障，没有结局），和这次启动的日志同名、
+    # 和账本 slot-01-launch-0001 按位置和启动次数配对；别的启动都没有。
+    assert [path.name for path in (segment / "crashes").iterdir()] == ["host-01-0001.record"]
+    assert (segment / "logs" / "host-01-0001.log").is_file()
+    partial = (segment / "crashes" / "host-01-0001.record").read_text().splitlines()
+    assert partial[0] == "neowmind-run-record 1" and partial[-1] == "failure 9 假宿主按配置退出"
+    assert not any(line.startswith("outcome") for line in partial)
 
 
 def test_killing_a_host_with_a_step_in_flight_ends_the_segment_without_a_training_state(tmp_path, fake_host):
