@@ -74,8 +74,13 @@ def host_of(events: list[dict[str, Any]], notes: list[dict[str, Any]] | None = N
     for event in events:
         if event["kind"] in lockstep.ORDERED_KINDS:
             host.append({k: v for k, v in event.items() if k not in ("run", "ms")})
-        elif event["kind"] == "choice_options":
-            host.append({"seq": event["seq"], "kind": "choice_offer", "cards": event["args"]["options"], "extra_options": event["args"]["extraOptions"]})
+        elif event["kind"] == "choice_options" and "bundles" not in event["args"]:
+            # 整包选牌时宿主不写摆出的牌：几包牌在选牌请求的参数里。
+            args = event["args"]
+            offer = {"seq": event["seq"], "kind": "choice_offer", "cards": args.get("cards", args.get("options"))}
+            if "extraOptions" in args:
+                offer["extra_options"] = args["extraOptions"]
+            host.append(offer)
     host += notes or []
     host.append({"seq": 10_000, "kind": "host_end", "reason": reason, "message": None, "next_record_seq": None})
     return host
@@ -482,6 +487,38 @@ def test_only_card_plays_that_finished_count_as_targets_fought(second: str, diff
     rows = dict(lockstep_all.situation_rows(lockstep_all.situations(events, set())))
     assert rows["different_targets_in_one_combat"] == different_targets
     assert rows["cards_played_while_previous_action_animates"] == 1
+
+
+@pytest.mark.parametrize(("play_done_first", "pending_end_turns"), [(False, 1), (True, 0)])
+def test_ending_the_turn_counts_as_pending_by_the_queue_when_it_was_pressed(play_done_first: bool, pending_end_turns: int) -> None:
+    # 按结束回合时前一张牌还没执行完就算一次；之后那张牌被取消，不追溯。
+    end_turn = {"seq": 3, "kind": "action_enqueued", "run": 0, "in_combat": True, "action": {"type": "EndPlayerTurnAction", "id": 2, "player_driven": True, "state": "WaitingForExecution"}}
+    play_finished = card_play(2, "action_executed", 1, 101, state="Finished" if play_done_first else "Canceled")
+    events = [combat_capture(0), card_play(1, "action_enqueued", 1, 101)]
+    events += [play_finished, end_turn] if play_done_first else [end_turn, {**play_finished, "seq": 4}]
+    rows = dict(lockstep_all.situation_rows(lockstep_all.situations(events, set())))
+    assert rows["end_turn_with_actions_pending"] == pending_end_turns
+
+
+def test_an_answered_bundle_pick_passes_the_whole_recomparison(tmp_path: Path) -> None:
+    # 整包选牌：几包牌在选牌请求的参数里比，宿主不写摆出的牌。
+    events = make_events([(0, "monster", "CombatRoom")])[:-1]
+    n = len(events)
+    bundles = [[{"$type": "Bash", "Id": "CARD.BASH"}], [{"$type": "Anger", "Id": "CARD.ANGER"}]]
+    events += [
+        {"seq": n, "kind": "choice_request", "run": 0, "ms": 0, "method": "FromChooseABundleScreen", "args": {"bundles": bundles}},
+        {"seq": n + 1, "kind": "choice_options", "run": 0, "ms": 0, "screen": "NChooseABundleSelectionScreen", "method": "ShowScreen", "args": {"bundles": bundles}},
+        {"seq": n + 2, "kind": "choice_result", "run": 0, "ms": 0, "result": {"type": "Index", "indexes": [0]}},
+        {"seq": n + 3, "kind": "main_menu", "run": 0, "ms": 0},
+    ]
+    host = host_of(events)
+    assert not any(e["kind"] == "choice_offer" for e in host)
+    formal = store(tmp_path / "formal-01" / "record", events, host)
+
+    code, out = run(tmp_path, fake_host(tmp_path), [formal])
+
+    assert code == lockstep_all.EXIT_FLOOR_NOT_MET
+    assert json.loads(out.read_text(encoding="utf-8"))["records"][1]["compared_points"]["choice_request"] == 1
 
 
 @pytest.mark.parametrize(("final", "different_targets"), [("Finished", 1), ("Canceled", 0)])
