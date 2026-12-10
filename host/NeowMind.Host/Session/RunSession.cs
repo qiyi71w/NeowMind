@@ -191,7 +191,8 @@ internal sealed class RunSession : IPlayerAtScreens
         _source = source;
         _meter = meter;
         _record = new RunRecord(header, expectedRecord, expectedEndsEarly);
-        _playing = true;
+        // 开局成功之前不算在一局当中：开局请求被拒（例如超出档案允许的进阶）时不写半截对局记录。
+        _playing = false;
         _lockstep = lockstep ? new StringBuilder() : null;
         _roomStates = roomStates;
         _outcome = null;
@@ -235,6 +236,7 @@ internal sealed class RunSession : IPlayerAtScreens
         try
         {
             (_run, _me) = RunStarter.Start(_loop, header.Seed, header.Ascension, character);
+            _playing = true;
             // 开局的 Neow 房间在这之前就进了；之后进出房间都从这里知道。
             _rooms.Add(_run.CurrentRoom!.RoomType);
             manager.RoomEntered += OnRoomEntered;

@@ -129,6 +129,121 @@ public class PartialRecordTests(CrashedServe crashed) : IClassFixture<CrashedSer
         Assert.StartsWith("写不了走向文件", fault.Message, StringComparison.Ordinal);
         Assert.Equal(1, session.WaitForExit());
     }
+
+    [Fact]
+    public void 开局请求被拒时不写半截记录_已开局还没有动作时出的错照样留档()
+    {
+        using (TemporaryDirectory work = new())
+        {
+            string record = Path.Combine(work.Path, "crash.record");
+            using HostSession session = HostSession.Start(work.Path, ["--crash-record", record]);
+
+            Fault fault = Assert.Throws<HostFaultException>(() => session.Play(CrashedServe.Seed, 11, CrashedServe.Ironclad, stepLimit: 100, runId: 1, static _ => 0)).Fault;
+
+            Assert.Equal(FaultCode.Protocol, fault.Code);
+            Assert.Contains("进阶 11 开不了", fault.Message, StringComparison.Ordinal);
+            Assert.Equal(7, session.WaitForExit());
+            Assert.False(File.Exists(record));
+        }
+        using (TemporaryDirectory work = new())
+        {
+            string record = Path.Combine(work.Path, "crash.record");
+            // 实体记录上限只有两条：开局之后的第一帧就装不下，这一局还没有一步。
+            using HostSession session = HostSession.Start(work.Path, ["--entity-limit", "2", "--crash-record", record]);
+
+            Fault fault = Assert.Throws<HostFaultException>(() => session.Play(CrashedServe.Seed, 0, CrashedServe.Ironclad, stepLimit: 100, runId: 1, static _ => 0)).Fault;
+
+            Assert.Equal(FaultCode.FrameCapacity, fault.Code);
+            Assert.Equal(8, session.WaitForExit());
+            string[] lines = File.ReadAllLines(record);
+            Assert.DoesNotContain(lines, static line => line.StartsWith("step ", StringComparison.Ordinal));
+            Assert.StartsWith("failure 8 第 0 步格式容量不足", lines[^1], StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
+    public void 半截记录的路径用不了时_原来的错误和退出码不变_空路径在开局前就拒绝()
+    {
+        using (TemporaryDirectory work = new())
+        {
+            // 根目录：没有上一级目录，也不能当文件写。
+            using HostSession session = HostSession.Start(work.Path, ["--entity-limit", "2", "--crash-record", "/"]);
+
+            Fault fault = Assert.Throws<HostFaultException>(() => session.Play(CrashedServe.Seed, 0, CrashedServe.Ironclad, stepLimit: 100, runId: 1, static _ => 0)).Fault;
+
+            Assert.Equal(FaultCode.FrameCapacity, fault.Code);
+            Assert.Equal(8, session.WaitForExit());
+        }
+        using (TemporaryDirectory work = new())
+        {
+            string blocker = Path.Combine(work.Path, "not-a-directory");
+            File.WriteAllText(blocker, "");
+            using HostSession session = HostSession.Start(work.Path, ["--crash-record", Path.Combine(blocker, "crash.record")]);
+
+            Fault fault = Assert.Throws<HostFaultException>(() => session.Play(CrashedServe.Seed, 0, CrashedServe.Ironclad, stepLimit: 100, runId: 1, static frame => frame.Globals[GlobalField.CandidateCount])).Fault;
+
+            Assert.Equal(FaultCode.Protocol, fault.Code);
+            Assert.DoesNotContain("半截对局记录", fault.Message, StringComparison.Ordinal);
+            Assert.Equal(7, session.WaitForExit());
+        }
+        using (TemporaryDirectory work = new())
+        {
+            HostRun run = HostRun.Execute(["serve", "--socket", Path.Combine(work.Path, "host.sock"), "--crash-record", ""]);
+
+            Assert.Equal(2, run.ExitCode);
+            Assert.Contains("--crash-record 不能是空路径", run.Error, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
+    public void 照半截记录重走_走向文件打不开时_照实际的错退出并打出记录里的那一个_不说成到了故障点()
+    {
+        using TemporaryDirectory work = new();
+
+        // 走向文件的目标是一个目录。
+        HostRun replay = HostRun.Execute(["replay", "--record", crashed.Record, "--trace-out", work.Path]);
+
+        Assert.Equal(1, replay.ExitCode);
+        Assert.Contains($"failure_differs before_start recorded_exit_code=1 recorded_message={crashed.Fault.Message}", replay.Output, StringComparison.Ordinal);
+        Assert.DoesNotContain("failure_reproduced", replay.Output, StringComparison.Ordinal);
+        Assert.Contains($"写不了 {work.Path}", replay.Error, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void 截在换行处的记录前缀_没有结局行也没有故障行_打开重走输出之前就判为不完整()
+    {
+        using TemporaryDirectory work = new();
+        // 半截记录写到一半被打断、正好截在最后一步的换行处。
+        string prefix = Path.Combine(work.Path, "cut.record");
+        File.WriteAllLines(prefix, crashed.Lines[..^1]);
+        string trace = Path.Combine(work.Path, "replay.trace");
+
+        HostRun replay = HostRun.Execute(["replay", "--record", prefix, "--trace-out", trace]);
+
+        Assert.Equal(10, replay.ExitCode);
+        Assert.Contains("对局记录不完整", replay.Error, StringComparison.Ordinal);
+        Assert.DoesNotContain("failure_", replay.Output, StringComparison.Ordinal);
+        Assert.False(File.Exists(trace));
+    }
+
+    [Fact]
+    public void 一局当中客户端断开连接时_宿主留下这一局的半截记录_以7退出()
+    {
+        using TemporaryDirectory work = new();
+        string record = Path.Combine(work.Path, "crash.record");
+        using HostSession session = HostSession.Start(work.Path, ["--crash-record", record]);
+        int decisions = 0;
+
+        // 第三次要决策时客户端不回答、关掉连接：宿主正停在一局当中等动作。
+        Assert.ThrowsAny<Exception>(() => session.Play(CrashedServe.Seed, 0, CrashedServe.Ironclad, stepLimit: 100, runId: 1, _ =>
+            ++decisions == 3 ? throw new InvalidOperationException("客户端走开了") : 0));
+        session.Disconnect();
+
+        Assert.Equal(7, session.WaitForExit());
+        string[] lines = File.ReadAllLines(record);
+        Assert.Equal(2, lines.Count(static line => line.StartsWith("step ", StringComparison.Ordinal) && line.Split(' ')[2] == "client"));
+        Assert.StartsWith("failure 7 ", lines[^1], StringComparison.Ordinal);
+    }
 }
 
 /// <summary>一次 serve：先正常打完一局，再打一局在写第一行走向时出错停下，留下半截对局记录。几条测试共用。</summary>

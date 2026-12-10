@@ -14,7 +14,7 @@
 - replay_differs：一组局编号。replay 子命令重走这几局时报不同（退出码 10）。
 
 按 crashes 或 crash_runs 在一局当中退出时（stall 除外），给了 --crash-record 就像真宿主那样先把这一局到那时为止的对局记录
-写到那里，末尾一行是 failure 和退出码 9。
+写到那里，末尾一行是 failure 和退出码 9。一局当中等动作或额度时客户端关了连接也像真宿主那样写一份，退出码 7。
 
 计步的局（开局消息里训练段编号不是 0）照真宿主的规矩把额度、在途标志和完成步序记进计步账本；不计步的局（评测局）
 不用额度，命令行上也可以不给账本。
@@ -57,13 +57,18 @@ class Crash:
     lines: list[str] | None = None
 
 
-def crash() -> None:
-    """宿主在一局当中出错退出：先写这一局的半截对局记录（给了路径时），再以退出码 9 退出。"""
+def crash(code: int = 9, message: str = "假宿主按配置退出") -> None:
+    """宿主在一局当中出错退出：先写这一局的半截对局记录（给了路径时），再以这个退出码退出。"""
     if Crash.path and Crash.lines is not None:
         path = Path(Crash.path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("".join(f"{line}\n" for line in [*Crash.lines, "failure 9 假宿主按配置退出"]))
-    os._exit(9)
+        path.write_text("".join(f"{line}\n" for line in [*Crash.lines, f"failure {code} {message}"]))
+    os._exit(code)
+
+
+def disconnected() -> None:
+    """客户端在一局当中关了连接：两局之间不算（没有正在打的局，不写记录）。"""
+    crash(7, "与客户端的连接出错：一局当中连接断了")
 
 
 def make_fake_host(directory: Path) -> Path:
@@ -181,7 +186,7 @@ class Meter:
             self.channel.send(RECEIPT, receipt(state.segment_id, state.launch_id, state.run_id, state.run_completed))
             reply = self.channel.receive()
             if reply is None:
-                sys.exit(7)
+                disconnected()
             kind, payload = reply
             assert kind == QUOTA, "等额度时收到了别的消息"
             self.grant(struct.unpack_from("<i", payload)[0])
@@ -275,7 +280,7 @@ def play(channel: Channel, meter: Meter | None, start: bytes, config: dict, dire
         channel.send(STEP, frame(steps, autos_before, ascension, decision % 3 != 2, facts))
         reply = channel.receive()
         if reply is None:
-            sys.exit(7)
+            disconnected()
         kind, payload = reply
         candidate, step, more = struct.unpack_from("<3i", payload)
         assert kind == ACTION and step == steps and 0 <= candidate < 2, "动作不合协议"

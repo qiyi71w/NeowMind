@@ -162,6 +162,9 @@ def test_training_from_scratch_stops_with_exactly_the_target_and_leaves_its_reco
     books = ledgers(segment)
     assert sum(book.completed for book in books) == target
     assert not any(book.in_flight for book in books)
+    # 正常到点收场：采样端等主控结束了全部宿主才关和它们的连接。停在一局当中等动作的宿主没读到断开，不留半截对局记录
+    # （假宿主和真宿主一样，一局当中读到断开就写一份）。
+    assert not (segment / "crashes").exists()
 
     # 学习端落在后面时采样端等过它；学完的都是满批，没攒满的那一批丢掉了，走过的步照算。
     assert record["batches_learned"] >= 2 and record["slot_waits"] >= 1 and record["slot_wait_share"] > 0

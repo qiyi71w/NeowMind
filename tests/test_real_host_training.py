@@ -141,6 +141,8 @@ def test_training_from_scratch_stops_at_the_target_after_waiting_for_the_learner
     books = ledgers(segment)
     assert len(books) == HOSTS and sum(book.completed for book in books.values()) == target
     assert not any(book.in_flight for book in books.values())
+    # 正常到点收场时宿主停在一局当中等动作：主控先结束它们，采样端才关连接，所以没有宿主读到断开、写半截对局记录。
+    assert not (segment / "crashes").exists()
 
     # 两个批位都满、采样端等着的情形出现过；学完的都是满批，没攒满的那一批丢掉，走过的步照算。
     assert record["slot_waits"] >= 1 and record["slot_wait_share"] > 0

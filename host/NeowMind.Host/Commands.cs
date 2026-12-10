@@ -159,6 +159,10 @@ internal static class Commands
         int entityLimit = arguments.OptionalInt("--entity-limit", Wire.DefaultEntityLimit);
         int candidateLimit = arguments.OptionalInt("--candidate-limit", Wire.DefaultCandidateLimit);
         arguments.RequireAllUsed();
+        if (crashRecord is "")
+        {
+            throw new HostFailure(ExitCode.Usage, "--crash-record 不能是空路径。");
+        }
 
         // 计步账本一次启动一个文件：已经在的文件不接着写。
         StepLedger? ledger;
@@ -266,7 +270,8 @@ internal static class Commands
     private static string UnexpectedMessage(Exception exception) => $"{exception.GetType().Name}: {exception.Message}";
 
     // 一局当中出错停下：这一局的半截对局记录写到 --crash-record 给的路径。不在一局当中时不写。
-    // 写不出来只在标准错误上说一句：宿主照常以原来的错误退出。
+    // 先写到旁边的 .tmp 文件，写完再改名：写到一半被杀或盘满时，给的路径上不会留下一份截断的记录（镜像和归档都不收 .tmp）。
+    // 写不出来（包括路径本身不能用）只在标准错误上说一句：宿主照常以原来的错误退出。
     private static void WriteCrashRecord(string? path, RunSession session, HostFailure failure)
     {
         if (path == null || session.PartialRecord(failure.Code, failure.Message) is not { } record)
@@ -275,10 +280,16 @@ internal static class Commands
         }
         try
         {
-            Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(path))!);
-            File.WriteAllBytes(path, record);
+            string full = Path.GetFullPath(path);
+            if (Path.GetDirectoryName(full) is { } directory)
+            {
+                Directory.CreateDirectory(directory);
+            }
+            string partial = full + ".tmp";
+            File.WriteAllBytes(partial, record);
+            File.Move(partial, full, overwrite: true);
         }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
         {
             Console.Error.WriteLine($"neowmind-host: 写不了半截对局记录 {path}：{exception.Message}");
         }
@@ -318,7 +329,18 @@ internal static class Commands
             ?? throw new HostFailure(ExitCode.ReplayMismatch, $"对局记录里的角色 {recorded.Character} 不是一个可选的角色。");
         RunSession session = new(runtime, vocabulary, CardLevels.Build(), recorded.EntityLimit, recorded.CandidateLimit);
         RunHeader header = Header(vocabulary, recorded.EntityLimit, recorded.CandidateLimit, recorded.Seed, recorded.Ascension, character, recorded.StepLimit);
-        using StreamWriter? trace = traceOut == null ? null : OpenTrace(traceOut);
+        StreamWriter? opened;
+        try
+        {
+            opened = traceOut == null ? null : OpenTrace(traceOut);
+        }
+        catch (HostFailure) when (recorded.Failure is { } expected)
+        {
+            // 半截记录：重走还没开始就停下了，不是走到了记录里的故障点。照实际的错误退出，同时打出记录里的那一个。
+            Console.WriteLine($"failure_differs before_start {expected}");
+            throw;
+        }
+        using StreamWriter? trace = opened;
         session.Trace = trace;
         if (recorded.Failure != null)
         {
