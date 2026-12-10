@@ -488,6 +488,7 @@ def test_only_card_plays_that_finished_count_as_targets_fought(second: str, diff
     assert rows["different_targets_in_one_combat"] == different_targets
     assert rows["cards_played_while_previous_action_animates"] == 1
 
+
 @pytest.mark.parametrize(("play_done_first", "pending_end_turns"), [(False, 1), (True, 0)])
 def test_ending_the_turn_counts_as_pending_by_the_queue_when_it_was_pressed(play_done_first: bool, pending_end_turns: int) -> None:
     # 按结束回合时前一张牌还没执行完就算一次；之后那张牌被取消，不追溯。
@@ -497,7 +498,6 @@ def test_ending_the_turn_counts_as_pending_by_the_queue_when_it_was_pressed(play
     events += [play_finished, end_turn] if play_done_first else [end_turn, {**play_finished, "seq": 4}]
     rows = dict(lockstep_all.situation_rows(lockstep_all.situations(events, set())))
     assert rows["end_turn_with_actions_pending"] == pending_end_turns
-
 
 
 def test_an_answered_bundle_pick_passes_the_whole_recomparison(tmp_path: Path) -> None:
