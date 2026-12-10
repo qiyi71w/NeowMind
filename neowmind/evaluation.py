@@ -39,8 +39,8 @@ DEFAULT_GROUP_SIZE = 10  # 每组局数 G 的临时值，定数试跑之后改�
 POOL_CODES = {DEVELOPMENT: 1, EXPLORATION: 2, SEALED: 3}
 
 EVALUATIONS = "evaluations"  # <输出目录>/evaluations/<评测检查点的文件名去掉 .pt>/
-# 重评（evaluate --again）把一份评测检查点原有的结果整个移到同级的 <检查点名>@<UTC 时刻>/；重评的复评先做在同级的
-# <检查点名>.again/ 里，放行了它就是新的结果目录。只有规范目录 <检查点名>/ 算这份检查点的评测结果。
+# 重评（evaluate --again）把一份评测检查点原有的结果整个移到同级的 <检查点名>@<UTC 时刻>/。常规评测的重评，复评先做在同级的
+# <检查点名>.again/ 里，放行了它就是新的结果目录；定数采样评测不复评，没有 .again/。只有规范目录 <检查点名>/ 算这份检查点的评测结果。
 HISTORY_SEPARATOR = "@"
 AGAIN_SUFFIX = ".again"
 GROUPS = "groups"
