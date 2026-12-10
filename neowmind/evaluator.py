@@ -58,7 +58,7 @@ from neowmind.network_inputs import build_static_inputs, raw_batch
 from neowmind.policy_network import PolicyNetwork, SamplingForward
 from neowmind.qualification import host_mismatch
 from neowmind.random_runs import summary_fields
-from neowmind.sampler import RESULT_CAPACITY, RESULT_ERROR, RESULT_STOPPED, host_identity
+from neowmind.sampler import RESULT_CAPACITY, RESULT_ERROR, RESULT_STOPPED, host_identity, report_finished
 
 RESULT_COMPLETED = "completed"  # 欠着的组都评完了
 RESULT_REFUSED = "evaluation_refused"  # 检查点和这次握手的内容、或者评测的设置和已评完的组对不上：没有开评
@@ -106,6 +106,7 @@ class _Running:
     started: float
     started_at: float
     forwards: int = 0
+    attention_count_max: int = 0  # 这一组前向实际最多的过注意力条数
 
 
 @dataclass
@@ -448,11 +449,12 @@ class Evaluator:
             candidate_length=hello.candidate_limit,
             rows=self.settings.group_size,
         ).to(self.device)
-        scores, values, _, dangling = self._forward(batch)
-        scores, values = scores.cpu(), values.cpu()
+        outputs = self._forward(batch)
+        scores, values, dangling = outputs.scores.cpu(), outputs.values.cpu(), outputs.dangling
         probabilities = torch.softmax(scores, dim=1)
         actions = scores.argmax(dim=1).tolist()
         running.forwards += 1
+        running.attention_count_max = max(running.attention_count_max, outputs.attention_count_max)
         self._forwards += 1
         for row, member in enumerate(running.members):
             if member.result is not None:
@@ -505,6 +507,7 @@ class Evaluator:
             "started_at": running.started_at,
             "seconds": time.monotonic() - running.started,
             "forwards": running.forwards,
+            "attention_count_max": running.attention_count_max,
             "evaluation_steps": sum(run["steps"] for run in runs),
             "runs": runs,
         }
@@ -550,10 +553,7 @@ class Evaluator:
             "settings": self._settings,
             "host": None if self._hello is None else host_identity(self._hello),
         }
-        try:
-            self._master.send(("finished", status))
-        except (OSError, AttributeError):
-            pass
+        report_finished(self._master, status)
         raise _Finished(status)
 
 

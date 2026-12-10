@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import time
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
@@ -38,6 +39,10 @@ DEFAULT_GROUP_SIZE = 10  # 每组局数 G 的临时值，定数试跑之后改�
 POOL_CODES = {DEVELOPMENT: 1, EXPLORATION: 2, SEALED: 3}
 
 EVALUATIONS = "evaluations"  # <输出目录>/evaluations/<评测检查点的文件名去掉 .pt>/
+# 重评（evaluate --again）把一份评测检查点原有的结果整个移到同级的 <检查点名>@<UTC 时刻>/。常规评测的重评，复评先做在同级的
+# <检查点名>.again/ 里，放行了它就是新的结果目录；定数采样评测不复评，没有 .again/。只有规范目录 <检查点名>/ 算这份检查点的评测结果。
+HISTORY_SEPARATOR = "@"
+AGAIN_SUFFIX = ".again"
 GROUPS = "groups"
 RECORDS = "records"  # 宿主写的对局记录：run-<局编号>.record
 STATES = "states"  # 宿主写的房间末状态摘要：run-<局编号>.states
@@ -154,8 +159,28 @@ def run_id(pool: str, ascension: int, seed_index: int) -> int:
 
 
 def results_directory(out: Path, checkpoint: str) -> Path:
-    """一份评测检查点的评测结果：<输出目录>/evaluations/<检查点的文件名去掉 .pt>/。"""
+    """一份评测检查点的评测结果（规范目录）：<输出目录>/evaluations/<检查点的文件名去掉 .pt>/。"""
     return out / EVALUATIONS / Path(checkpoint).stem
+
+
+def history_directory(results: Path) -> Path:
+    """重评时放这个评测点原有结果的历史目录：同级的 <检查点名>@<现在的 UTC 时刻>/。同一秒里已经有这个名字的（同一秒里第二次
+    重评），后面接着加 -2、-3……：每次一个新目录，按名字排仍是先后的次序。"""
+    name = f"{results.name}{HISTORY_SEPARATOR}{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}"
+    target, number = results.with_name(name), 2
+    while target.exists():
+        target, number = results.with_name(f"{name}-{number}"), number + 1
+    return target
+
+
+def again_directory(results: Path) -> Path:
+    """重评的复评先做在这里（同级的 <检查点名>.again/）：放行了才把它换成规范目录。"""
+    return results.with_name(f"{results.name}{AGAIN_SUFFIX}")
+
+
+def ascension_key(ascension: int) -> str:
+    """评测汇总和通过记录里一个进阶的键。"""
+    return f"ascension_{ascension}"
 
 
 def group_path(results: Path, group: Group) -> Path:
@@ -177,13 +202,24 @@ def recorded_group_size(results: Path) -> int | None:
     return None if path is None else json.loads(path.read_text(encoding="utf-8"))["settings"]["group_size"]
 
 
+def other_admissions(results: Path, record: str) -> list[str]:
+    """这个评测点上已评完的组里，不是由通过记录 record 放行的：放行它们的通过记录的名字（没经准入的组记作空串），排好序。
+    通过记录以钥匙命名，名字不同就是另一把钥匙。"""
+    found = {json.loads(path.read_text(encoding="utf-8")).get(ADMITTED_BY) or "" for path in (results / GROUPS).glob("*.json")}
+    return sorted(found - {record})
+
+
 def owed_groups(results: Path, kind: str, steps: int, group_size: int) -> list[Group]:
     """这份评测检查点上还欠着的组：要评、还没有结果的。已评完的组用的每组局数和这次的不一样时，组的序号换了含义：按它们
-    自己的每组局数算，都评完了就不欠；还欠着就抛 EvaluationRefused，补评要用原来的每组局数。"""
+    自己的每组局数算，都评完了就不欠；还欠着就抛 EvaluationRefused：补评要用原来的每组局数，要在这次的每组局数（另一把
+    钥匙）下重取这个点的读数用 evaluate --again。"""
     recorded = recorded_group_size(results)
     if recorded is not None and recorded != group_size:
         if any(not group_path(results, group).is_file() for group in evaluation_groups(kind, steps, recorded)):
-            raise EvaluationRefused(f"评测的设置和这个评测点上已评完的组不一样：group_size 从 {recorded!r} 变成 {group_size!r}")
+            raise EvaluationRefused(
+                f"评测的设置和这个评测点上已评完的组不一样：group_size 从 {recorded!r} 变成 {group_size!r}。补评要用原来的每组局数；"
+                "要在这次的每组局数下重取这个点的读数，用 evaluate --again"
+            )
         return []
     return [group for group in evaluation_groups(kind, steps, group_size) if not group_path(results, group).is_file()]
 
@@ -222,15 +258,20 @@ def owed_evaluations(out: Path, index: dict, group_size: int) -> list[dict]:
     return owed
 
 
+def _has_admitted_group(results: Path) -> bool:
+    """这个结果目录里有过了准入评的组（组的结果里记着放行它的通过记录）。"""
+    return any(json.loads(path.read_text(encoding="utf-8")).get(ADMITTED_BY) for path in (results / GROUPS).glob("*.json"))
+
+
 def admitted_evaluation_before(out: Path, index: dict, sequence: int) -> dict | None:
-    """这一遍里序号在 sequence 之前、最近一份过了准入评过的评测检查点的索引条目；没有时是 None。过了准入评的，它开发池
-    第一组的结果里记着放行它的通过记录。"""
+    """这一遍里序号在 sequence 之前、最近一份过了准入评过的评测检查点的索引条目；没有时是 None。过了准入评过的：结果目录里，
+    或者重评之前移走的历史目录里，有过了准入评的组，不论评完没有、评到了哪个池。复评要拿它存下的第一组比：重评还没评到
+    第一组时它存下的分数缺着，复评停下，不跳过它去和更早的比。"""
     for entry in reversed(_evaluated_automatically(index)):
         if entry["sequence"] >= sequence:
             continue
         results = results_directory(out, entry["name"])
-        # 第一组的文件名和每组局数无关，都是 g0000。
-        if any((found := read_group(results, group)) is not None and found.get(ADMITTED_BY) for group in first_groups(1)):
+        if any(_has_admitted_group(directory) for directory in (results, *results.parent.glob(f"{results.name}{HISTORY_SEPARATOR}*"))):
             return entry
     return None
 
@@ -294,13 +335,14 @@ def summarize(results: Path, kind: str, steps: int, group_size: int) -> dict:
             done = [group for group in groups if group is not None]
             every += done
             complete &= len(done) == len(groups)
-            by_ascension[str(ascension)] = {
+            by_ascension[ascension_key(ascension)] = {
                 **tally([run for group in done for run in group["runs"]]),
                 "seeds": count,
                 "groups": len(groups),
                 "groups_done": len(done),
                 "evaluation_steps": sum(group["evaluation_steps"] for group in done),
                 "seconds": wall_seconds(done),
+                "attention_count_max": max((group["attention_count_max"] for group in done), default=None),
             }
         pools[pool] = by_ascension
     summary = {
@@ -314,7 +356,7 @@ def summarize(results: Path, kind: str, steps: int, group_size: int) -> dict:
     }
     line = release_line(kind, steps)
     if line is not None:
-        reading = pools[RELEASE_POOL][str(RELEASE_ASCENSION)]
+        reading = pools[RELEASE_POOL][ascension_key(RELEASE_ASCENSION)]
         passed = None
         if reading["groups_done"] == reading["groups"]:
             passed = Fraction(reading["victories"], reading["runs"]) >= line

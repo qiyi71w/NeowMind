@@ -8,12 +8,13 @@ using MegaCrit.Sts2.Core.Debug;
 using MegaCrit.Sts2.Core.Localization;
 using MegaCrit.Sts2.Core.Logging;
 using MegaCrit.Sts2.Core.Models;
+using MegaCrit.Sts2.Core.Runs.Metrics;
 using MegaCrit.Sts2.Core.Saves;
 
 namespace NeowMind.Host.Engine;
 
 /// <summary>
-/// 对游戏和 GodotSharp 的干预。每一处都是把一个要经引擎读文件、读时钟、读命令行、取贴图或打日志的方法整个换掉，
+/// 对游戏和 GodotSharp 的干预。每一处都是把一个要经引擎读文件、读时钟、读命令行、取贴图、打日志或往外上传的方法整个换掉，
 /// 不改规则方法的内容。换在引擎方法上的都是宿主自己的真实现（查资源包或磁盘、读进程自己的时钟、
 /// 照实回答宿主的情况），收到实现不了的请求照样以错误退出；
 /// 贴图换在游戏自己的展示成员上：宿主没有贴图，那几个只供界面用的成员给 null，不去问引擎。
@@ -88,6 +89,8 @@ internal static class Interventions
             "AtlasManager.LoadAtlas：跳过（图集只有界面用；眩晕意图的悬浮提示会去加载意图图集，没加载时取到的图是 null）");
         Replace(harmony, AccessTools.Method(typeof(Godot.TranslationServer), nameof(Godot.TranslationServer.SetLocale)), nameof(Skip),
             "Godot.TranslationServer.SetLocale：跳过（换语言时通知引擎的翻译服务，只管引擎自己的界面文字）");
+        Replace(harmony, AccessTools.Method(typeof(MetricUtilities), nameof(MetricUtilities.UploadRunMetrics), [typeof(SerializableRun), typeof(bool), typeof(ulong)]), nameof(Skip),
+            "MetricUtilities.UploadRunMetrics：跳过（一局结束时把这一局的统计上传给游戏的开发者；只有对拍重走走到游戏宣布通关时调到）");
     }
 
     private static void Replace(Harmony harmony, MethodBase? original, string replacement, string description)

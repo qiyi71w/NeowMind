@@ -583,6 +583,9 @@ internal sealed class HostSession : IDisposable
         Assert.Equal(0, WaitForExit());
     }
 
+    /// <summary>关掉连接，不管宿主这时在哪里、怎样退出。</summary>
+    public void Disconnect() => _channel.Dispose();
+
     public int WaitForExit()
     {
         if (!_process.WaitForExit(TimeSpan.FromSeconds(60)))

@@ -2,7 +2,12 @@
 都相同再从第一遍里抽 20 局，各在新进程里按对局记录重走；都过了才按当前的环境钥匙原子发布通过记录。
 
     uv run python -m neowmind.qualify --host <neowmind-host> --qualification-checkpoint <资格检查点> \
-        --qualification-records <通过记录的目录> --work <工作目录> --hosts <宿主数> --group-size <G> --step-limit <单局步数上限>
+        --qualification-records <通过记录的目录> --work <工作目录> --hosts <宿主数> --group-size <G> --step-limit <单局步数上限> \
+        --entity-limit <实体记录条数上限> --candidate-limit <候选动作个数上限>
+
+钥匙里的定数照命令行算，不从检查点取：每组局数、单局步数上限和帧的两个上限给定数清单里定下的数（不给时是训练的默认值和
+宿主的默认值，不是定下的数），网络档位取资格检查点里的，设备和 fp16 默认 cuda、开（换了就是另一把钥匙）。资格检查点要是
+定数试跑写的评测检查点，别的在第一遍之前就拒绝。
 
 每一遍另起一个主控进程，由它起评测端和全部宿主，评完全部退出，下一遍再从头起：同一个进程里重跑、只抽几局都不算。
 资格生成自己不经准入，不读以前的评测结果；同一把钥匙的通过记录已经在了就停下，不覆盖。没过什么都不发布，报出第一处
@@ -20,7 +25,18 @@ import time
 from pathlib import Path
 
 from neowmind.checkpoint import KIND_EVALUATION, CheckpointError, read_checkpoint
-from neowmind.evaluation import RECORDS, RUN_TRIAL, STATES, EvaluationRefused, development_groups, group_size_problem, run_id, run_name
+from neowmind.evaluation import (
+    RECORDS,
+    RUN_FIXING,
+    RUN_TRIAL,
+    STATES,
+    EvaluationRefused,
+    checkpoint_run_kind,
+    development_groups,
+    group_size_problem,
+    run_id,
+    run_name,
+)
 from neowmind.evaluation_pools import DEVELOPMENT, PoolError, load_pools
 from neowmind.evaluator import RESULT_COMPLETED
 from neowmind.qualification import (
@@ -57,10 +73,13 @@ def pass_directory(work: Path, number: int) -> Path:
 
 
 def qualification_key(arguments: argparse.Namespace) -> dict:
-    """当前的环境钥匙。网络档位取资格检查点里的。"""
+    """当前的环境钥匙。网络档位取资格检查点里的。资格检查点要是定数试跑写的评测检查点，不是就抛 EvaluationRefused。"""
     identity = read_checkpoint(arguments.qualification_checkpoint)["identity"]
+    name = arguments.qualification_checkpoint.name
     if identity["provenance"]["kind"] != KIND_EVALUATION:
-        raise EvaluationRefused(f"资格检查点 {arguments.qualification_checkpoint.name} 不是评测检查点")
+        raise EvaluationRefused(f"资格检查点 {name} 不是评测检查点")
+    if (kind := checkpoint_run_kind(identity)) != RUN_FIXING:
+        raise EvaluationRefused(f"资格检查点 {name} 是运行类型 {kind} 写的：只收定数试跑（{RUN_FIXING}）写的评测检查点")
     return current_key(arguments, read_environment(arguments.device != "cpu"), identity["structure"]["network_size"])
 
 

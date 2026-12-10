@@ -41,6 +41,7 @@ from neowmind.evaluation import (
 )
 from neowmind.evaluation_pools import DEVELOPMENT, EXPLORATION, SEALED
 from neowmind.files import write_atomically, write_json
+from neowmind.lockstep_all import SITUATION_LABELS
 from neowmind.retention import RUN_DESCRIPTION, read_record, segment_numbers
 from neowmind.sampler import RESULT_STOPPED, RESULT_TARGET
 from neowmind.training_seeds import LOW_ASCENSION_SHARE
@@ -285,9 +286,26 @@ def _started_size(results: Path) -> int | None:
     return None
 
 
+def _directory_identity(path: Path) -> tuple[int, int] | None:
+    try:
+        status = path.stat()
+    except FileNotFoundError:
+        return None
+    return status.st_dev, status.st_ino
+
+
 def _read_point(directory: Path, run_kind: str, entry: dict) -> Point | None:
-    """评测检查点 entry 上已评完的组。一组都还没评完、也没开过评时是 None（没读过任何池）。"""
+    """评测检查点 entry 上已评完的组。一组都还没评完、也没开过评时是 None（没读过任何池）。读的时候结果目录换了一份（重评
+    evaluate --again 把它移走、换上新的）抛 ReportError：一个点的读数只出自同一份结果。"""
     results = results_directory(directory, entry["name"])
+    identity = _directory_identity(results)
+    point = _read_groups(results, run_kind, entry)
+    if _directory_identity(results) != identity:
+        raise ReportError(f"{entry['name']} 的评测结果在读的时候换了一份（重评）：等重评停下再生成报告")
+    return point
+
+
+def _read_groups(results: Path, run_kind: str, entry: dict) -> Point | None:
     size = recorded_group_size(results) or _started_size(results)
     if size is None:
         return None
@@ -810,6 +828,11 @@ def _lockstep_record(path: Path) -> dict:
     for key in ("rooms", "occasions", "situations", "unjudged"):
         if not isinstance(unverified, dict) or not isinstance(unverified.get(key), list):
             raise ValueError(f"缺 coverage.unverified.{key}")
+    for where, situations in (("coverage.situations", coverage["situations"]), ("coverage.unverified.situations", unverified["situations"]),
+                              ("coverage.unverified.unjudged", unverified["unjudged"])):
+        unknown = [situation for situation in situations if situation not in SITUATION_LABELS]
+        if unknown:
+            raise ValueError(f"{where} 里有不认识的情形 {unknown[0]}")
     return passed
 
 
@@ -824,13 +847,18 @@ def _lockstep_text(passed: dict, users: list[str]) -> str:
     def counted(counts: dict) -> str:
         return "、".join(f"{name} {count:,}" for name, count in sorted(counts.items()) if count > 0) or "无"
 
+    def situations(names: list[str]) -> list[str]:
+        return [SITUATION_LABELS[name] for name in names]
+
+    reached = "、".join(f"{SITUATION_LABELS[name]} {count:,}" for name, count in coverage["situations"].items() if count > 0) or "无"
+
     decisions = "、".join(f"{room} 的 {label} {count:,}" for room, row in sorted(coverage["decisions"].items()) for label, count in sorted(row.items()) if count > 0)
     return (
         f"宿主 commit {passed['source_commit']}（{'、'.join(users)}）：比了 {len(passed['records'])} 份记录（正式记录 {formal} 份），全部逐点通过；"
         f"硬下限{'达到' if passed['hard_floor']['met'] else '没达到'}。比到的房间：{counted(coverage['rooms'])}；比到的决策：{decisions or '无'}；"
-        f"比到的情形：{counted(coverage['situations'])}。未验证：没比到的房间 {listed(unverified['rooms'])}；"
-        f"没比到的场合 {listed(unverified['occasions'])}；没走到的情形 {listed(unverified['situations'])}；"
-        f"比对程序判断不了、按未验证算的情形 {listed(unverified['unjudged'])}"
+        f"比到的情形：{reached}。未验证：没比到的房间 {listed(unverified['rooms'])}；"
+        f"没比到的场合 {listed(unverified['occasions'])}；没走到的情形 {listed(situations(unverified['situations']))}；"
+        f"比对程序判断不了、按未验证算的情形 {listed(situations(unverified['unjudged']))}"
     )
 
 

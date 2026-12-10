@@ -9,6 +9,7 @@ docs/host-design.md。
 
 from __future__ import annotations
 
+import os
 import struct
 from dataclasses import dataclass
 from pathlib import Path
@@ -60,22 +61,26 @@ def read_ledger(path: str | Path) -> LedgerState:
 
 
 def write_ledger(path: str | Path, state: LedgerState) -> None:
-    """照宿主的布局写一份账本。只给假宿主和测试用；真宿主自己写。"""
-    Path(path).write_bytes(
-        _LEDGER.pack(
-            LEDGER_MAGIC,
-            LEDGER_VERSION,
-            int(state.in_flight),
-            state.segment_id,
-            state.launch_id,
-            state.run_id,
-            state.run_completed,
-            state.run_registered,
-            state.granted,
-            state.registered,
-            state.completed,
-        )
+    """照宿主的布局和写法写一份账本：原位覆盖开头的 64 字节，不先清空，写到一半被杀也不会留下空文件。只给假宿主和
+    测试用；真宿主自己写。"""
+    record = _LEDGER.pack(
+        LEDGER_MAGIC,
+        LEDGER_VERSION,
+        int(state.in_flight),
+        state.segment_id,
+        state.launch_id,
+        state.run_id,
+        state.run_completed,
+        state.run_registered,
+        state.granted,
+        state.registered,
+        state.completed,
     )
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT, 0o644)
+    try:
+        os.pwrite(descriptor, record, 0)
+    finally:
+        os.close(descriptor)
 
 
 class AccountingError(Exception):

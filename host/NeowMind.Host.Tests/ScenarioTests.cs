@@ -45,6 +45,42 @@ public class ScenarioTests
         Assert.True(Int(facts["last_step_seen"]) > Int(first["step"]));
     }
 
+    [Fact]
+    public void 对拍重走的打法打赢最终Boss之后接着走终结奖励和最后那个事件_到游戏宣布通关才以通关结束()
+    {
+        JsonObject facts = Check("whole-run-ending");
+
+        Assert.Equal("victory", facts["end_reason"]!.GetValue<string>());
+        Assert.Equal(2, Int(facts["act_index"]));
+        Assert.True(Bool(facts["reached_final_boss"]));
+        // 最终 Boss 的事实不在结局里，在打赢之后的下一帧里报出；之后是那场战斗的终结奖励，再是最后那个事件的对白，最后一步是它的"继续"。
+        Assert.True(Int(facts["final_boss_fact_step"]) >= 0);
+        Assert.Equal(0, Int(facts["outcome_boss_facts"]));
+        Assert.Equal(["Rewards", "EventOption"], Strings(facts["occasions_after_final_boss"]));
+        Assert.Equal("option PROCEED", facts["last_frame_chosen"]!.GetValue<string>());
+        // 游戏宣布通关时这一局在最后那个房间里，宣布之后游戏让玩家死去：结局仍是通关。
+        Assert.True(Bool(facts["ended_in_victory_room"]));
+        Assert.True(Bool(facts["player_dead"]));
+        Assert.Equal(Int(facts["last_step_seen"]) + 1, Int(facts["steps"]));
+    }
+
+    [Fact]
+    public void 对拍的核对场景给了套接字或走向目录时_在建目录和连接之前以用法错误拒绝()
+    {
+        using TemporaryDirectory work = new();
+        string trace = Path.Combine(work.Path, "trace");
+        string lockstep = Path.Combine(work.Path, "lockstep");
+        string socket = Path.Combine(work.Path, "nobody.sock");
+
+        foreach (string[] extra in (string[][])[["--trace-dir", trace], ["--socket", socket]])
+        {
+            HostRun run = HostRun.Execute(["check-scenario", "--scenario", "lockstep-shop", "--lockstep-out", lockstep, .. extra]);
+
+            Assert.True(run.ExitCode == 2, $"{extra[0]}：退出码 {run.ExitCode}\n{run.Error}");
+            Assert.Empty(Directory.EnumerateFileSystemEntries(work.Path));
+        }
+    }
+
     private static void AssertWholeRun(JsonObject facts, int bossesInLastAct)
     {
         Assert.Equal("victory", facts["end_reason"]!.GetValue<string>());
@@ -252,6 +288,28 @@ public class ScenarioTests
         Assert.Equal(Int(facts["combat_potions_before"]) - 1, Int(facts["combat_potions_after"]));
     }
 
+    [Fact]
+    public void 普通商店里FoulPotion能扔向商人换100金币_扔一次是一步_别的房间不能用只能丢()
+    {
+        JsonObject facts = Check("shop-foul-potion");
+
+        Assert.Contains(Strings(facts["shop_labels"]), static label => label.StartsWith("use_potion POTION.FOUL_POTION", StringComparison.Ordinal));
+        Assert.StartsWith("use_potion POTION.FOUL_POTION", facts["chosen"]!.GetValue<string>(), StringComparison.Ordinal);
+        Assert.Equal(100, Int(facts["gold_change"]));
+        // 上限一步：扔完就触顶，扔出去的那瓶不在栏里了。
+        Assert.Equal(1, Int(facts["steps"]));
+        Assert.Equal("step_limit", facts["end_reason"]!.GetValue<string>());
+        Assert.DoesNotContain("POTION.FOUL_POTION", Strings(facts["potions_after"]));
+        foreach ((string room, string occasion) in (ReadOnlySpan<(string, string)>)[("neow", "EventOption"), ("rest_site", "RestSite")])
+        {
+            JsonNode elsewhere = facts["elsewhere"]![room]!;
+            Assert.Equal(occasion, elsewhere["occasion"]!.GetValue<string>());
+            string[] labels = Strings(elsewhere["labels"]);
+            Assert.DoesNotContain(labels, static label => label.StartsWith("use_potion POTION.FOUL_POTION", StringComparison.Ordinal));
+            Assert.Contains(labels, static label => label.StartsWith("discard_potion POTION.FOUL_POTION", StringComparison.Ordinal));
+        }
+    }
+
     // ---------- 动作表示的验收 ----------
 
     [Fact]
@@ -302,6 +360,21 @@ public class ScenarioTests
         // 第几个候选动作绑哪一张不随堆里的先后变：两局都选第一个，拿到的是同一张。
         Assert.Equal(Strings(firstOnTop["bound"]), Strings(secondOnTop["bound"]));
         Assert.Equal(firstOnTop["chosen"]!.GetValue<string>(), secondOnTop["chosen"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public void 第一行_弃牌堆里两张Rampage牌面伤害15和10_两个候选动作所指的记录只在伤害变化那一格不同()
+    {
+        JsonObject facts = Check("discard-rampage");
+
+        JsonArray candidates = facts["candidates"]!.AsArray();
+        Assert.Equal(2, candidates.Count);
+        Assert.All(candidates, static candidate => Assert.Equal("CARD.RAMPAGE", candidate!["card"]!.GetValue<string>()));
+        // 两张都没升级：伤害变化是牌面伤害减内容表第 0 级的 10。
+        Assert.Equal([(10, 0), (15, 5)], candidates.Select(static candidate => (Int(candidate!["damage"]), Int(candidate["damage_change"]))).Order().ToArray());
+        Assert.All(candidates, static candidate => Assert.Equal((0, 0), (Int(candidate!["block_change"]), Int(candidate["other_change"]))));
+        // 协议规定的绝对下标：数值从第 5 格起，牌面伤害的变化是数值第 12 个。不用宿主的常量，宿主把伤害和格挡两列对调时这里就不过。
+        Assert.Equal([17], Ints(facts["differing_fields"]));
     }
 
     [Fact]

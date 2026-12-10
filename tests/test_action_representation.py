@@ -67,7 +67,8 @@ class Seen:
             forward.network.final_norm.register_forward_hook(lambda _module, _inputs, output: trunk.append(output)),
         ]
         try:
-            scores, _values, self.length, _dangling = forward(batch)
+            outputs = forward(batch)
+            scores, self.length = outputs.scores, outputs.attention_length
         finally:
             for hook in hooks:
                 hook.remove()

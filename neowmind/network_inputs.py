@@ -300,6 +300,8 @@ _KIND, _ID, _ZONE, _OWNER, _AUX = range(5)
 _VALUE = 5
 # 牌的公开实例状态的数值下标。
 _CARD_COST, _CARD_COSTS_X, _CARD_UPGRADE, _CARD_ENCHANT_AMOUNT, _CARD_AFFLICTION, _CARD_AFFLICTION_AMOUNT = range(6)
+# 牌面上数值变量相对内容表里同一张卡、同一升级级数的差：伤害变量、格挡变量、其余数值变量之和。
+_CARD_DAMAGE_CHANGE, _CARD_BLOCK_CHANGE, _CARD_OTHER_CHANGE = 12, 13, 14
 _COUNT = 6  # 牌堆记录和选项成员的张数
 _MAP_ROW, _MAP_CURRENT, _MAP_CHILDREN = 0, 3, 4
 MAP_COLUMNS = 7
@@ -360,6 +362,9 @@ ENTITY_NUMBERS: tuple[NumberField, ...] = (
     NumberField("升级级数", SMALL, _values(CARD_KINDS, _CARD_UPGRADE)),
     NumberField("附魔的数量", SMALL, _values(CARD_KINDS, _CARD_ENCHANT_AMOUNT)),
     NumberField("苦恼的数量", SMALL, _values(CARD_KINDS, _CARD_AFFLICTION_AMOUNT)),
+    NumberField("牌面伤害的变化", LARGE, _values(CARD_KINDS, _CARD_DAMAGE_CHANGE)),
+    NumberField("牌面格挡的变化", LARGE, _values(CARD_KINDS, _CARD_BLOCK_CHANGE)),
+    NumberField("牌面其余数值的变化", SMALL, _values(CARD_KINDS, _CARD_OTHER_CHANGE)),
     NumberField("此刻能否打出", SWITCH, _values((HAND_CARD,), 6)),
     NumberField("计入修正后的伤害", LARGE, _values((HAND_CARD,), 7)),
     NumberField("计入修正后的格挡", LARGE, _values((HAND_CARD,), 8)),

@@ -13,9 +13,11 @@ using MegaCrit.Sts2.Core.Events;
 using MegaCrit.Sts2.Core.Localization.DynamicVars;
 using MegaCrit.Sts2.Core.Map;
 using MegaCrit.Sts2.Core.Models;
+using MegaCrit.Sts2.Core.Models.Potions;
 using MegaCrit.Sts2.Core.Models.Powers;
 using MegaCrit.Sts2.Core.MonsterMoves.Intents;
 using MegaCrit.Sts2.Core.Rewards;
+using MegaCrit.Sts2.Core.Rooms;
 using MegaCrit.Sts2.Core.Runs;
 using MegaCrit.Sts2.Core.ValueProps;
 using NeowMind.Host.Game;
@@ -30,7 +32,7 @@ namespace NeowMind.Host.Observation;
 /// 不读的：抽牌堆的顺序、种子和各随机流、敌人下一招的内部编号、"?" 房间的真实类型、还没显示的奖励和遭遇。
 /// 牌堆一律按公开状态分组、按组的键排序后给出，与堆里的顺序无关。
 /// </summary>
-internal sealed class ObservationEncoder(Vocabulary vocabulary)
+internal sealed class ObservationEncoder(Vocabulary vocabulary, CardLevels cardLevels)
 {
     // 特殊选牌奖励（例如还回被偷的牌）上画着的那张牌：屏幕上显示，游戏对象上没有公开的读法。
     private static readonly AccessTools.FieldRef<SpecialCardReward, CardModel?> SpecialCard =
@@ -932,7 +934,7 @@ internal sealed class ObservationEncoder(Vocabulary vocabulary)
                 continue;
             }
             int entity = _potionIndex[potion];
-            bool usable = potion.PassesCustomUsabilityCheck && potion.Usage switch
+            bool usable = PassesCustomUsabilityCheck(potion, me) && potion.Usage switch
             {
                 PotionUsage.AnyTime => true,
                 PotionUsage.CombatOnly => combat != null,
@@ -964,6 +966,15 @@ internal sealed class ObservationEncoder(Vocabulary vocabulary)
         }
     }
 
+    /// <summary>
+    /// 药水自己的可用性检查。Foul Potion 在普通商店里问的是商店界面：货架界面没打开时，玩家能把它扔向商人（换金币）。
+    /// 宿主没有商店界面，替它作答：货架界面没打开，可以扔。别处照游戏自己的判断，FakeMerchant 事件里没有界面时它照样不能用。
+    /// </summary>
+    private static bool PassesCustomUsabilityCheck(PotionModel potion, Player me)
+    {
+        return potion.PassesCustomUsabilityCheck || (potion is FoulPotion && me.RunState.CurrentRoom is MerchantRoom { RoomType: RoomType.Shop });
+    }
+
     // 这次选择由谁触发：入口给了来源模型就用它；否则看提示语是不是某个模型自己的（表名和键的第一段指明模型）。
     private int SourceOf(SelectionRequest request)
     {
@@ -989,7 +1000,7 @@ internal sealed class ObservationEncoder(Vocabulary vocabulary)
         return vocabulary.Find($"{Vocabulary.ModelNamespace}:{category}.{request.PromptKey![..dot]}") ?? Wire.UnknownId;
     }
 
-    // 牌的公开实例状态：当前费用（含修正；X 费另有标志）、升级级数、附魔和苦恼。
+    // 牌的公开实例状态：当前费用（含修正；X 费另有标志）、升级级数、附魔和苦恼，以及牌面数值相对同一级内容表的差。
     private void SetCard(ref EntityDraft entity, CardModel card)
     {
         entity.Values[EntityValue.CardCost] = card.EnergyCost.GetWithModifiers(CostModifiers.All);
@@ -998,6 +1009,7 @@ internal sealed class ObservationEncoder(Vocabulary vocabulary)
         entity.Values[EntityValue.CardEnchantmentAmount] = card.Enchantment?.Amount ?? 0;
         entity.Values[EntityValue.CardAffliction] = vocabulary.Model(card.Affliction);
         entity.Values[EntityValue.CardAfflictionAmount] = card.Affliction?.Amount ?? 0;
+        cardLevels.WriteChanges(card, entity.Values);
     }
 
     private static void SetNoCard(ref EntityDraft entity)
@@ -1017,19 +1029,22 @@ internal sealed class ObservationEncoder(Vocabulary vocabulary)
         entity.Values[EntityValue.OptionNamedRelic] = Wire.PaddingId;
     }
 
-    // 计入修正后的伤害：让牌按游戏画牌面时的做法重算预览值，再读出来。
+    // 计入修正后的伤害：让牌按游戏画牌面时的做法重算预览值，再读出来。Osty 打的伤害是牌自己的一种伤害变量。
     private static int PreviewDamage(CardModel card, Creature? target)
     {
         card.DynamicVars.ClearPreview();
         card.UpdateDynamicVarPreview(CardPreviewMode.Normal, target, card.DynamicVars);
-        return PreviewOf(card, "Damage", "CalculatedDamage");
+        return PreviewOf(card, "Damage", "CalculatedDamage", "OstyDamage");
     }
 
-    private static int PreviewOf(CardModel card, string name, string calculatedName)
+    private static int PreviewOf(CardModel card, params ReadOnlySpan<string> names)
     {
-        if (card.DynamicVars.TryGetValue(name, out DynamicVar? value) || card.DynamicVars.TryGetValue(calculatedName, out value))
+        foreach (string name in names)
         {
-            return (int)value.PreviewValue;
+            if (card.DynamicVars.TryGetValue(name, out DynamicVar? value))
+            {
+                return (int)value.PreviewValue;
+            }
         }
         return Wire.Absent;
     }

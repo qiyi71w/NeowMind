@@ -14,14 +14,15 @@ import subprocess
 import sys
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from neowmind import retention, start_conditions
 from neowmind.checkpoint import list_checkpoints, read_checkpoint, write_checkpoint
 from neowmind.evaluation import RUN_EXPLORATION, RUN_FINAL
 from neowmind.qualification import record_digest
 from neowmind.retention import ARCHIVE_VARIABLE, BACKUP_VARIABLE, WORKING_DISKS_VARIABLE
-from neowmind.start_conditions import end_pool_seeds
 from published import FORMAL, Published, bind, commit, git
 from qualified import FAKE_LIMITS, Qualified
 
@@ -375,18 +376,39 @@ def test_a_trial_starts_as_usual_when_none_of_the_conditions_hold(published, tmp
     assert (segment["result"], segment["formal"], segment["simulation_steps"], segment["start_conditions"]) == ("target_reached", False, TARGET, None)
 
 
-# ---- 估算里另读的池 ----
+# ---- 第 7 条的估算 ----
 
 
-@pytest.mark.parametrize(
-    ("kind", "start", "target", "seeds"),
-    [
-        (RUN_EXPLORATION, 0, 430_000_000, 2_000),
-        (RUN_EXPLORATION, 0, 429_999_999, 0),
-        (RUN_FINAL, 0, 500_000_000, 4_000),
-        (RUN_FINAL, 500_000_000, 1_000_000_000, 8_000),
-        (RUN_FINAL, 750_000_000, 800_000_000, 0),
-    ],
-)
-def test_the_estimate_counts_the_extra_pools_read_at_the_evaluation_points_after_the_start(kind, start, target, seeds):
-    assert end_pool_seeds(kind, start, target) == seeds
+def final_stretch(tmp_path: Path, monkeypatch, free: int) -> str:
+    """最终那一遍从 5 亿走到 10 亿、候选动作个数上限 256，训练目录只剩 free 字节时第 7 条的结论。"""
+    monkeypatch.setattr(start_conditions, "read_published", lambda repository, commit: {"training_rate": 30_000.0})
+    monkeypatch.setattr(retention, "working_free_bytes", lambda out, storage: free)
+    launch = SimpleNamespace(
+        repository=tmp_path,
+        environment={"commit": "c" * 40},
+        fixing_list={"network_size": "192x4", "candidate_limit": 256},
+        start_steps=500_000_000,
+        target_steps=1_000_000_000,
+        run_kind=RUN_FINAL,
+        out=tmp_path,
+        storage=retention.Storage(),
+    )
+    return start_conditions.space(launch)
+
+
+def final_stretch_working_bytes() -> tuple[int, int]:
+    """这一段训练目录要的：按最大的一次评测（1,000 + 8,000 局）算的，和按两次读封存池的局数合在一起（1,000 + 16,000 局）算的。"""
+    needed = retention.estimate_run(rate=30_000.0, network_size="192x4", start_steps=500_000_000, target_steps=1_000_000_000, run_kind=RUN_FINAL, candidate_limit=256)
+    per_game = retention.EVALUATION_STEPS_PER_GAME * (retention.RECORD_BYTES_PER_STEP + retention.STATE_BYTES_PER_STEP + retention.decision_bytes_per_step(256))
+    return needed["working_bytes"], needed["working_bytes"] + 8_000 * per_game
+
+
+def test_condition_7_lets_through_a_run_whose_largest_evaluation_fits(tmp_path, monkeypatch):
+    largest, combined = final_stretch_working_bytes()
+    assert "放得下" in final_stretch(tmp_path, monkeypatch, (largest + combined) // 2)
+
+
+def test_condition_7_refuses_a_run_whose_largest_evaluation_does_not_fit(tmp_path, monkeypatch):
+    largest, _ = final_stretch_working_bytes()
+    with pytest.raises(start_conditions.Unmet, match="训练目录要"):
+        final_stretch(tmp_path, monkeypatch, largest - 1)

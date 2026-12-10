@@ -130,7 +130,7 @@ def ledgers(segment: Path) -> list:
 
 
 def booked_after_kill(segment: Path) -> int:
-    """被杀的训练段里各台宿主落了账的完成步。被杀的那一刻刚建好、还没写进内容的账本（空文件）没落过账。"""
+    """训练段里各台宿主落了账的完成步。训练段被杀或中止的那一刻刚建好、还没写进内容的账本（空文件）没落过账。"""
     return sum(read_ledger(path).completed for path in (segment / "ledgers").iterdir() if path.stat().st_size)
 
 
@@ -162,6 +162,9 @@ def test_training_from_scratch_stops_with_exactly_the_target_and_leaves_its_reco
     books = ledgers(segment)
     assert sum(book.completed for book in books) == target
     assert not any(book.in_flight for book in books)
+    # 正常到点收场：采样端等主控结束了全部宿主才关和它们的连接。停在一局当中等动作的宿主没读到断开，不留半截对局记录
+    # （假宿主和真宿主一样，一局当中读到断开就写一份）。
+    assert not (segment / "crashes").exists()
 
     # 学习端落在后面时采样端等过它；学完的都是满批，没攒满的那一批丢掉了，走过的步照算。
     assert record["batches_learned"] >= 2 and record["slot_waits"] >= 1 and record["slot_wait_share"] > 0
@@ -227,6 +230,13 @@ def test_killing_a_host_between_steps_costs_only_its_unfinished_run(tmp_path, fa
     # 崩溃的那一局没有结局，也就没有每局摘要：它是那次启动的第 3 局。
     crashed_run = books["slot-01-launch-0001.ledger"].run_id
     assert crashed_run not in {summary["seed_index"] for summary in lines(segment / "summaries.jsonl")}
+    # 崩溃的那一次启动在那一局里留下半截对局记录（到退出为止的各行和一行故障，没有结局），和这次启动的日志同名、
+    # 和账本 slot-01-launch-0001 按位置和启动次数配对；别的启动都没有。
+    assert [path.name for path in (segment / "crashes").iterdir()] == ["host-01-0001.record"]
+    assert (segment / "logs" / "host-01-0001.log").is_file()
+    partial = (segment / "crashes" / "host-01-0001.record").read_text().splitlines()
+    assert partial[0] == "neowmind-run-record 1" and partial[-1] == "failure 9 假宿主按配置退出"
+    assert not any(line.startswith("outcome") for line in partial)
 
 
 def test_killing_a_host_with_a_step_in_flight_ends_the_segment_without_a_training_state(tmp_path, fake_host):
@@ -391,7 +401,7 @@ def test_after_a_step_that_could_not_be_settled_training_goes_back_to_the_last_c
     # 中断记在检查点之外。作废的步取收场记录和各台宿主账本里大的那个：中止时别的宿主可能已经落账、还没回报。
     (entry,) = lines(out / "interruptions.jsonl")
     assert (entry["segment"], entry["result"], entry["resumed_from"]) == (1, "ambiguous_step", path.name)
-    booked = sum(book.completed for book in ledgers(out / "segment-0001"))
+    booked = booked_after_kill(out / "segment-0001")
     assert entry["lost_simulation_steps"] == max(broken["simulation_steps"], booked) - state["simulation_steps"] and entry["lost_seconds"] >= 0
 
 
@@ -452,6 +462,13 @@ def test_a_trial_forked_from_a_checkpoint_gets_a_new_stream_and_its_own_director
     # 分出的运行不能在下一段变成正式训练：正式训练的每一遍都从零起。
     done = run(fake_host, out, 4_000, "--run-kind", "exploration", stream="fork-stream")
     assert done.returncode == 1 and "分出" in done.stderr and not (out / "segment-0002").exists()
+    # 换一台运行时接着训（Colab 控制端放回训练目录再起同一条命令）：原样带着 --fork-from 拒绝，不起新训练段；不带才从
+    # 自己的检查点接着训。
+    again = run(fake_host, out, 4_000, "--fork-from", str(source), stream="fork-stream")
+    assert again.returncode == 1 and "--fork-from" in again.stderr and not (out / "segment-0002").exists()
+    plain = run(fake_host, out, 4_000, stream="fork-stream")
+    assert plain.returncode == 0, plain.stderr
+    assert record(out, 2)["simulation_steps"] == 4_000 and not record(out, 2)["started_from"]["fork"]
 
 
 @pytest.mark.parametrize(
@@ -648,7 +665,7 @@ def test_lost_steps_count_steps_a_host_had_booked_but_not_reported_when_the_segm
     crash = {"slot": 2, "launch": 1, "step": 400, "phase": "in_flight"}
     assert run(fake_host, out, 10**9, crashes=[stall, crash]).returncode == 3
     broken = record(out)
-    booked = sum(book.completed for book in ledgers(out / "segment-0001"))
+    booked = booked_after_kill(out / "segment-0001")
     assert booked > broken["simulation_steps"] and not checkpoints(out)
 
     done = run(fake_host, out, 600)
