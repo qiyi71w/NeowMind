@@ -22,6 +22,7 @@ from neowmind import evaluation
 from neowmind.evaluation import RUN_EXPLORATION, RUN_FINAL
 from neowmind.retention import (
     ARCHIVE_MARGIN_BYTES,
+    PULLED_PACKS,
     STAGING_VARIABLE,
     RetentionError,
     Storage,
@@ -220,6 +221,54 @@ def test_switching_to_an_empty_archive_disk_is_refused_with_the_missing_packs_un
 
 def test_the_staging_mark_is_read_from_the_environment():
     assert Storage.from_environment({STAGING_VARIABLE: "1"}).staging and not Storage.from_environment({}).staging
+
+
+def run_with_records(out: Path, staging: Path, pulled: bytes) -> Path:
+    """一遍训练第 1 段的对局记录还没打包；暂存区里这一遍的目录下写着已经拉走的包名 pulled（原样）。返回那个目录。"""
+    finished_run(out)
+    (out / "segment-0001" / "records").mkdir()
+    (out / "segment-0001" / "records" / "run-1.record").write_bytes(b"record")
+    destination = staging / "runs" / "s"
+    destination.mkdir(parents=True)
+    (destination / PULLED_PACKS).write_bytes(pulled)
+    return destination
+
+
+def test_pack_names_already_pulled_from_the_staging_area_are_not_used_again(tmp_path):
+    out = tmp_path / "out"
+    # 索引不知道这个路径打过包（训练目录是打包之前的样子放回来的），拉走过的名字中间空着第 2 号。
+    pulled = ["segment-0001/records.tar.zst", "segment-0001/records.3.tar.zst", "segment-0001/ledgers.tar.zst"]
+    destination = run_with_records(out, tmp_path / "staging", json.dumps(pulled).encode())
+
+    assert archive_run(out, Storage(archive=tmp_path / "staging", staging=True))["archived"]
+
+    assert sorted(path.name for path in (destination / "segment-0001").glob("*.tar.zst")) == ["records.4.tar.zst"]
+    with tarfile.open(destination / "segment-0001" / "records.4.tar.zst") as pack:
+        assert pack.getnames() == ["records/run-1.record"]
+    state = read_state(out)
+    assert state["packed"]["segment-0001/records"]["tars"] == ["segment-0001/records.4.tar.zst"]
+    assert sorted(state["pack_names"]["segment-0001/records"]) == ["segment-0001/records.3.tar.zst", "segment-0001/records.4.tar.zst", "segment-0001/records.tar.zst"]
+
+
+@pytest.mark.parametrize("pulled", [b'["segment-0001/records.tar.zst"', b'{"packs": []}', b"[1]", b'["\xff"]'], ids=["cut", "object", "not-names", "not-utf8"])
+def test_an_unreadable_list_of_pulled_pack_names_refuses_the_archive(tmp_path, pulled):
+    out = tmp_path / "out"
+    destination = run_with_records(out, tmp_path / "staging", pulled)
+
+    with pytest.raises(RetentionError, match=PULLED_PACKS):
+        archive_run(out, Storage(archive=tmp_path / "staging", staging=True))
+
+    assert not list(destination.rglob("*.tar.zst")) and (out / "segment-0001" / "records" / "run-1.record").is_file()
+
+
+def test_an_archive_that_is_not_a_staging_area_does_not_read_pulled_pack_names(tmp_path):
+    out = tmp_path / "out"
+    destination = run_with_records(out, tmp_path / "archive", b"not a list")
+
+    assert archive_run(out, Storage(archive=tmp_path / "archive"))["archived"]
+
+    assert read_state(out)["packed"]["segment-0001/records"]["tars"] == ["segment-0001/records.tar.zst"]
+    assert (destination / "segment-0001" / "records.tar.zst").is_file()
 
 
 def test_a_pack_an_older_version_recorded_as_a_copied_file_is_not_deleted_from_the_archive_after_again(tmp_path):

@@ -87,6 +87,10 @@ LOCKSTEP_VARIABLE = "NEOWMIND_LOCKSTEP_DIR"
 WORKING_DISKS_VARIABLE = "NEOWMIND_WORKING_DISKS"
 # 设成 1：存档的目录是暂存区，包会被别处拉走（Colab 运行时上），归档不核对归档索引列着的包都在这个目录里。
 STAGING_VARIABLE = "NEOWMIND_ARCHIVE_STAGING"
+# 暂存区里这一遍目录（runs/<流名>/）根下的保留文件：已经拉走的包名（目录内的相对路径，JSON 列表），控制端换会话放回
+# 训练目录时写下。放回的训练目录可能是这些包打出来之前的样子，归档打新包时不再用这些名字，不会顶掉别处已经存着的同名包。
+# 名字和 tools/colab_control.py 的 PULLED_PACKS 一样（控制端不引用 neowmind）；它不被拉走，训练目录里也没有同名的文件。
+PULLED_PACKS = "pulled-packs.json"
 DRIVE_RECEIPT_VARIABLE = "NEOWMIND_DRIVE_RECEIPT"
 
 
@@ -107,7 +111,8 @@ class Storage:
     robocopy 写，由 Google Drive 桌面版同步上去，WSL 里不存任何凭据；也可以是 WSL 里挂上的路径。
     lockstep：对拍记录和比对结果的目录。
     working_disks：另外几处限制训练目录可用空间的盘，例如 WSL 的虚拟磁盘文件所在的那个 Windows 盘。
-    staging：archive 是暂存区（Colab 运行时上的存档目录），里面的包会被拉走：归档不核对索引列着的包都在那里。
+    staging：archive 是暂存区（Colab 运行时上的存档目录），里面的包会被拉走：归档不核对索引列着的包都在那里，已经拉走的
+    包名（见 PULLED_PACKS）不再用来打新包。
     drive_receipt：Colab 运行时上服务器写的凭证（见 DriveReceipt）。设了它，Drive 上那一份就是服务器从 archive 拉走、
     转存的完整存档，训练程序这里不放备份；和 backup 只能设一个。
     """
@@ -263,9 +268,9 @@ def annotate(out: Path, *, purpose: str | None = None, void: str | None = None, 
 # ---- 归档的状态 ----
 # checkpoints：检查点的索引。copied：拷进存档的单个文件和拷时的大小、修改时刻。packed：训练目录里每个要打包的目录（按路径）
 # 现在这份内容打进的包：tars 是这份内容分几次打的全部包，tar 是最新的一个。pack_names：每个路径用过的包名，打新包按它
-# 接着编号，不覆盖已有的包（评测结果改了名之后，同一个路径下又有新的一份内容）。stale：改了名的评测结果在存档里留下、
-# 下次归档要删的单个文件。removed：从存档里删掉、之后没再拷过的单个文件，往外置硬盘拷时在那边也删掉。backup_tail：
-# Google Drive 上末尾的那一份检查点。
+# 接着编号，不覆盖已有的包（评测结果改了名之后，同一个路径下又有新的一份内容；暂存区里已经拉走、索引却不知道的包名
+# 也记在这里）。stale：改了名的评测结果在存档里留下、下次归档要删的单个文件。removed：从存档里删掉、之后没再拷过的
+# 单个文件，往外置硬盘拷时在那边也删掉。backup_tail：Google Drive 上末尾的那一份检查点。
 
 
 def read_state(out: Path) -> dict:
@@ -1022,16 +1027,52 @@ def _plan(out: Path, destination: Path, state: dict) -> tuple[list[str], list[tu
     return sorted(files), bulks, sorted(carried)
 
 
-def _pack(out: Path, relative: str, members: list[Path], size: int, listing: str, destination: Path, state: dict) -> None:
+def _pack_sequence(relative: str, name: str) -> int | None:
+    """name 是 relative 这个路径的包名时的序号：<路径>.tar.zst 是 1，<路径>.<n>.tar.zst 是 n；别的名字是 None。"""
+    stem = name.removesuffix(".tar.zst")
+    if stem == name:
+        return None
+    if stem == relative:
+        return 1
+    path, _, number = stem.rpartition(".")
+    return int(number) if path == relative and number.isascii() and number.isdigit() else None
+
+
+def _pulled_packs(destination: Path) -> dict[str, list[str]]:
+    """暂存区里已经拉走的包名（见 PULLED_PACKS），按它可能属于的路径分开；没有这个文件就是一个都没有。读不了、不是包名的
+    列表时抛 RetentionError：当成没有，就可能用拉走过的名字打新包。"""
+    path = destination / PULLED_PACKS
+    try:
+        names = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as error:
+        raise RetentionError(f"暂存区里已经拉走的包名 {path} 读不了：{error}") from error
+    if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
+        raise RetentionError(f"暂存区里已经拉走的包名 {path} 不是一列包名")
+    by_path: dict[str, list[str]] = {}
+    for name in names:
+        stem = name.removesuffix(".tar.zst")
+        # <路径>.<n>.tar.zst 也可能是名字带 .<n> 的路径的第一个包：两个路径下都算。
+        for candidate in {stem, stem.rpartition(".")[0]}:
+            if candidate and _pack_sequence(candidate, name) is not None:
+                by_path.setdefault(candidate, []).append(name)
+    return by_path
+
+
+def _pack(out: Path, relative: str, members: list[Path], size: int, listing: str, destination: Path, state: dict, pulled: list[str]) -> None:
     """把训练目录里的一个目录打成一个 zstd 压缩的 tar，写到另一块盘上，读回来核对。目录里又多了东西、或者包不在了时
-    另打一个；这个路径打过包就带序号，序号按这个路径用过的包名接着编，不覆盖已有的包。评测结果下的目录另记每个包里的文件名
-    和打包时刻（members）：同一组重评时每局文件的名字不变，Colab 控制端换会话时按打包时刻分清包里的是哪一次评测的，逐组核对
-    评完的组的每局文件都进了存档。"""
+    另打一个；这个路径打过包就带序号，序号接在这个路径用过的包名里最大的序号之后（中间可以空号），不覆盖已有的包。
+    pulled 是暂存区里这个路径已经拉走的包名：索引不知道的记进 pack_names，也不再用。评测结果下的目录另记每个包里的
+    文件名和打包时刻（members）：同一组重评时每局文件的名字不变，Colab 控制端换会话时按打包时刻分清包里的是哪一次评测
+    的，逐组核对评完的组的每局文件都进了存档。"""
     packed_at = time.time()
     packed = state["packed"].get(relative)
     tars = packed["tars"] if packed else []
     used = state["pack_names"].setdefault(relative, list(tars))
-    name = f"{relative}.tar.zst" if not used else f"{relative}.{len(used) + 1}.tar.zst"
+    used.extend(sorted(name for name in set(pulled) if name not in used))
+    last = max((sequence for sequence in (_pack_sequence(relative, name) for name in used) if sequence is not None), default=0)
+    name = f"{relative}.tar.zst" if not last else f"{relative}.{last + 1}.tar.zst"
     target = destination / name
     target.parent.mkdir(parents=True, exist_ok=True)
     partial = target.with_name(target.name + PARTIAL_SUFFIX)
@@ -1309,7 +1350,10 @@ def archive_run(out: Path, storage: Storage) -> dict:
         raise RetentionError(f"存档的目录 {destination} 和训练目录 {out} 是同一处或者套在一起")
     _claim(destination, first)
     files, bulks, carried = _plan(out, destination, state)
-    if not storage.staging:
+    if storage.staging:
+        pulled = _pulled_packs(destination)
+    else:
+        pulled = {}
         _account_for_packs(out, destination, state, bulks, carried)
     needed = sum((out / relative).stat().st_size for relative in [*files, *carried]) + sum(size for _, _, size, _ in bulks)
     available = free_bytes([destination]) - ARCHIVE_MARGIN_BYTES
@@ -1325,7 +1369,7 @@ def archive_run(out: Path, storage: Storage) -> dict:
     for relative in carried:
         _copy_file(out / relative, destination / relative, verify=True)
     for relative, members, size, listing in bulks:
-        _pack(out, relative, members, size, listing, destination, state)
+        _pack(out, relative, members, size, listing, destination, state, pulled.get(relative, []))
     for relative in sorted(stale - set(files)):
         (destination / relative).unlink(missing_ok=True)
     state["removed"] = sorted((set(state["removed"]) | stale) - set(files))

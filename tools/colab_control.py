@@ -48,6 +48,9 @@ MIRROR_EXCLUDES = (*(f"{name}/" for name in UNMIRRORED), "*.tmp", "*.partial")
 # 从运行时拉东西时只收普通文件和目录：运行时上的文件别人也动得了，链接和特殊文件不进服务器。
 PULL_OPTIONS = ("--no-links", "--no-D")
 HOST_BUILDS = "host-builds"
+# 运行时上这一遍存档目录根下的保留文件，照 neowmind/retention.py 的 PULLED_PACKS（控制端只用标准库，不引用 neowmind）：
+# 换会话放回训练目录时写下这一遍已经拉到服务器的包名（JSON 列表），归档不再用这些名字打新包。它不拉回服务器、不上 Drive。
+PULLED_PACKS = "pulled-packs.json"
 # 连续丢掉这么多个会话、拉到的最新检查点一直没往前走时停下等作者。
 LOSS_LIMIT = 3
 # 评测结果的布局和评测端写每局文件的规则，照 neowmind/evaluation.py、neowmind/evaluator.py（控制端只用标准库，不引用
@@ -1570,10 +1573,16 @@ class Controller:
         """把服务器上的训练目录镜像放回运行时，同一条训练命令就从最新的一份检查点接着训。放回之前先逐组核对评测结果（见
         _drop_groups_without_records）。上一台在拉存档之前没了时，镜像那次删掉、改掉的旧文件先放回去，再放镜像（同名的
         以镜像为准）：留存会把它们重新归档。宿主构建的包放回运行时的存档目录：训练目录里一直留着宿主构建，包在存档里时
-        归档不会重打一份。"""
+        归档不会重打一份。上传账本里拉到过的包名都写进存档目录的 PULLED_PACKS：镜像可能是那些包打出来之前拉的，归档
+        另起包名，不会以同名的包顶掉服务器上和 Drive 上的那一份。"""
         config = self.config
         self._drop_groups_without_records()
         connection.run(f"mkdir -p {shlex.quote(config.remote_out)} {shlex.quote(config.remote_archive)}")
+        with self.transfers_lock:
+            transfers = self._transfers()
+        packs = sorted({relative for table in ("pulled", "uploaded") for relative in transfers[table] if relative.endswith(".tar.zst")})
+        target, partial = shlex.quote(f"{config.remote_archive}/{PULLED_PACKS}"), shlex.quote(f"{config.remote_archive}/{PULLED_PACKS}.tmp")
+        connection.run(f"cat > {partial} && mv {partial} {target}", input=json.dumps(packs, ensure_ascii=False))
         if config.dropped.is_dir() and any(config.dropped.iterdir()):
             connection.rsync(f"{config.dropped}/", connection.remote(f"{config.remote_out}/"))
         if any(config.mirror.iterdir()):
@@ -1749,7 +1758,8 @@ class Controller:
                     signature = None
                 if signature is None or not safe_relative(relative):
                     skipped.append(relative)
-                elif uploaded.get(relative) != signature and transfers["pulled"].get(relative) != signature:
+                # 已经拉走的包名是服务器写给运行时上的归档的，不拉回来。
+                elif relative != PULLED_PACKS and uploaded.get(relative) != signature and transfers["pulled"].get(relative) != signature:
                     wanted[relative] = signature
             # 正在拉的文件传 Drive 的线程先不碰：拉完之前，服务器上那一份可能还是旧的。
             self.pulling |= set(wanted)
