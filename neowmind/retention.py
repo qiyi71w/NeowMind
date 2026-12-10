@@ -864,11 +864,13 @@ def _bulk(relative: PurePosixPath) -> bool:
     return relative.name in BULK_DIRECTORIES
 
 
-def _plan(out: Path, destination: Path, state: dict) -> tuple[list[str], list[tuple[str, list[Path], int, str]]]:
-    """这次要拷的：单个的文件（新的或改过的），要打包的目录（新的、里面变了的、包不在另一块盘上了的）。训练目录是从存档
-    放回来的时候，里面有存档自己的包：它们按归档索引已经在存档里，不当作单个文件再拷。"""
+def _plan(out: Path, destination: Path, state: dict) -> tuple[list[str], list[tuple[str, list[Path], int, str]], list[str]]:
+    """这次要拷的：单个的文件（新的或改过的），要打包的目录（新的、里面变了的、包不在另一块盘上了的），以及训练目录里
+    另一块盘上还没有的存档自己的包。训练目录是从存档放回来的时候，里面有存档自己的包：它们按归档索引是存档的包，不当作
+    单个文件拷、不记进 copied；归档到一块没有它们的盘（例如换了新盘）时照原名拷过去，索引列着的包都在那块盘上。"""
     packs = {name for names in state["pack_names"].values() for name in names} | {tar for entry in state["packed"].values() for tar in entry["tars"]}
     files: list[str] = []
+    carried: list[str] = []
     bulks: list[tuple[str, list[Path], int, str]] = []
     for directory, names, filenames in os.walk(out):
         here = PurePosixPath(Path(directory).relative_to(out).as_posix())
@@ -883,12 +885,16 @@ def _plan(out: Path, destination: Path, state: dict) -> tuple[list[str], list[tu
                     bulks.append((str(relative), members, size, listing))
         for name in filenames:
             relative = str(here / name)
-            if name.endswith(PARTIAL_SUFFIX) or relative == ARCHIVE_STATE or relative in packs:
+            if name.endswith(PARTIAL_SUFFIX) or relative == ARCHIVE_STATE:
+                continue
+            if relative in packs:
+                if not (destination / relative).is_file():
+                    carried.append(relative)
                 continue
             status = (out / relative).stat()
             if state["copied"].get(relative) != [status.st_size, status.st_mtime_ns] or not (destination / relative).exists():
                 files.append(relative)
-    return sorted(files), bulks
+    return sorted(files), bulks, sorted(carried)
 
 
 def _pack(out: Path, relative: str, members: list[Path], size: int, listing: str, destination: Path, state: dict) -> None:
@@ -1167,8 +1173,8 @@ def archive_run(out: Path, storage: Storage) -> dict:
     if _overlaps(destination, out):
         raise RetentionError(f"存档的目录 {destination} 和训练目录 {out} 是同一处或者套在一起")
     _claim(destination, first)
-    files, bulks = _plan(out, destination, state)
-    needed = sum((out / relative).stat().st_size for relative in files) + sum(size for _, _, size, _ in bulks)
+    files, bulks, carried = _plan(out, destination, state)
+    needed = sum((out / relative).stat().st_size for relative in [*files, *carried]) + sum(size for _, _, size, _ in bulks)
     available = free_bytes([destination]) - ARCHIVE_MARGIN_BYTES
     if needed > available:
         raise RetentionError(f"另一块盘放不下：这次要拷 {needed / 2**30:.2f} GiB，只剩 {max(0, available) / 2**30:.2f} GiB（另留 1 GiB）")
@@ -1181,10 +1187,12 @@ def archive_run(out: Path, storage: Storage) -> dict:
         _copy_file(out / relative, destination / relative, verify=True)
         status = (out / relative).stat()
         state["copied"][relative] = [status.st_size, status.st_mtime_ns]
+    for relative in carried:
+        _copy_file(out / relative, destination / relative, verify=True)
     for relative, members, size, listing in bulks:
         _pack(out, relative, members, size, listing, destination, state)
     _roll_resume_checkpoints(out, destination, state)
-    written = {(destination / relative).parent for relative in files} | {(destination / relative).parent for relative, *_ in bulks}
+    written = {(destination / relative).parent for relative in [*files, *carried]} | {(destination / relative).parent for relative, *_ in bulks}
     _sync_directories(written | {destination})
     report["archived"] = True
     write_state(out, state)

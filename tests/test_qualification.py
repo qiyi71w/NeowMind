@@ -657,6 +657,23 @@ def test_packs_of_a_run_restored_from_the_archive_stay_findable_after_again(qual
         assert referred.is_file() and digest(referred) == before[name]
 
 
+def test_a_run_restored_from_the_archive_and_archived_to_a_new_disk_has_every_indexed_pack_there(qualified, copied, tmp_path):
+    # 训练目录从完整存档放回来（外置硬盘上的那一份），归档到一块新的空盘。
+    store, external = Storage(archive=tmp_path / "disk"), tmp_path / "external"
+    store.archive.mkdir()
+    assert archive_run(copied, store)["archived"]
+    copy_to_external(store, str(external))
+    restored, fresh = external / RUN, Storage(archive=tmp_path / "new")
+    fresh.archive.mkdir()
+    assert archive_run(restored, fresh)["archived"]
+
+    # 索引列着的包都在新盘上，内容和原来的一样；它们不当作单个文件登记。
+    destination, state = fresh.archive / RUN, read_state(fresh.archive / RUN)
+    tars = {tar for entry in state["packed"].values() for tar in entry["tars"]}
+    assert tars and all(digest(destination / tar) == digest(store.archive / RUN / tar) for tar in tars)
+    assert not tars & state["copied"].keys()
+
+
 def test_a_report_read_across_an_again_gives_no_mixed_reading(qualified, copied, short_run_records, monkeypatch):
     read = report.read_group
     switched = False
