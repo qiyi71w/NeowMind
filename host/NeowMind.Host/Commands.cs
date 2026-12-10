@@ -342,7 +342,8 @@ internal static class Commands
 
     /// <summary>
     /// 按半截对局记录重走：逐步重走、逐行核对，最后一步之后照常结算，直到宿主要下一个决策或者这一局结束。三种结果各打一行：
-    /// 出了错、退出码和错误信息都与记录末尾那一行相同是重现，以 0 退出；出了别的错照这个错退出，同时打出记录里的那一个；
+    /// 记录的各行都核对过之后出了错、退出码和错误信息都与记录末尾那一行相同是重现，以 0 退出；出了别的错照这个错退出，
+    /// 同时打出记录里的那一个——同一个错在记录的各行核对完之前就出现也算别的错，以重走不一致（10）退出；
     /// 没出错（走到要下一个决策，或者这一局正常结束了）是没重现，以 13 退出。
     /// </summary>
     private static int ReplayPartial(RunSession session, RunHeader header, CharacterModel character, RecordedRun recorded)
@@ -361,14 +362,17 @@ internal static class Commands
             Console.WriteLine($"failure_not_reproduced steps={recorded.Choices.Count} stopped_at=next_decision {expected}");
             return (int)ExitCode.FailureNotReproduced;
         }
-        catch (HostFailure failure) when (Reproduces(expected, failure.Code, failure.Message))
+        catch (Exception exception) when (Reproduces(expected, exception))
         {
-            Console.WriteLine($"failure_reproduced steps={recorded.Choices.Count} exit_code={(int)failure.Code} message={RunRecord.EscapeMessage(failure.Message)}");
-            return 0;
-        }
-        catch (Exception exception) when (exception is not HostFailure && Reproduces(expected, ExitCode.Unexpected, UnexpectedMessage(exception)))
-        {
-            Console.WriteLine($"failure_reproduced steps={recorded.Choices.Count} exit_code={(int)ExitCode.Unexpected} message={RunRecord.EscapeMessage(UnexpectedMessage(exception))}");
+            (ExitCode code, string message) = Failure(exception);
+            if (!session.RecordChecked)
+            {
+                Console.WriteLine($"failure_differs early steps={session.Steps} recorded_steps={recorded.Choices.Count} {expected}");
+                throw new HostFailure(
+                    ExitCode.ReplayMismatch,
+                    $"重走走了 {session.Steps} 步就出了与记录末尾相同的错（退出码 {(int)code}），原记录有 {recorded.Choices.Count} 步，还没核对完：{message}");
+            }
+            Console.WriteLine($"failure_reproduced steps={recorded.Choices.Count} exit_code={(int)code} message={RunRecord.EscapeMessage(message)}");
             return 0;
         }
         catch
@@ -378,8 +382,15 @@ internal static class Commands
         }
     }
 
-    private static bool Reproduces(RecordedFailure expected, ExitCode code, string message)
+    // 重走里出的错按半截记录的写法算出的退出码和错误信息（没归类的错误与 serve 写记录时同一句）。
+    private static (ExitCode Code, string Message) Failure(Exception exception)
     {
+        return exception is HostFailure failure ? (failure.Code, failure.Message) : (ExitCode.Unexpected, UnexpectedMessage(exception));
+    }
+
+    private static bool Reproduces(RecordedFailure expected, Exception exception)
+    {
+        (ExitCode code, string message) = Failure(exception);
         return expected.ExitCode == (int)code && string.Equals(expected.Message, RunRecord.EscapeMessage(message), StringComparison.Ordinal);
     }
 

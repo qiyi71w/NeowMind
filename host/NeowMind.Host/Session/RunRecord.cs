@@ -99,6 +99,9 @@ internal sealed class RunRecord
 
     private static int Flag(bool value) => value ? 1 : 0;
 
+    /// <summary>重走时：原记录的各行是不是都已写下、核对过了。</summary>
+    public bool ExpectedAllChecked => _expected != null && _lines >= _expected.Length;
+
     public byte[] ToBytes()
     {
         // 原记录还有没核对到的行：重走提前结束了。多出来的行在写下时已经报过（半截的原记录除外）。

@@ -280,6 +280,12 @@ internal sealed class RunSession : IPlayerAtScreens
     /// </summary>
     public byte[]? PartialRecord(ExitCode code, string message) => _playing ? _record.ToPartialBytes(code, message) : null;
 
+    /// <summary>这一局到现在走过的模拟步数。</summary>
+    public int Steps => _steps;
+
+    /// <summary>重走时：原记录的各行是不是都已核对过（半截记录重走到了记录的故障点）。</summary>
+    public bool RecordChecked => _record.ExpectedAllChecked;
+
     private void Drive()
     {
         while (true)

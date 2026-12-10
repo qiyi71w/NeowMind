@@ -772,8 +772,8 @@ failure <退出码> <错误信息>
 
 `replay --record <半截记录>` 照记录逐步重走、逐行核对，最后一步之后照常结算，直到宿主要下一个决策（问客户端、自己走或小游戏里点一格）或者这一局结束为止。结果三种，各打一行：
 
-- **重现**：出了错，退出码和错误信息都与记录末尾那一行相同。打印 `failure_reproduced steps=<记录里的步数> exit_code=<退出码> message=<错误信息>`，以 0 退出。
-- **别的错**：出了错，但退出码或错误信息不同（包括某一步的行与记录不同）。打印 `failure_differs recorded_exit_code=<…> recorded_message=<…>`，然后照这个错退出（标准错误上是它的说明）。
+- **重现**：记录里的各行都核对过（重走走到了记录的故障点）之后出了错，退出码和错误信息都与记录末尾那一行相同。打印 `failure_reproduced steps=<记录里的步数> exit_code=<退出码> message=<错误信息>`，以 0 退出。
+- **别的错**：出了错，但退出码或错误信息不同（包括某一步的行与记录不同）。打印 `failure_differs recorded_exit_code=<…> recorded_message=<…>`，然后照这个错退出（标准错误上是它的说明）。退出码和错误信息都相同、但出在记录的各行核对完之前，也是别的错：打印 `failure_differs early steps=<重走走过的步数> recorded_steps=<记录里的步数> recorded_exit_code=<…> recorded_message=<…>`，以 10（重走不一致）退出。
 - **没重现**：走到要下一个决策还没出错，或者这一局在重走里正常结束了。打印 `failure_not_reproduced steps=<…> stopped_at=next_decision`（或 `stopped_at=end end_reason=<结束原因>`）和记录里的退出码、错误信息，以 13 退出。
 
 重走用的条件只有记录本身和命令行上的选项：外部条件造成的故障（例如走向文件所在的盘写满了）不另给同样的条件就是"没重现"；给了同样的条件（`replay --trace-out` 指向同一个写不进去的路径）就重现。半截记录不能带 `--states` 或 `--lockstep-out`（退出码 2）。

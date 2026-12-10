@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using NeowMind.Protocol;
 using Xunit;
 
@@ -59,6 +60,56 @@ public class PartialRecordTests(CrashedServe crashed) : IClassFixture<CrashedSer
         Assert.Contains("写不了走向文件", replay.Error, StringComparison.Ordinal);
         Assert.Contains(other, replay.Error, StringComparison.Ordinal);
     }
+
+    [Fact]
+    public async Task 照半截记录重走_同一个错在记录的各步核对完之前就出现_判为别的错_不判重现()
+    {
+        // 两边的走向文件是同一个命名管道。serve 在第 5 次客户端决策时读的一方关掉管道，答完这一步写走向时报 EPIPE；
+        // replay 时读的一方一打开就关掉，重走在开头就出同一个错（同码同文：路径相同），比记录的故障点早得多。
+        using TemporaryDirectory work = new();
+        string traces = Path.Combine(work.Path, "traces");
+        Directory.CreateDirectory(traces);
+        string fifo = Path.Combine(traces, $"run-{1:x16}.trace");
+        Assert.Equal(0, MakeFifo(fifo, Convert.ToUInt32("600", 8)));
+        string record = Path.Combine(work.Path, "crash.record");
+        Task<FileStream> reader = Task.Run(() => new FileStream(fifo, FileMode.Open, FileAccess.Read));
+        int decisions = 0;
+        using (HostSession session = HostSession.Start(work.Path, ["--trace-dir", traces, "--crash-record", record]))
+        {
+            Fault fault = Assert.Throws<HostFaultException>(() => session.Play(CrashedServe.Seed, 0, CrashedServe.Ironclad, stepLimit: 100, runId: 1, _ =>
+            {
+                if (++decisions == 5)
+                {
+                    CloseWhenOpen(reader);
+                }
+                return 0;
+            })).Fault;
+            Assert.StartsWith("写不了走向文件", fault.Message, StringComparison.Ordinal);
+            Assert.Equal(1, session.WaitForExit());
+        }
+        string[] lines = File.ReadAllLines(record);
+        int steps = lines.Count(static line => line.StartsWith("step ", StringComparison.Ordinal));
+        Assert.Equal(5, lines.Count(static line => line.StartsWith("step ", StringComparison.Ordinal) && line.Split(' ')[2] == "client"));
+        string message = lines[^1]["failure 1 ".Length..];
+
+        Task closer = Task.Run(() => new FileStream(fifo, FileMode.Open, FileAccess.Read).Dispose());
+        HostRun replay = HostRun.Execute(["replay", "--record", record, "--trace-out", fifo]);
+        await closer;
+
+        Assert.True(replay.ExitCode == 10, replay.Output + replay.Error);
+        Assert.DoesNotContain("failure_reproduced", replay.Output, StringComparison.Ordinal);
+        string line = Assert.Single(replay.Output.Split('\n'), static output => output.StartsWith("failure_differs early ", StringComparison.Ordinal));
+        int replayed = int.Parse(line.Split(' ')[2]["steps=".Length..]);
+        Assert.True(replayed < steps, line);
+        Assert.Contains($"recorded_steps={steps} recorded_exit_code=1 recorded_message={message}", line, StringComparison.Ordinal);
+        Assert.Contains(message, replay.Error, StringComparison.Ordinal);
+    }
+
+    // 宿主已经在等这一步的回答，管道早就两头都打开了：这里等的读端不会阻塞。
+    private static void CloseWhenOpen(Task<FileStream> reader) => reader.Result.Dispose();
+
+    [DllImport("libc", EntryPoint = "mkfifo", SetLastError = true)]
+    private static extern int MakeFifo(string path, uint mode);
 
     [Fact]
     public void 半截记录写不出来时_宿主照常以原来的错误退出()
