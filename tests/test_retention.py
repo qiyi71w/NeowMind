@@ -27,6 +27,7 @@ from neowmind.retention import (
     copy_files,
     copy_to_external,
     curve_rows,
+    estimate_run,
     keep_host_build,
     read_state,
     write_run_description,
@@ -354,3 +355,17 @@ def test_the_same_host_build_is_kept_once(tmp_path):
     assert first == again and (first["commit"], first["dirty"]) == ("abc", False)
     assert changed["digest"] != first["digest"]
     assert sorted(os.listdir(out / "host-builds")) == sorted({first["directory"].split("/")[1], changed["directory"].split("/")[1]})
+
+
+def test_the_estimate_counts_evaluation_decisions_at_the_configured_candidate_limit():
+    # 最终那一遍 5 亿到 10 亿：10 个评测点各 1,000 局，另读的池合计 8,000 个种子（两个进阶各一遍），最大的一次评测连 7.5 亿步那次。
+    shape = {"rate": 30_000.0, "network_size": "192x4", "start_steps": 500_000_000, "target_steps": 1_000_000_000, "end_pool_seeds": 8_000}
+    narrow = estimate_run(**shape, candidate_limit=128)
+    wide = estimate_run(**shape, candidate_limit=256)
+
+    # 每局按 1,000 步算，候选动作上限多 128 个，每步的分数和概率各多 128 个 float32：1,024 字节。
+    games, largest = 10 * 1_000 + 2 * 8_000, 1_000 + 2 * 8_000
+    assert narrow == estimate_run(**shape) and narrow["evaluation_games"] == games
+    assert wide["archive_bytes"] - narrow["archive_bytes"] == pytest.approx(1_024 * games * 1_000, abs=1)
+    assert wide["working_bytes"] - narrow["working_bytes"] == pytest.approx(1_024 * largest * 1_000, abs=1)
+    assert wide["backup_bytes"] == narrow["backup_bytes"]

@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import time
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
@@ -38,6 +39,10 @@ DEFAULT_GROUP_SIZE = 10  # 每组局数 G 的临时值，定数试跑之后改�
 POOL_CODES = {DEVELOPMENT: 1, EXPLORATION: 2, SEALED: 3}
 
 EVALUATIONS = "evaluations"  # <输出目录>/evaluations/<评测检查点的文件名去掉 .pt>/
+# 重评（evaluate --again）把一份评测检查点原有的结果整个移到同级的 <检查点名>@<UTC 时刻>/；重评的复评先做在同级的
+# <检查点名>.again/ 里，放行了它就是新的结果目录。只有规范目录 <检查点名>/ 算这份检查点的评测结果。
+HISTORY_SEPARATOR = "@"
+AGAIN_SUFFIX = ".again"
 GROUPS = "groups"
 RECORDS = "records"  # 宿主写的对局记录：run-<局编号>.record
 STATES = "states"  # 宿主写的房间末状态摘要：run-<局编号>.states
@@ -154,8 +159,23 @@ def run_id(pool: str, ascension: int, seed_index: int) -> int:
 
 
 def results_directory(out: Path, checkpoint: str) -> Path:
-    """一份评测检查点的评测结果：<输出目录>/evaluations/<检查点的文件名去掉 .pt>/。"""
+    """一份评测检查点的评测结果（规范目录）：<输出目录>/evaluations/<检查点的文件名去掉 .pt>/。"""
     return out / EVALUATIONS / Path(checkpoint).stem
+
+
+def history_directory(results: Path) -> Path:
+    """重评时放这个评测点原有结果的历史目录：同级的 <检查点名>@<现在的 UTC 时刻>/。"""
+    return results.with_name(f"{results.name}{HISTORY_SEPARATOR}{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}")
+
+
+def again_directory(results: Path) -> Path:
+    """重评的复评先做在这里（同级的 <检查点名>.again/）：放行了才把它换成规范目录。"""
+    return results.with_name(f"{results.name}{AGAIN_SUFFIX}")
+
+
+def ascension_key(ascension: int) -> str:
+    """评测汇总和通过记录里一个进阶的键。"""
+    return f"ascension_{ascension}"
 
 
 def group_path(results: Path, group: Group) -> Path:
@@ -175,6 +195,13 @@ def recorded_group_size(results: Path) -> int | None:
     """这个评测点上已评完的组用的每组局数；还没有评完的组时是 None。同一个评测点上的组都用同一套设置。"""
     path = next((results / GROUPS).glob("*.json"), None)
     return None if path is None else json.loads(path.read_text(encoding="utf-8"))["settings"]["group_size"]
+
+
+def other_admissions(results: Path, record: str) -> list[str]:
+    """这个评测点上已评完的组里，不是由通过记录 record 放行的：放行它们的通过记录的名字（没经准入的组记作空串），排好序。
+    通过记录以钥匙命名，名字不同就是另一把钥匙。"""
+    found = {json.loads(path.read_text(encoding="utf-8")).get(ADMITTED_BY) or "" for path in (results / GROUPS).glob("*.json")}
+    return sorted(found - {record})
 
 
 def owed_groups(results: Path, kind: str, steps: int, group_size: int) -> list[Group]:
@@ -294,7 +321,7 @@ def summarize(results: Path, kind: str, steps: int, group_size: int) -> dict:
             done = [group for group in groups if group is not None]
             every += done
             complete &= len(done) == len(groups)
-            by_ascension[str(ascension)] = {
+            by_ascension[ascension_key(ascension)] = {
                 **tally([run for group in done for run in group["runs"]]),
                 "seeds": count,
                 "groups": len(groups),
@@ -314,7 +341,7 @@ def summarize(results: Path, kind: str, steps: int, group_size: int) -> dict:
     }
     line = release_line(kind, steps)
     if line is not None:
-        reading = pools[RELEASE_POOL][str(RELEASE_ASCENSION)]
+        reading = pools[RELEASE_POOL][ascension_key(RELEASE_ASCENSION)]
         passed = None
         if reading["groups_done"] == reading["groups"]:
             passed = Fraction(reading["victories"], reading["runs"]) >= line

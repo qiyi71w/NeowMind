@@ -427,8 +427,8 @@ def end_pool_seeds(kind: str, start: int, target: int) -> int:
 
 
 def space(launch: Launch) -> str:
-    """按公开的训练速率和配置里的网络档位估这一遍从这里走到目标要占多少盘（neowmind.retention 的估算），和训练目录、
-    另一块盘的余量比。"""
+    """按公开的训练速率和配置里的网络档位、候选动作个数上限估这一遍从这里走到目标要占多少盘（neowmind.retention 的估算），
+    和训练目录、另一块盘的余量比。"""
     try:
         rate = read_published(launch.repository, launch.environment["commit"])["training_rate"]
     except Unmet as unmet:
@@ -441,6 +441,7 @@ def space(launch: Launch) -> str:
             target_steps=launch.target_steps,
             start_steps=launch.start_steps,
             end_pool_seeds=end_pool_seeds(launch.run_kind, launch.start_steps, launch.target_steps),
+            candidate_limit=launch.fixing_list["candidate_limit"],
         )
         short = space_shortfalls(estimate, launch.out, launch.storage)
     except (RetentionError, OSError) as error:

@@ -12,6 +12,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 import threading
 import time
 from argparse import Namespace
@@ -26,6 +27,7 @@ from neowmind.checkpoint import read_checkpoint
 from neowmind.evaluation import ADMITTED_BY, DEVELOPMENT, run_id, run_name
 from neowmind.evaluation_pools import load_pools
 from neowmind.qualification import IMAGE_VARIABLE, NoRecord, Round, RecordExists, admit, key_name, publish, record_digest
+from neowmind.retention import ARCHIVE_VARIABLE, read_state
 from neowmind.train import current_key, read_environment
 
 SEEDS = load_pools()[DEVELOPMENT]
@@ -134,6 +136,8 @@ def test_a_record_generated_into_an_empty_directory_lets_the_first_evaluation_po
     assert (record["key"]["group_size"], record["key"]["step_limit"], record["key"]["entity_limit"], record["key"]["candidate_limit"]) == (GROUP, 20_000, 8, 4)
     # 动作序列是对局记录里每一步选的（宿主自己走的也在），和对局记录的 SHA-256 一起记下。
     assert len(record["runs"]) == 1_000 and all(len(run["actions"]) == run["steps"] and run["record_sha256"] for run in record["runs"])
+    # 两个进阶各自的局数合计，键是 snake_case。
+    assert {ascension: counts["runs"] for ascension, counts in record["counts"].items()} == {"ascension_10": 500, "ascension_0": 500}
     assert [(run["ascension"], run["seed_index"]) for run in record["first_group"]] == [(10, index) for index in range(GROUP)] + [(0, index) for index in range(GROUP)]
     # 重走核对：每个进阶按种子序号等距抽 10 局。
     assert [(run["ascension"], run["seed_index"]) for run in record["replay"]["runs"]] == [(ascension, 50 * index) for ascension in (10, 0) for index in range(10)]
@@ -395,6 +399,139 @@ def test_a_trial_with_a_new_key_still_has_to_match_the_last_evaluation_in_its_re
     assert not (results(copied, SECOND) / "groups").exists()
 
 
+def history(out: Path, name: str) -> list[Path]:
+    """这份评测检查点的历史目录（重评时移过去的旧结果），按时刻排。"""
+    return sorted(results(out, name).parent.glob(f"{Path(name).stem}@*"))
+
+
+def admitted_by(directory: Path) -> set[str]:
+    return {group[ADMITTED_BY] for group in groups(directory).values()}
+
+
+def test_again_gets_a_reading_of_an_evaluated_checkpoint_under_a_new_key_and_keeps_the_old_one(qualified, copied, tmp_path, monkeypatch):
+    old = published(qualified.records).name
+    before = files(results(copied, FIRST))
+    records = tmp_path / "records"
+    shutil.copytree(qualified.records, records)
+    # 只换 Colab 运行时镜像：在同一份资格检查点上按新钥匙做资格生成。
+    monkeypatch.setenv(IMAGE_VARIABLE, "release-colab_another-image")
+    assert qualified.qualify(records, tmp_path / "work").returncode == 0
+    [new] = {path.name for path in records.glob("*/*.json")} - {old}
+
+    # 不给 --again：已经评完了，什么都不起。
+    done = evaluate(qualified, copied / "checkpoints" / FIRST, records=records)
+    assert done.returncode == 0 and "--again" in done.stderr and files(results(copied, FIRST)) == before
+
+    done = evaluate(qualified, copied / "checkpoints" / FIRST, "--again", records=records)
+
+    assert done.returncode == 0, done.stderr
+    directory = results(copied, FIRST)
+    assert len(groups(directory)) == 2 * 500 // GROUP and admitted_by(directory) == {new}
+    assert json.loads((directory / "summary.json").read_text())["complete"]
+    # 复评先做在旁边，放行之后随新结果进了结果目录。
+    assert json.loads((directory / "rechecks" / "recheck-0001" / "session-0001.json").read_text())["result"] == "completed"
+    assert not directory.with_name(f"{directory.name}.again").exists()
+    [kept] = history(copied, FIRST)
+    assert files(kept) == before and admitted_by(kept) == {old}
+
+
+@pytest.mark.parametrize("refusal", ["admission", "recheck"])
+def test_again_not_let_through_leaves_the_old_results_as_they_were(qualified, copied, tmp_path, monkeypatch, refusal):
+    records = tmp_path / "records"
+    shutil.copytree(qualified.records, records)
+    if refusal == "admission":
+        monkeypatch.setenv(IMAGE_VARIABLE, "release-colab_not-qualified")
+    else:
+        flip_record_score(records, digest=True)
+    before = files(results(copied, FIRST))
+
+    done = evaluate(qualified, copied / "checkpoints" / FIRST, "--again", records=records)
+
+    assert done.returncode == (1 if refusal == "admission" else 5), done.stderr
+    assert files(results(copied, FIRST)) == before and not history(copied, FIRST)
+
+
+def test_each_again_keeps_its_own_history(qualified, copied):
+    first = evaluate(qualified, copied / "checkpoints" / FIRST, "--again")
+    assert first.returncode == 0, first.stderr
+    between = files(results(copied, FIRST))
+
+    second = evaluate(qualified, copied / "checkpoints" / FIRST, "--again")
+
+    assert second.returncode == 0, second.stderr
+    older, newer = history(copied, FIRST)
+    assert files(newer) == between and len(groups(older)) == len(groups(newer)) == len(groups(results(copied, FIRST))) == 2 * 500 // GROUP
+
+
+def test_groups_admitted_under_another_key_are_not_continued_by_an_ordinary_evaluation(qualified, copied, short_run_records):
+    (results(copied, FIRST) / "summary.json").unlink()
+    (results(copied, FIRST) / "groups" / "development-a00-g0124.json").unlink()
+    before = files(results(copied, FIRST))
+
+    done = evaluate(qualified, copied / "checkpoints" / FIRST, "--step-limit", "9", records=short_run_records)
+
+    assert done.returncode == 1 and "另一把钥匙下准入的" in done.stderr and "--again" in done.stderr
+    assert files(results(copied, FIRST)) == before and not history(copied, FIRST)
+
+
+def test_again_stopped_half_way_under_one_key_is_finished_by_again_under_the_next_key(qualified, copied, short_run_records):
+    checkpoint = copied / "checkpoints" / FIRST
+    original = published(qualified.records).name
+    [shorter] = {path.name for path in short_run_records.glob("*/*.json")} - {original}
+    # 换到单局步数上限 9 的那把钥匙上重评，评了一半（进阶 0 的组和汇总都还没有）。
+    done = evaluate(qualified, checkpoint, "--again", "--step-limit", "9", records=short_run_records)
+    assert done.returncode == 0, done.stderr
+    directory = results(copied, FIRST)
+    (directory / "summary.json").unlink()
+    for path in (directory / "groups").glob("development-a00-*.json"):
+        path.unlink()
+    half = files(directory)
+
+    # 又换回原来的钥匙：同一把钥匙下的半截才能补评，这一半是另一把钥匙下的；--again 可以。
+    refused = evaluate(qualified, checkpoint, records=short_run_records)
+    assert refused.returncode == 1 and "--again" in refused.stderr and files(directory) == half
+    done = evaluate(qualified, checkpoint, "--again", records=short_run_records)
+
+    assert done.returncode == 0, done.stderr
+    assert len(groups(directory)) == 2 * 500 // GROUP and admitted_by(directory) == {original}
+    complete, halfway = history(copied, FIRST)
+    assert len(groups(complete)) == 2 * 500 // GROUP and admitted_by(complete) == {original}
+    assert files(halfway) == half and admitted_by(halfway) == {shorter} and len(groups(halfway)) == 500 // GROUP
+
+
+def test_packs_of_old_results_archived_before_again_are_found_from_the_history_and_kept(qualified, copied, short_run_records, tmp_path):
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    environment = {**qualified.environment(), ARCHIVE_VARIABLE: str(archive)}
+    stem = Path(FIRST).stem
+    old_records = files(results(copied, FIRST) / "records")
+    # 评测正常停下之后归档：逐局文件打包到另一块盘，从训练目录清掉。
+    archived = subprocess.run(
+        [sys.executable, "-m", "neowmind.retention", "archive", "--out", str(copied)], cwd=REPO_ROOT, env=environment, timeout=600, capture_output=True, text=True
+    )
+    assert archived.returncode == 0, archived.stderr
+    assert not (results(copied, FIRST) / "records").exists()
+    destination = archive / "runs" / "qualification-test"
+    packs = {relative: entry["tar"] for relative, entry in read_state(copied)["packed"].items() if relative.startswith(f"evaluations/{stem}/")}
+    digests = {tar: hashlib.sha256((destination / tar).read_bytes()).hexdigest() for tar in packs.values()}
+
+    arguments = command("evaluate", qualified, *qualified.qualification(short_run_records), "--checkpoint", str(copied / "checkpoints" / FIRST))
+    done = subprocess.run([*arguments, "--again", "--step-limit", "9"], cwd=REPO_ROOT, env=environment, timeout=600, capture_output=True, text=True)
+
+    assert done.returncode == 0, done.stderr
+    [kept] = history(copied, FIRST)
+    state = read_state(copied)
+    # 归档索引在历史目录的名下记着旧结果原来的包。
+    for relative, tar in packs.items():
+        assert state["packed"][f"evaluations/{kept.name}/{relative.split('/', 2)[2]}"]["tar"] == tar
+    with tarfile.open(destination / packs[f"evaluations/{stem}/records"]) as pack:
+        assert {member.name.removeprefix("records/"): pack.extractfile(member).read() for member in pack.getmembers()} == old_records
+    # 新结果另打了包，旧的包原样还在。
+    renewed = state["packed"][f"evaluations/{stem}/records"]["tar"]
+    assert renewed not in digests and (destination / renewed).is_file() and not (results(copied, FIRST) / "records").exists()
+    assert {tar: hashlib.sha256((destination / tar).read_bytes()).hexdigest() for tar in digests} == digests
+
+
 # ---- 资格生成 ----
 
 
@@ -407,6 +544,20 @@ def test_a_record_already_published_for_the_key_is_not_overwritten(qualified, tm
 
     assert done.returncode == 5 and "不覆盖" in done.stderr
     assert files(records) == before and not (tmp_path / "work").exists()
+
+
+def test_a_trial_evaluation_checkpoint_is_refused_as_the_qualification_checkpoint(qualified, admitted, tmp_path):
+    trial = tmp_path / "trial.pt"
+    shutil.copy(admitted[0] / "checkpoints" / FIRST, trial)
+    records = tmp_path / "records"
+    records.mkdir()
+    work = tmp_path / "work"
+
+    done = run(command("qualify", qualified, "--qualification-records", str(records), "--qualification-checkpoint", str(trial), "--work", str(work)), qualified)
+
+    # 资格检查点只能是定数试跑写的评测检查点：开第一遍之前就拒绝，什么都不发布。
+    assert done.returncode == 1 and "只收定数试跑" in done.stderr
+    assert not (work / "pass-1").exists() and not any(records.iterdir())
 
 
 def test_publishing_over_a_record_that_appeared_meanwhile_keeps_the_old_one(tmp_path):
