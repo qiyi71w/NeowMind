@@ -5,9 +5,11 @@
 """
 
 import copy
+import json
 import math
 import shutil
 import socket
+import statistics
 import struct
 import tempfile
 import threading
@@ -554,6 +556,170 @@ def test_a_frame_whose_valid_candidate_points_at_padding_or_below_minus_one_disc
 
 
 # ---------------------------------------------------------------------------
+# 前向的读数和攒批截止
+# ---------------------------------------------------------------------------
+
+
+def test_batch_records_and_the_segment_record_carry_the_longest_attention_count_of_their_forwards(bench):
+    table = bench(hosts=1, batch=2)
+    (host,) = table.open(1)
+
+    def decide(in_combat: bool) -> None:
+        host.channel.send(fake_host.STEP, fake_host.frame(host.step, 0, host.ascension, in_combat, []))
+        host.answered()
+
+    # 假宿主的帧：战斗内 1 个全局槽 + 5 个池化槽 + 3 条记录，战斗外 1 + 3 + 3。第一批的三次前向都是战斗帧，第二批的两次都不是。
+    for _ in range(3):
+        decide(True)
+    table.learned(table.handed_over())
+    for _ in range(2):
+        decide(False)
+    table.learned(table.handed_over())
+    record = table.stop()
+
+    batches = [json.loads(line) for line in (table.directory / "batches.jsonl").read_text().splitlines()]
+    assert [batch["attention_count_max"] for batch in batches] == [9, 7]
+    # 训练段的读数取各批里最大的，不是最后一批的。
+    assert (record["attention_count_max"], record["fallback_forwards"]) == (9, 0)
+
+
+def recorded(sampler: Sampler) -> tuple[list, list]:
+    """记下采样端读到每台宿主消息的时刻，和每次前向开始的时刻、那时的攒批截止和带的是哪几台。只包一层记录，不改行为。"""
+    arrivals: list[tuple[float, int]] = []
+    forwards: list[tuple[float, float | None, tuple[int, ...]]] = []
+    on_host, run_forward = sampler._on_host, sampler._run_forward
+
+    def recorded_on_host(host) -> None:
+        arrivals.append((time.monotonic(), host.slot))
+        on_host(host)
+
+    def recorded_run_forward(ready) -> None:
+        forwards.append((time.monotonic(), sampler._gather_deadline, tuple(host.slot for host in ready)))
+        run_forward(ready)
+
+    sampler._on_host, sampler._run_forward = recorded_on_host, recorded_run_forward
+    return arrivals, forwards
+
+
+def microseconds(values: list[float]) -> str:
+    return f"n={len(values)} 中位 {statistics.median(values) * 1e6:.0f} µs，最小 {min(values) * 1e6:.0f}，最大 {max(values) * 1e6:.0f}" if values else "无"
+
+
+SAMPLES = 30  # 每档至少这么多个落在区间内的样本
+GAP = (300e-6, 450e-6)  # 次帧在首帧被读到之后这么久发出
+
+
+@pytest.mark.parametrize(("gather_wait", "joins"), [(200e-6, False), (500e-6, True)])
+def test_a_second_frame_joins_the_forward_of_the_first_only_within_the_gather_wait(bench, gather_wait, joins):
+    # 三台宿主，第三台一直不发帧：每次前向都要等到攒批截止，不会因为每台都有请求提前走。
+    table = bench(hosts=3, batch=1024, gather_wait=gather_wait)
+    arrivals, forwards = recorded(table.sampler)
+    first, second, _idle = table.open(3)
+
+    # 只有一台发帧：前向开始比攒批截止晚多少。
+    lateness = []
+    for _ in range(SAMPLES * 2):
+        done = len(forwards)
+        first.decide()
+        began, deadline, slots = forwards[done]
+        assert slots == (first.slot,)
+        lateness.append(began - deadline)
+
+    # 两台先后发帧。间隔取"采样端读到首帧"到"测试发出次帧"：采样端正在前向时要等前向完才读次帧，读到的时刻不代表它何时到的。
+    # sleep 让出 GIL，采样端线程照常醒；睡多久按上一次的实测间隔往区间中间调。
+    gaps, joined = [], []
+    pause = sum(GAP) / 2 - 50e-6
+    for _ in range(SAMPLES * 20):
+        if len(gaps) >= SAMPLES:
+            break
+        read, done = len(arrivals), len(forwards)
+        first.ask()
+        time.sleep(pause)
+        sent = time.monotonic()
+        second.ask()
+        first.answered()
+        second.answered()
+        gap = sent - next(when for when, slot in arrivals[read:] if slot == first.slot)
+        pause += 10e-6 if gap < sum(GAP) / 2 else -10e-6
+        if GAP[0] <= gap <= GAP[1]:
+            gaps.append(gap)
+            joined.append(any(set(slots) == {first.slot, second.slot} for _, _, slots in forwards[done:]))
+
+    report = (
+        f"攒批等待 {gather_wait * 1e6:.0f} µs；只有一台发帧时前向比截止晚：{microseconds(lateness)}；"
+        f"间隔落在 {GAP[0] * 1e6:.0f}–{GAP[1] * 1e6:.0f} µs 的（{microseconds(gaps)}）里并进首帧那一波的 {sum(joined)} 次"
+    )
+    print(report)
+    assert len(gaps) >= SAMPLES, report
+    if joins:
+        assert sum(joined) * 5 >= len(joined) * 4, report
+    else:
+        assert sum(joined) * 5 <= len(joined) and statistics.median(lateness) < 250e-6, report
+
+
+def test_a_forward_starts_as_soon_as_every_host_has_a_request(bench):
+    table = bench(hosts=3, batch=1024, gather_wait=0.05)
+    arrivals, forwards = recorded(table.sampler)
+    hosts = table.open(3)
+    delays = []
+    for _ in range(SAMPLES * 2):
+        read, done = len(arrivals), len(forwards)
+        for host in hosts:
+            host.ask()
+        for host in hosts:
+            host.answered()
+        began, _, slots = forwards[done]
+        assert sorted(slots) == [host.slot for host in hosts]
+        delays.append(began - max(when for when, _ in arrivals[read:]))
+
+    report = f"最后一台的请求读到之后到前向开始：{microseconds(delays)}"
+    print(report)
+    assert statistics.median(delays) < 150e-6, report
+
+
+class HeldSelector:
+    """包住采样端的选择器：布置好之后，采样端下一次带着攒批截止去等时先停住，测试放行了才真的等。"""
+
+    def __init__(self, sampler: Sampler) -> None:
+        self.sampler = sampler
+        self.selector = sampler._selector
+        self.armed = False
+        self.holding = threading.Event()
+        self.release = threading.Event()
+
+    def __getattr__(self, name: str):
+        return getattr(self.selector, name)
+
+    def select(self, timeout: float | None = None):
+        if self.armed and self.sampler._gather_deadline is not None:
+            self.armed = False
+            self.holding.set()
+            assert self.release.wait(WAIT)
+        return self.selector.select(timeout)
+
+
+def test_a_request_read_together_with_the_expired_gather_timer_goes_into_the_next_forward(bench):
+    gather_wait = 0.05
+    table = bench(hosts=3, batch=1024, gather_wait=gather_wait)
+    _, forwards = recorded(table.sampler)
+    first, second, _idle = table.open(3)
+    held = HeldSelector(table.sampler)
+    table.sampler._selector = held
+    held.armed = True
+
+    first.ask()
+    # 采样端读到了 first 的请求、定下截止，正要去等。等它的时候截止过去，second 的请求也到了：两样在同一次等待里一起就绪。
+    assert held.holding.wait(WAIT)
+    second.ask()
+    time.sleep(2 * gather_wait)
+    held.release.set()
+    first.answered()
+    second.answered()
+
+    assert [slots for _, _, slots in forwards] == [(first.slot,), (second.slot,)]
+
+
+# ---------------------------------------------------------------------------
 # 检查点：什么时候让学习端写，写进去的是哪一刻的数，接着训时核对什么
 # ---------------------------------------------------------------------------
 
@@ -751,7 +917,10 @@ def test_a_stop_that_arrives_just_before_the_last_step_of_an_evaluation_point_st
 
 
 class Clock:
-    """采样端读的时钟：真的时钟加上测试拨过去的秒数。"""
+    """采样端读的时钟：真的时钟加上测试拨过去的秒数。攒批截止的计时器仍按真的时钟走，所以只给一台宿主的台架用：
+    一台宿主总是全员就绪，不等截止。"""
+
+    CLOCK_MONOTONIC = time.CLOCK_MONOTONIC
 
     def __init__(self) -> None:
         self.ahead = 0.0

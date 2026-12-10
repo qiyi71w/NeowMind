@@ -274,13 +274,15 @@ class _Window:
     forwards: int = 0
     requests: int = 0
     fallback_forwards: int = 0
+    attention_count_max: int = 0  # 这段时间里前向实际最多的过注意力条数
     host_wait: float = 0.0
     slot_wait: float = 0.0
 
     def extend(self, later: _Window) -> None:
-        """把紧接着的一段并进来。"""
+        """把紧接着的一段并进来：计数和时间相加，实际最多的过注意力条数取两段里大的。"""
         for name in ("steps", "low_ascension_steps", "forwards", "requests", "fallback_forwards", "host_wait", "slot_wait"):
             setattr(self, name, getattr(self, name) + getattr(later, name))
+        self.attention_count_max = max(self.attention_count_max, later.attention_count_max)
 
 
 @dataclass
@@ -288,6 +290,7 @@ class _Totals:
     forwards: int = 0
     requests: int = 0
     fallback_forwards: int = 0
+    attention_count_max: int = 0
     host_wait: float = 0.0
     slot_wait: float = 0.0
     slot_waits: int = 0
@@ -379,8 +382,12 @@ class Sampler:
         self._control_path = socket_directory / "control.sock"
         self._control_listener = Listener(str(self._control_path), family="AF_UNIX")
         self._hosts = [_Host(slot, HostListener(socket_directory / f"host-{slot:02d}.sock")) for slot in range(settings.hosts)]
-        self._selector = selectors.DefaultSelector()  # 全部连接
+        self._selector = selectors.DefaultSelector()  # 全部连接，和攒批截止的计时器
         self._control = selectors.DefaultSelector()  # 只有主控和学习端：两个批位都满时只等它们
+        # 攒批截止按绝对时刻由计时器 fd 唤醒：epoll 的超时按毫秒向上取整，亚毫秒的攒批等待会被拉长到 1 ms。
+        self._timer = os.timerfd_create(time.CLOCK_MONOTONIC, flags=os.TFD_NONBLOCK | os.TFD_CLOEXEC)
+        self._selector.register(self._timer, selectors.EVENT_READ, ("timer", None))
+        self._timer_deadline: float | None = None  # 计时器现在布置在哪个截止上；None 是没布置
         self._master: Connection | None = None
         self._learner: Connection | None = None
         self._hello = None
@@ -458,10 +465,10 @@ class Sampler:
             self._gather_deadline = None
         elif self._gather_deadline is None:
             self._gather_deadline = now + self.settings.gather_wait
-        if ready and not stalled:
-            timeout = 0.0 if len(ready) == self.settings.hosts else max(0.0, self._gather_deadline - now)
-        else:
-            timeout = 1.0
+        self._set_timer(self._gather_deadline)
+        # 全员就绪不等截止；有截止时由计时器唤醒，1 秒只是没有截止时的安全等待。
+        timeout = 0.0 if ready and not stalled and len(ready) == self.settings.hosts else 1.0
+        waiting = {host.slot: host.request for host in ready}
         events = (self._control if stalled else self._selector).select(timeout)
         waited = time.monotonic() - now
         if stalled:
@@ -470,6 +477,7 @@ class Sampler:
         elif not ready and self._pause is None:
             self._window.host_wait += waited
             self._totals.host_wait += waited
+        expired = False
         # 主控的消息先读完：一台宿主连上来之前，主控说它是第几次启动的那条消息已经在路上了。
         for key, _ in sorted(events, key=lambda event: event[0].data[0] != "master"):
             kind, host = key.data
@@ -478,6 +486,9 @@ class Sampler:
                     self._on_master()
             elif kind == "learner":
                 self._on_learner()
+            elif kind == "timer":
+                # 不读掉：这一轮没前向的话，计时器留着可读，下一轮立即再醒；换截止时 _set_timer 重新布置。
+                expired = True
             elif self._stalled:
                 # 这一轮里批位刚满：宿主的消息留在套接字里，等学习端腾出批位再读。
                 continue
@@ -488,15 +499,30 @@ class Sampler:
         self._drain_results()
         if self._stopping is None and self._filling is not None:
             ready = self._ready_requests()
-            if ready and self._gather_deadline is None:
+            if expired:
+                # 截止到了：这一波只带这次等待之前就已就绪的请求；同一轮里才读到的留到下一波，凑批的等待从那时算起。
+                wave = [host for host in ready if waiting.get(host.slot) is host.request]
+                if not wave:
+                    self._gather_deadline = None
+            elif len(ready) == self.settings.hosts:
+                wave = ready
+            else:
+                wave = []
+            if wave:
+                self._run_forward(wave)
+                self._drain_results()
+            elif ready and self._gather_deadline is None:
                 # 这一轮才到的头一个请求：凑批的等待从现在算起。
                 self._gather_deadline = time.monotonic() + self.settings.gather_wait
-            if ready and (len(ready) == self.settings.hosts or time.monotonic() >= self._gather_deadline):
-                self._run_forward(ready)
-                self._gather_deadline = None
-                self._drain_results()
         self._check_stop()
         self._check_pause()
+
+    def _set_timer(self, deadline: float | None) -> None:
+        """把攒批截止的计时器布置到 deadline（单调时钟的绝对时刻）；None 解除。重新布置也清掉已经到期、还没读掉的那次。"""
+        if deadline == self._timer_deadline:
+            return
+        self._timer_deadline = deadline
+        os.timerfd_settime_ns(self._timer, flags=os.TFD_TIMER_ABSTIME, initial=0 if deadline is None else max(1, round(deadline * 1e9)))
 
     # ---- 主控和学习端 ----
 
@@ -985,11 +1011,12 @@ class Sampler:
                 if host.run.preference is not None:
                     offsets[row] = host.run.preference
             offsets = offsets.to(self.device)
-        scores, values, length, dangling = self._forward(batch, offsets)
+        scores, values, length, dangling, longest = self._forward(batch, offsets)
         for tally in (self._window, self._totals):
             tally.forwards += 1
             tally.requests += len(ready)
             tally.fallback_forwards += int(length == self._forward.fallback_length)
+            tally.attention_count_max = max(tally.attention_count_max, longest)
         if any(dangling):
             # 指针悬空的帧不合协议：不抽动作、不成行，这台宿主照断开处理。同一次前向里别的帧照常。
             kept = []
@@ -1085,6 +1112,7 @@ class Sampler:
             "forwards": window.forwards,
             "requests_per_forward": window.requests / window.forwards if window.forwards else 0.0,
             "fallback_forwards": window.fallback_forwards,
+            "attention_count_max": window.attention_count_max,
             "host_wait_share": window.host_wait / elapsed,
             "slot_wait_share": window.slot_wait / elapsed,
         }
@@ -1420,6 +1448,7 @@ class Sampler:
             "forwards": totals.forwards,
             "requests_per_forward": totals.requests / totals.forwards if totals.forwards else 0.0,
             "fallback_forwards": totals.fallback_forwards,
+            "attention_count_max": totals.attention_count_max,
             "host_wait_share": totals.host_wait / elapsed,
             "slot_wait_share": totals.slot_wait / elapsed,
             "slot_waits": totals.slot_waits,
@@ -1471,6 +1500,9 @@ class Sampler:
         for slot in self._slots:
             slot.close(unlink=True)
         self._control_listener.close()
+        self._selector.close()
+        self._control.close()
+        os.close(self._timer)
 
 
 def host_identity(hello) -> dict:

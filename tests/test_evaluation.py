@@ -248,6 +248,8 @@ def test_at_an_evaluation_point_training_stops_on_the_target_leaves_an_evaluatio
             group = found[f"development-a{ascension:02d}-g{index:04d}"]
             assert (group["pool"], group["ascension"], group["group"], group["simulation_steps"]) == (DEVELOPMENT, ascension, index, INTERVAL)
             assert group["settings"]["group_size"] == GROUP and group["forwards"] == 6
+            # 假宿主的战斗帧过注意力 1 个全局槽 + 5 个池化槽 + 3 条记录，是这一组里最长的帧。
+            assert group["attention_count_max"] == 9
             # 槽位按种子的序号固定：第 j 局是这一组的第 j 个种子。
             expected = [(index * GROUP + j, seeds[index * GROUP + j]) for j in range(GROUP)]
             assert [(run["seed_index"], run["seed"]) for run in group["runs"]] == expected
@@ -259,6 +261,7 @@ def test_at_an_evaluation_point_training_stops_on_the_target_leaves_an_evaluatio
         reading = summary["pools"][DEVELOPMENT][ascension]
         assert (reading["runs"], reading["victories"], reading["host_crashes"], reading["step_limit_runs"]) == (500, 0, 0, 0)
         assert reading["mean_total_floor"] == 6 and reading["evaluation_steps"] == 500 * 12
+        assert reading["attention_count_max"] == 9
 
     # 每局留下对局记录、房间末的状态摘要和每一步的决策细节：贪心，分数最高的候选动作，并列取排在前面的。
     for ascension, index in ((10, 0), (0, 499)):
@@ -436,7 +439,7 @@ def as_final_stage_end(out: Path, *, victories: int, missing: str | None = None)
                         | dict.fromkeys(("entered_second_act", "entered_third_act", "reached_final_boss"), win)
                     )
                 if name != missing:
-                    group = {"settings": settings, "runs": runs, "evaluation_steps": 48, "started_at": 0.0, "seconds": 0.0}
+                    group = {"settings": settings, "runs": runs, "evaluation_steps": 48, "started_at": 0.0, "seconds": 0.0, "attention_count_max": 9}
                     (directory / "groups" / f"{name}.json").write_text(json.dumps(group))
     return directory
 
@@ -531,12 +534,25 @@ def test_the_summary_counts_the_wall_clock_of_groups_that_ran_at_the_same_time_o
     (tmp_path / "groups").mkdir()
     run = {"end_reason": "death", "total_floor": 3, "entered_second_act": False, "entered_third_act": False, "reached_final_boss": False}
     for index in range(2):
-        group = {"runs": [run] * GROUP, "evaluation_steps": 40, "started_at": 1_000.0, "seconds": 10.0}
+        group = {"runs": [run] * GROUP, "evaluation_steps": 40, "started_at": 1_000.0, "seconds": 10.0, "attention_count_max": 9}
         (tmp_path / "groups" / f"development-a10-g{index:04d}.json").write_text(json.dumps(group))
 
     summary = summarize(tmp_path, RUN_TRIAL, INTERVAL, GROUP)
 
     assert summary["pools"][DEVELOPMENT]["10"]["seconds"] == 10.0 and summary["seconds"] == 10.0
+
+
+def test_the_summary_reads_the_longest_attention_count_over_the_groups_done(tmp_path):
+    # 两组在不同的会话里评完（例如后一组是补评的）：汇总取两组里大的，不是后评的那一组的；一组都没评完的进阶是空的。
+    (tmp_path / "groups").mkdir()
+    run = {"end_reason": "death", "total_floor": 3, "entered_second_act": False, "entered_third_act": False, "reached_final_boss": False}
+    for index, longest in enumerate((31, 9)):
+        group = {"runs": [run] * GROUP, "evaluation_steps": 40, "started_at": 1_000.0 * index, "seconds": 10.0, "attention_count_max": longest}
+        (tmp_path / "groups" / f"development-a10-g{index:04d}.json").write_text(json.dumps(group))
+
+    summary = summarize(tmp_path, RUN_TRIAL, INTERVAL, GROUP)
+
+    assert (summary["pools"][DEVELOPMENT]["10"]["attention_count_max"], summary["pools"][DEVELOPMENT]["0"]["attention_count_max"]) == (31, None)
 
 
 @pytest.mark.parametrize(("size", "reason"), [("5", "宿主数"), ("3", "不整除")])

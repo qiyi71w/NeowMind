@@ -168,8 +168,9 @@ class PolicyNetwork(nn.Module):
     ) -> ForwardOutputs:
         """分数 (行, 候选动作) float32，没有的候选动作是 -inf；价值头 (行, 8) float32；打分头最后一层的输入。
 
-        attention_length 必须不小于这次前向里最多的过注意力条数：网络一侧不截断。offsets 是每一行加在战斗外
-        那组权重上的偏移 (行, 宽度)，战斗内的行不加。
+        attention_length 必须不小于这次前向里最多的过注意力条数：网络一侧不截断。指针悬空的帧不计入这个最多条数，
+        它指向这次补齐长度之外的指针槽按没有指针处理。offsets 是每一行加在战斗外那组权重上的偏移 (行, 宽度)，
+        战斗内的行不加。
         """
         sequence = self.encode(batch, plan, attention_length, table)
         positions = torch.arange(attention_length, device=sequence.device)
@@ -184,8 +185,9 @@ class PolicyNetwork(nn.Module):
         hidden = self.category(category) + self.candidate_numbers(numbers) + self.candidate_global(h[:, 0])[:, None]
         for index, projection in enumerate(self.pointers):
             slot = plan.pointer_slot[..., index]
-            at = torch.gather(h, 1, slot.clamp(min=0)[..., None].expand(-1, -1, h.shape[-1]))
-            hidden = hidden + projection(at) * (slot >= 0)[..., None]
+            inside = (slot >= 0) & (slot < attention_length)
+            at = torch.gather(h, 1, slot.clamp(0, attention_length - 1)[..., None].expand(-1, -1, h.shape[-1]))
+            hidden = hidden + projection(at) * inside[..., None]
         final_input = F.gelu(self.score_hidden(F.gelu(hidden)))
         vector = torch.where(plan.in_combat[:, None], self.score_weights[IN_COMBAT], self.score_weights[OUT_OF_COMBAT] + offsets)
         scores = torch.einsum("bcd,bd->bc", final_input, vector.to(final_input.dtype)).float()
@@ -337,9 +339,12 @@ class SamplingForward(nn.Module):
             return self.network(batch, plan, length, self.table, offsets)
 
     @torch.no_grad()
-    def forward(self, batch: RawBatch, offsets: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor, int, list[bool]]:
-        """分数、价值头的 8 个输出、这次补到的过注意力条数（等于保底档时就是走了保底档），以及每一行的指针有没有
-        悬空（见 FrameEncoder.dangling）。悬空的行照样算出分数，但不合协议，调用方不拿它抽动作；它也不让这次前向走保底档。"""
+    def forward(
+        self, batch: RawBatch, offsets: torch.Tensor | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor, int, list[bool], int]:
+        """分数、价值头的 8 个输出、这次补到的过注意力条数（等于保底档时就是走了保底档）、每一行的指针有没有
+        悬空（见 FrameEncoder.dangling），以及这次前向实际最多的过注意力条数。悬空的行照样算出分数，但不合协议，
+        调用方不拿它抽动作；它不让这次前向走保底档，也不计入实际最多的条数（与选档同一口径）。"""
         if batch.entities.shape[1] != self.entity_limit or batch.candidates.shape[1] != self.candidate_limit:
             raise ValueError("采样端的批要按帧的上限补齐实体记录和候选动作")
         if offsets is None:
@@ -352,7 +357,7 @@ class SamplingForward(nn.Module):
         scores, values = self._run(batch, offsets, length)
         if self.compiled:
             scores, values = scores.clone(), values.clone()
-        return scores, values, length, [flag == 1 for flag in flags]
+        return scores, values, length, [flag == 1 for flag in flags], longest
 
 
 class WeightsMismatch(ValueError):

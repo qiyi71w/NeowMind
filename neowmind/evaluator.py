@@ -106,6 +106,7 @@ class _Running:
     started: float
     started_at: float
     forwards: int = 0
+    attention_count_max: int = 0  # 这一组前向实际最多的过注意力条数
 
 
 @dataclass
@@ -448,11 +449,12 @@ class Evaluator:
             candidate_length=hello.candidate_limit,
             rows=self.settings.group_size,
         ).to(self.device)
-        scores, values, _, dangling = self._forward(batch)
+        scores, values, _, dangling, longest = self._forward(batch)
         scores, values = scores.cpu(), values.cpu()
         probabilities = torch.softmax(scores, dim=1)
         actions = scores.argmax(dim=1).tolist()
         running.forwards += 1
+        running.attention_count_max = max(running.attention_count_max, longest)
         self._forwards += 1
         for row, member in enumerate(running.members):
             if member.result is not None:
@@ -505,6 +507,7 @@ class Evaluator:
             "started_at": running.started_at,
             "seconds": time.monotonic() - running.started,
             "forwards": running.forwards,
+            "attention_count_max": running.attention_count_max,
             "evaluation_steps": sum(run["steps"] for run in runs),
             "runs": runs,
         }
