@@ -503,14 +503,15 @@ class Sampler:
             if expired:
                 # 截止到了：这一波只带这次等待之前就已就绪的请求；同一轮里才读到的留到下一波。
                 wave = [host for host in ready if waiting.get(host.slot) is host.request]
-                self._gather_deadline = None
             elif len(ready) == self.settings.hosts:
                 wave = ready
             else:
                 wave = []
             if wave:
-                self._run_forward(wave)
+                self._run_forward(wave)  # 前向清掉这一波的截止
                 self._drain_results()
+            elif expired:
+                self._gather_deadline = None
             if len(wave) < len(ready) and self._gather_deadline is None:
                 # 这一轮才读到、没进这一波的头一个请求：凑批的等待从读到它时算起，不等前向做完。
                 self._gather_deadline = woke + self.settings.gather_wait
