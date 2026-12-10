@@ -24,12 +24,20 @@ public class LockstepOutputTests
         SamePath,
         SymbolicLink,
         HardLink,
+
+        /// <summary>经一个不存在的目录再 <c>..</c> 回来：按字面收拢 <c>..</c> 时就是原件。</summary>
+        MissingDirectoryThenParent,
+
+        /// <summary>经一个指向别处的目录符号链接再 <c>..</c> 回来：按字面收拢时是原件，按物理路径解析时是另一处（不存在）。</summary>
+        LinkedDirectoryThenParent,
     }
 
     [Theory]
     [InlineData(Alias.SamePath)]
     [InlineData(Alias.SymbolicLink)]
     [InlineData(Alias.HardLink)]
+    [InlineData(Alias.MissingDirectoryThenParent)]
+    [InlineData(Alias.LinkedDirectoryThenParent)]
     public void 输出与记录的事件流或档案副本的文件是同一个文件时_写任何东西之前以用法错误拒绝_原件不变(Alias alias)
     {
         using TemporaryDirectory work = new();
@@ -101,6 +109,8 @@ public class LockstepOutputTests
 
     private static string AliasOf(string target, Alias alias, string path)
     {
+        string work = Path.GetDirectoryName(path)!;
+        string backToTarget = Path.GetRelativePath(work, target);
         switch (alias)
         {
             case Alias.SamePath:
@@ -108,13 +118,20 @@ public class LockstepOutputTests
             case Alias.SymbolicLink:
                 File.CreateSymbolicLink(path, target);
                 return path;
-            default:
+            case Alias.HardLink:
                 using (Process link = Process.Start("ln", [target, path]))
                 {
                     link.WaitForExit();
                     Assert.Equal(0, link.ExitCode);
                 }
                 return path;
+            case Alias.MissingDirectoryThenParent:
+                return $"{path}/../{backToTarget}";
+            default:
+                string elsewhere = Path.Combine(work, $"elsewhere-{Guid.NewGuid():N}", "sub");
+                Directory.CreateDirectory(elsewhere);
+                Directory.CreateSymbolicLink(path, elsewhere);
+                return $"{path}/../{backToTarget}";
         }
     }
 

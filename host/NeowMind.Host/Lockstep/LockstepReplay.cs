@@ -19,17 +19,17 @@ internal sealed record LockstepEnd(string Reason, RecordedInput? Next)
 /// </summary>
 internal static class LockstepReplay
 {
-    /// <param name="captureOut">给了就把宿主一侧的比对输入写到这里；不给就不采。</param>
-    /// <param name="framesOut">给了就把每一步的帧哈希写到这里。</param>
+    /// <param name="capture">给了就把宿主一侧的比对输入写到这里；不给就不采。</param>
+    /// <param name="frames">给了就把每一步的帧哈希写到这里。</param>
     /// <param name="arrange">只给核对场景：开局之后、第一个决策点之前布置局面。<c>lockstep</c> 命令不给。</param>
     /// <exception cref="HostFailure">宿主没能照记录走下去：<c>host_end</c> 已经写好（原因 <c>failure</c>）。</exception>
-    public static LockstepEnd Run(GameRuntime runtime, Vocabulary vocabulary, LockstepRecord record, long untilSeq, string? captureOut, string? framesOut, Action<RunSession>? arrange = null)
+    public static LockstepEnd Run(GameRuntime runtime, Vocabulary vocabulary, LockstepRecord record, long untilSeq, FileStream? capture, FileStream? frames, Action<RunSession>? arrange = null)
     {
         CharacterModel character = ModelDb.AllCharacters.FirstOrDefault(candidate => candidate.Id.ToString() == record.Character)
             ?? throw new HostFailure(ExitCode.LockstepRecord, $"对拍记录里的角色 {record.Character} 不是一个可选的角色。");
         RunSession session = new(runtime, vocabulary, Wire.DefaultEntityLimit, Wire.DefaultCandidateLimit);
 
-        using CaptureLog? log = captureOut == null ? null : new CaptureLog(captureOut);
+        using CaptureLog? log = capture == null ? null : new CaptureLog(capture);
         LockstepInputs inputs = new(record)
         {
             ApplyQueued = session.ApplyQueued,
@@ -86,10 +86,10 @@ internal static class LockstepReplay
             }
             catch (HostFailure failure)
             {
-                Finish(hooks, inputs, framesOut, "failure", failure.Message, steps);
+                Finish(hooks, inputs, frames, "failure", failure.Message, steps);
                 throw;
             }
-            Finish(hooks, inputs, framesOut, reason, message, steps);
+            Finish(hooks, inputs, frames, reason, message, steps);
             return new LockstepEnd(reason, inputs.Next);
         }
         finally
@@ -98,7 +98,7 @@ internal static class LockstepReplay
         }
     }
 
-    private static void Finish(LockstepHooks hooks, LockstepInputs inputs, string? framesOut, string reason, string? message, int steps)
+    private static void Finish(LockstepHooks hooks, LockstepInputs inputs, FileStream? frames, string reason, string? message, int steps)
     {
         hooks.Note("host_end", w =>
         {
@@ -116,9 +116,10 @@ internal static class LockstepReplay
                 w.WriteNull("next_record_kind");
             }
         });
-        if (framesOut != null)
+        if (frames != null)
         {
-            File.WriteAllText(framesOut, inputs.Frames);
+            frames.Write(System.Text.Encoding.UTF8.GetBytes(inputs.Frames));
+            frames.Flush();
         }
     }
 }

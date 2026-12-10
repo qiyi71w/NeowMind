@@ -1,41 +1,45 @@
 using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
 
 namespace NeowMind.Host;
 
 /// <summary>
-/// 一个路径指的是哪一个文件，用来判断要写的文件会不会盖掉要读的文件。存在的文件按设备号加 inode：
-/// 同一个路径、经符号链接的别名、硬链接的别名都是同一个。还不存在的按它将来所在目录的设备号加 inode 再加文件名
-/// （悬空的符号链接按它指向的路径），目录经符号链接到同一处的两个路径也是同一个。宿主只在 Linux 上跑。
+/// 一个文件是哪一个：设备号加 inode。同一个路径、经符号链接的别名、硬链接的别名都是同一个。宿主只在 Linux 上跑。
 /// </summary>
-internal readonly partial record struct FileIdentity(ulong Device, ulong Inode, string? Name)
+internal readonly partial record struct FileIdentity(ulong Device, ulong Inode)
 {
-    public static FileIdentity Of(string path)
+    /// <summary>已打开的文件。</summary>
+    public static FileIdentity Of(SafeFileHandle handle, string path)
     {
-        if (Stat(path) is (ulong device, ulong inode))
+        return Read(FstatNative((int)handle.DangerousGetHandle(), out StatHead head), head, path);
+    }
+
+    /// <summary>一个已有的文件，按 .NET 打开它时用的同一个路径（<see cref="Path.GetFullPath(string)" />）认。认不出就拒绝。</summary>
+    public static FileIdentity OfExisting(string path)
+    {
+        return Read(StatNative(Path.GetFullPath(path), out StatHead head), head, path);
+    }
+
+    private static FileIdentity Read(int result, StatHead head, string path)
+    {
+        if (result != 0)
         {
-            return new FileIdentity(device, inode, null);
+            throw new HostFailure(ExitCode.Usage, $"认不出 {path} 是哪一个文件（errno {Marshal.GetLastPInvokeError()}）。");
         }
-        if (new FileInfo(path).LinkTarget != null && File.ResolveLinkTarget(path, returnFinalTarget: true) is { } target)
-        {
-            path = target.FullName;
-        }
-        string directory = Path.GetDirectoryName(path) is { Length: > 0 } parent ? parent : ".";
-        return Stat(directory) is (ulong directoryDevice, ulong directoryInode)
-            ? new FileIdentity(directoryDevice, directoryInode, Path.GetFileName(path))
-            : new FileIdentity(0, 0, Path.GetFullPath(path));
+        return new FileIdentity(head.Device, head.Inode);
     }
 
     // x86-64 Linux 的 struct stat 开头是 st_dev、st_ino 两个 64 位数，整个结构 144 字节。
-    private static unsafe (ulong Device, ulong Inode)? Stat(string path)
+    [StructLayout(LayoutKind.Sequential, Size = 144)]
+    private struct StatHead
     {
-        byte* buffer = stackalloc byte[256];
-        if (StatNative(path, buffer) != 0)
-        {
-            return null;
-        }
-        return (*(ulong*)buffer, *(ulong*)(buffer + sizeof(ulong)));
+        public ulong Device;
+        public ulong Inode;
     }
 
-    [LibraryImport("libc.so.6", EntryPoint = "stat", StringMarshalling = StringMarshalling.Utf8)]
-    private static unsafe partial int StatNative(string path, byte* buffer);
+    [LibraryImport("libc.so.6", EntryPoint = "stat", StringMarshalling = StringMarshalling.Utf8, SetLastError = true)]
+    private static partial int StatNative(string path, out StatHead buffer);
+
+    [LibraryImport("libc.so.6", EntryPoint = "fstat", SetLastError = true)]
+    private static partial int FstatNative(int fd, out StatHead buffer);
 }

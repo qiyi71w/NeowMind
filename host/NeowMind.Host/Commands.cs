@@ -316,44 +316,13 @@ internal static class Commands
         }
 
         LockstepRecord record = LockstepRecord.Load(recordDir, untilSeq);
-        RefuseOverwritingRecord(recordDir, record, captureOut, framesOut);
+        using LockstepOutputs outputs = LockstepOutputs.Open(recordDir, record, captureOut, framesOut);
         GameRuntime runtime = GameRuntime.Start(gameDir, languageOverride: null, record.ProfileFiles);
         Vocabulary vocabulary = Vocabulary.Build(runtime.Pack);
         SelectionProbe.Install();
-        LockstepEnd end = LockstepReplay.Run(runtime, vocabulary, record, untilSeq, captureOut, framesOut);
+        LockstepEnd end = LockstepReplay.Run(runtime, vocabulary, record, untilSeq, outputs.Capture, outputs.Frames);
         Console.WriteLine($"lockstep_end reason={end.Reason} next_record_seq={end.NextSeq}");
         return 0;
-    }
-
-    // 输出与读过的记录（事件流、档案副本的各个文件）是同一个文件，或者两个输出是同一个文件时，在写任何东西之前拒绝：
-    // 写出去会盖掉要比的记录，或者后写的盖掉先写的。同一个文件按设备号加 inode 认，别名（符号链接、硬链接）也算。
-    private static void RefuseOverwritingRecord(string recordDir, LockstepRecord record, string? captureOut, string? framesOut)
-    {
-        (string Path, FileIdentity Id)[] inputs = record.Files.Select(static path => (path, FileIdentity.Of(path))).ToArray();
-        var outputs = new List<(string Flag, FileIdentity Id)>();
-        foreach ((string flag, string? output) in (ReadOnlySpan<(string, string?)>)[("--capture-out", captureOut), ("--frames-out", framesOut)])
-        {
-            if (output == null)
-            {
-                continue;
-            }
-            FileIdentity id = FileIdentity.Of(output);
-            foreach ((string input, FileIdentity inputId) in inputs)
-            {
-                if (inputId == id)
-                {
-                    throw new HostFailure(ExitCode.Usage, $"{flag} 和记录里的 {Path.GetRelativePath(recordDir, input)} 是同一个文件：写出去会盖掉要比的记录。");
-                }
-            }
-            foreach ((string other, FileIdentity otherId) in outputs)
-            {
-                if (otherId == id)
-                {
-                    throw new HostFailure(ExitCode.Usage, $"{flag} 和 {other} 是同一个文件：后写的会盖掉先写的。");
-                }
-            }
-            outputs.Add((flag, id));
-        }
     }
 
     // 核对用：开一局，停在 Neow 给出选项的地方，把选项键和游戏这时写下的存档存出来，与实机留下的比。

@@ -489,7 +489,7 @@ internal static class ScenarioChecks
         CharacterModel character = ModelDb.Character<Ironclad>();
         ArrangedShop recorded = new();
         string sideEvents = Path.Combine(dir, "record-side.jsonl");
-        using (CaptureLog log = new(sideEvents))
+        using (CaptureLog log = new(File.Create(sideEvents)))
         {
             LockstepHooks hooks = LockstepHooks.Install(log, static _ => { });
             RunSession session = new(scenario.Runtime, scenario.Vocabulary, Wire.DefaultEntityLimit, Wire.DefaultCandidateLimit);
@@ -543,7 +543,8 @@ internal static class ScenarioChecks
         };
         try
         {
-            LockstepEnd end = LockstepReplay.Run(scenario.Runtime, scenario.Vocabulary, record, untilSeq, Path.Combine(dir, "host.jsonl"), framesOut: null, arrange: s =>
+            using FileStream capture = File.Create(Path.Combine(dir, "host.jsonl"));
+            LockstepEnd end = LockstepReplay.Run(scenario.Runtime, scenario.Vocabulary, record, untilSeq, capture, frames: null, arrange: s =>
             {
                 replayed.Me = s.Me;
                 arrange(s, replayed);
