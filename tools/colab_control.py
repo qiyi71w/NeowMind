@@ -1561,15 +1561,15 @@ class Controller:
 
     @staticmethod
     def _group_archived(path: Path, point: str, files: dict[str, float], directories: dict[str, float]) -> bool:
-        """这一组的结果（path）写下之后，它的每局文件都打进了已经拉到或传过的包。旧格式的目录只记到秒：组的结果写在归档
-        开始的那一秒里也算。"""
+        """这一组的结果（path）写下之后，它的每局文件都打进了已经拉到或传过的包。旧格式的目录只记到秒，同一秒里组的结果
+        和归档开始分不清先后：结果要写在归档开始的那一秒之前才算。"""
         try:
             written = path.stat().st_mtime
             names = run_files(json.loads(path.read_text(encoding="utf-8")))
         except (OSError, ValueError, KeyError, TypeError):
             return False
         return all(
-            files.get(f"{point}/{name}", -1.0) >= written or directories.get(f"{point}/{name.split('/')[0]}", -1.0) >= int(written)
+            files.get(f"{point}/{name}", -1.0) >= written or directories.get(f"{point}/{name.split('/')[0]}", -1.0) > written
             for name in names
         )
 

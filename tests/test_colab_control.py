@@ -13,6 +13,7 @@ import subprocess
 import sys
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -1756,7 +1757,8 @@ def test_switching_to_an_empty_target_when_the_server_still_has_every_uploaded_f
     assert controller._transfers()["drive"] == b.drive_run
 
 
-def test_a_group_ended_after_the_last_archive_by_an_older_training_program_is_owed_again(world, tmp_path):
+@pytest.mark.parametrize("b_after_start", [0.8, 2.0], ids=["same-second", "later"])
+def test_a_group_ended_after_the_last_archive_by_an_older_training_program_is_owed_again(world, tmp_path, b_after_start):
     config = world.config()
     controller = colab_control.Controller(config)
     first_segment(config, config.mirror)
@@ -1766,6 +1768,8 @@ def test_a_group_ended_after_the_last_archive_by_an_older_training_program_is_ow
         for directory, suffix in (("records", "record"), ("states", "states"), ("decisions", "decisions")):
             (results / directory).mkdir(exist_ok=True)
             (results / directory / f"{name}.{suffix}").write_text("bytes")
+    earlier = time.time() - 5
+    os.utime(group_path(results, a), (earlier, earlier))
     # 早于"包里记文件名"的训练程序归档：包里是 A 的每局文件，索引只记每个目录打在哪个包里。
     archive_run(config.mirror, Storage(archive=tmp_path / "archive"))
     index = json.loads((config.mirror / "archive.json").read_text())
@@ -1775,9 +1779,9 @@ def test_a_group_ended_after_the_last_archive_by_an_older_training_program_is_ow
     tars = [tar for directory, entry in index["packed"].items() if directory.startswith("evaluations/") for tar in entry["tars"]]
     assert len(tars) == 3
     controller._save_transfers({"pulled": {}, "uploaded": {tar: "5 1" for tar in tars}})
-    # B 在那次归档之后才评完，它的每局文件只在丢掉的运行时上。
+    # B 在那次归档开始之后才评完（索引只记到秒：同一秒里的分不清先后），它的每局文件只在丢掉的运行时上。
     evaluated_group(results, b)
-    later = time.time() + 2
+    later = datetime.fromisoformat(index["last_archive"]["at"]).timestamp() + b_after_start
     os.utime(group_path(results, b), (later, later))
     (results / "summary.json").write_text("{}")
 
