@@ -1832,6 +1832,24 @@ def test_a_rolled_checkpoint_an_old_state_lists_does_not_authorize_deleting_a_sa
     assert "checkpoints/checkpoint-000001-resume.pt" not in controller._transfers()["uploaded"]
 
 
+def test_status_counts_only_uploads_confirmed_for_the_current_target_and_reports_the_rest_apart(world, tmp_path):
+    config = world.config()
+    config.run_directory.mkdir(parents=True, exist_ok=True)
+    ledger = {"segment-0001/segment.json": "5 1", "segment-0001/curve.json": "5 1"}
+    controller = colab_control.Controller(config)
+    controller._save_transfers({"pulled": {}, "uploaded": ledger, "drive": config.drive_run})
+    report = colab_control.status(config)
+    assert report["uploaded"] == 2 and "uploaded_unconfirmed" not in report
+
+    switched = world.config(drive=str(tmp_path / "drive-b"))
+    report = colab_control.status(switched)
+    assert report["uploaded"] == 0 and report["uploaded_unconfirmed"] == {"drive": config.drive_run, "files": 2}
+
+    controller._save_transfers({"pulled": {}, "uploaded": ledger})
+    report = colab_control.status(config)
+    assert report["uploaded"] == 0 and report["uploaded_unconfirmed"] == {"drive": None, "files": 2}
+
+
 def test_an_old_state_whose_uploaded_files_are_missing_from_the_target_halts_without_writing_or_trusting_them(world):
     config = world.config()
     record = first_segment(config, config.mirror)

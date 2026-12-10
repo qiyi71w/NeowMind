@@ -1851,15 +1851,21 @@ class Controller:
 
 
 def status(config: Config) -> dict:
+    """uploaded 只数确认传到当前目标的；上传账本记的是别的目标、或者是还没采纳的旧格式时，它记的已传数另报在
+    uploaded_unconfirmed 里（drive 是账本记的目标，旧格式是 None）。"""
     controller = Controller(config)
     transfers = controller._transfers()
-    return {
+    here = controller._uploaded_here(transfers)
+    report = {
         "state": controller.state.data,
         "stop_requested": controller.stop_requested(),
         "newest_checkpoint": newest_checkpoint(config.mirror / "checkpoints"),
         "pending_uploads": len(transfers["pulled"]),
-        "uploaded": len(transfers["uploaded"]),
+        "uploaded": len(here),
     }
+    if len(here) != len(transfers["uploaded"]):
+        report["uploaded_unconfirmed"] = {"drive": transfers.get("drive"), "files": len(transfers["uploaded"])}
+    return report
 
 
 def main(argv: list[str] | None = None) -> int:

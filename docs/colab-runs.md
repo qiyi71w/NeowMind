@@ -136,7 +136,7 @@ $nrconf{override_rc}{qr(^neowmind-colab@.+\.service$)} = 0;
 
 ```sh
 python3 colab_control.py run --config <配置>     # 管这一遍，直到走完或要作者处理
-python3 colab_control.py status --config <配置>  # 状态、最新检查点、还没传 Drive 的文件数
+python3 colab_control.py status --config <配置>  # 状态、最新检查点、还没传 Drive 的文件数、确认传到当前目标的文件数（上传账本记的是别的目标或还没采纳的旧格式时，它记的已传数另列在 uploaded_unconfirmed）
 python3 colab_control.py stop --config <配置>    # 按正常停下的方式停训练、拉完、停会话，然后停下等作者
 python3 colab_control.py resume --config <配置>  # 处理完之后清掉停下等作者的标记，再重启服务
 ```
