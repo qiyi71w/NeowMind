@@ -211,11 +211,15 @@ def other_admissions(results: Path, record: str) -> list[str]:
 
 def owed_groups(results: Path, kind: str, steps: int, group_size: int) -> list[Group]:
     """这份评测检查点上还欠着的组：要评、还没有结果的。已评完的组用的每组局数和这次的不一样时，组的序号换了含义：按它们
-    自己的每组局数算，都评完了就不欠；还欠着就抛 EvaluationRefused，补评要用原来的每组局数。"""
+    自己的每组局数算，都评完了就不欠；还欠着就抛 EvaluationRefused：补评要用原来的每组局数，要在这次的每组局数（另一把
+    钥匙）下重取这个点的读数用 evaluate --again。"""
     recorded = recorded_group_size(results)
     if recorded is not None and recorded != group_size:
         if any(not group_path(results, group).is_file() for group in evaluation_groups(kind, steps, recorded)):
-            raise EvaluationRefused(f"评测的设置和这个评测点上已评完的组不一样：group_size 从 {recorded!r} 变成 {group_size!r}")
+            raise EvaluationRefused(
+                f"评测的设置和这个评测点上已评完的组不一样：group_size 从 {recorded!r} 变成 {group_size!r}。补评要用原来的每组局数；"
+                "要在这次的每组局数下重取这个点的读数，用 evaluate --again"
+            )
         return []
     return [group for group in evaluation_groups(kind, steps, group_size) if not group_path(results, group).is_file()]
 

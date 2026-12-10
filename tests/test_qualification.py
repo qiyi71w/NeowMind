@@ -476,6 +476,34 @@ def test_groups_admitted_under_another_key_are_not_continued_by_an_ordinary_eval
     assert files(results(copied, FIRST)) == before and not history(copied, FIRST)
 
 
+@pytest.fixture(scope="module")
+def five_per_group_records(qualified: Qualified, tmp_path_factory) -> Path:
+    """另一个记录目录：上面那条通过记录，加上同一份资格检查点上每组 5 局（5 台宿主）那把钥匙的通过记录。"""
+    directory = tmp_path_factory.mktemp("five-per-group")
+    shutil.copytree(qualified.records, directory / "records")
+    done = qualified.qualify(directory / "records", directory / "work", "--hosts", "5", "--group-size", "5")
+    assert done.returncode == 0, done.stderr
+    return directory / "records"
+
+
+def test_a_point_stopped_half_way_under_another_group_size_points_both_ordinary_evaluations_to_again(qualified, copied, five_per_group_records, tmp_path):
+    # 第一个评测点在每组 4 局下评到一半停下；每组 5 局那把钥匙有自己的通过记录。
+    owe_first_evaluation(copied)
+    checkpoint, directory = copied / "checkpoints" / FIRST, results(copied, FIRST)
+    stop_when(command("evaluate", qualified, *qualified.qualification(), "--checkpoint", str(checkpoint)), qualified.environment(), lambda: len(groups(directory)) >= 2, tmp_path / "half.log")
+    half = files(directory)
+    five = ("--hosts", "5", "--group-size", "5")
+
+    # 单独评测的普通补评和训练命令补的都拒绝，旧组不动，提示用 --again。
+    for done in (evaluate(qualified, checkpoint, *five, records=five_per_group_records), train(qualified, copied, 2 * INTERVAL, *five, records=five_per_group_records)):
+        assert done.returncode == 1 and "group_size 从 4 变成 5" in done.stderr and "evaluate --again" in done.stderr, done.stderr
+        assert files(directory) == half and not history(copied, FIRST)
+    # 照提示加 --again：每组 5 局评完这个点，评到一半的那份进历史目录。
+    done = evaluate(qualified, checkpoint, *five, "--again", records=five_per_group_records)
+    assert done.returncode == 0, done.stderr
+    assert len(groups(directory)) == 2 * 500 // 5 and [files(kept) for kept in history(copied, FIRST)] == [half]
+
+
 def test_again_stopped_half_way_under_one_key_is_finished_by_again_under_the_next_key(qualified, copied, short_run_records):
     checkpoint = copied / "checkpoints" / FIRST
     original = published(qualified.records).name
