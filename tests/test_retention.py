@@ -17,6 +17,7 @@ from pathlib import Path
 import pytest
 
 from neowmind import files
+from neowmind.evaluation import RUN_EXPLORATION, RUN_FINAL
 from neowmind.retention import (
     RetentionError,
     Storage,
@@ -27,6 +28,7 @@ from neowmind.retention import (
     copy_files,
     copy_to_external,
     curve_rows,
+    end_pool_reads,
     estimate_run,
     keep_host_build,
     read_state,
@@ -358,14 +360,29 @@ def test_the_same_host_build_is_kept_once(tmp_path):
 
 
 def test_the_estimate_counts_evaluation_decisions_at_the_configured_candidate_limit():
-    # 最终那一遍 5 亿到 10 亿：10 个评测点各 1,000 局，另读的池合计 8,000 个种子（两个进阶各一遍），最大的一次评测连 7.5 亿步那次。
-    shape = {"rate": 30_000.0, "network_size": "192x4", "start_steps": 500_000_000, "target_steps": 1_000_000_000, "end_pool_seeds": 8_000}
+    # 最终那一遍 5 亿到 10 亿：10 个评测点各 1,000 局；7.5 亿和 10 亿各另读封存池 4,000 个种子（两个进阶各一遍）。
+    # 最大的一次评测是读封存池的那一次：1,000 + 8,000 局。
+    shape = {"rate": 30_000.0, "network_size": "192x4", "start_steps": 500_000_000, "target_steps": 1_000_000_000, "run_kind": RUN_FINAL}
     narrow = estimate_run(**shape, candidate_limit=128)
     wide = estimate_run(**shape, candidate_limit=256)
 
     # 每局按 1,000 步算，候选动作上限多 128 个，每步的分数和概率各多 128 个 float32：1,024 字节。
-    games, largest = 10 * 1_000 + 2 * 8_000, 1_000 + 2 * 8_000
-    assert narrow == estimate_run(**shape) and narrow["evaluation_games"] == games
-    assert wide["archive_bytes"] - narrow["archive_bytes"] == pytest.approx(1_024 * games * 1_000, abs=1)
-    assert wide["working_bytes"] - narrow["working_bytes"] == pytest.approx(1_024 * largest * 1_000, abs=1)
+    assert narrow == estimate_run(**shape) and narrow["evaluation_games"] == 10 * 1_000 + 2 * 8_000
+    assert wide["archive_bytes"] - narrow["archive_bytes"] == pytest.approx(26_624_000_000, abs=1)
+    assert wide["working_bytes"] - narrow["working_bytes"] == pytest.approx(9_216_000_000, abs=1)
     assert wide["backup_bytes"] == narrow["backup_bytes"]
+
+
+@pytest.mark.parametrize(
+    ("kind", "start", "target", "total", "largest"),
+    [
+        (RUN_EXPLORATION, 0, 430_000_000, 2_000, 2_000),
+        (RUN_EXPLORATION, 0, 429_999_999, 0, 0),
+        (RUN_FINAL, 0, 500_000_000, 4_000, 4_000),
+        (RUN_FINAL, 500_000_000, 1_000_000_000, 8_000, 4_000),
+        (RUN_FINAL, 750_000_000, 800_000_000, 0, 0),
+    ],
+)
+def test_the_estimate_counts_the_extra_pools_read_at_the_evaluation_points_after_the_start(kind, start, target, total, largest):
+    reads = end_pool_reads(kind, start, target)
+    assert (sum(reads), max(reads, default=0)) == (total, largest)

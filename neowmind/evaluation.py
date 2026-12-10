@@ -249,15 +249,20 @@ def owed_evaluations(out: Path, index: dict, group_size: int) -> list[dict]:
     return owed
 
 
+def _has_admitted_group(results: Path) -> bool:
+    """这个结果目录里有过了准入评的组（组的结果里记着放行它的通过记录）。"""
+    return any(json.loads(path.read_text(encoding="utf-8")).get(ADMITTED_BY) for path in (results / GROUPS).glob("*.json"))
+
+
 def admitted_evaluation_before(out: Path, index: dict, sequence: int) -> dict | None:
-    """这一遍里序号在 sequence 之前、最近一份过了准入评过的评测检查点的索引条目；没有时是 None。过了准入评的，它开发池
-    第一组的结果里记着放行它的通过记录。"""
+    """这一遍里序号在 sequence 之前、最近一份过了准入评过的评测检查点的索引条目；没有时是 None。过了准入评过的：结果目录里，
+    或者重评之前移走的历史目录里，有过了准入评的组，不论评完没有、评到了哪个池。复评要拿它存下的第一组比：重评还没评到
+    第一组时它存下的分数缺着，复评停下，不跳过它去和更早的比。"""
     for entry in reversed(_evaluated_automatically(index)):
         if entry["sequence"] >= sequence:
             continue
         results = results_directory(out, entry["name"])
-        # 第一组的文件名和每组局数无关，都是 g0000。
-        if any((found := read_group(results, group)) is not None and found.get(ADMITTED_BY) for group in first_groups(1)):
+        if any(_has_admitted_group(directory) for directory in (results, *results.parent.glob(f"{results.name}{HISTORY_SEPARATOR}*"))):
             return entry
     return None
 

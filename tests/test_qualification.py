@@ -10,6 +10,7 @@ import json
 import os
 import shutil
 import stat
+import signal
 import subprocess
 import sys
 import tarfile
@@ -23,11 +24,12 @@ import torch
 
 from qualified import GROUP, HOSTS, INTERVAL, PROCESS, REPO_ROOT, Qualified, fake_game
 from neowmind import qualify as qualify_module
-from neowmind.checkpoint import read_checkpoint
-from neowmind.evaluation import ADMITTED_BY, DEVELOPMENT, run_id, run_name
+from neowmind import report
+from neowmind.checkpoint import read_checkpoint, write_checkpoint
+from neowmind.evaluation import ADMITTED_BY, DEVELOPMENT, RUN_FINAL, run_id, run_name
 from neowmind.evaluation_pools import load_pools
-from neowmind.qualification import IMAGE_VARIABLE, NoRecord, Round, RecordExists, admit, key_name, publish, record_digest
-from neowmind.retention import ARCHIVE_VARIABLE, read_state
+from neowmind.qualification import IMAGE_VARIABLE, NoRecord, Round, RecordExists, admit, keep_round, key_name, publish, record_digest
+from neowmind.retention import ARCHIVE_VARIABLE, Storage, archive_run, copy_to_external, read_state
 from neowmind.train import current_key, read_environment
 
 SEEDS = load_pools()[DEVELOPMENT]
@@ -530,6 +532,199 @@ def test_packs_of_old_results_archived_before_again_are_found_from_the_history_a
     renewed = state["packed"][f"evaluations/{stem}/records"]["tar"]
     assert renewed not in digests and (destination / renewed).is_file() and not (results(copied, FIRST) / "records").exists()
     assert {tar: hashlib.sha256((destination / tar).read_bytes()).hexdigest() for tar in digests} == digests
+
+
+RUN = Path("runs/qualification-test")  # admitted 那一遍在存档里的目录
+STEM = Path(FIRST).stem
+
+
+def digest(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def packs(state: dict, directory: str) -> dict[str, list[str]]:
+    """归档索引里 directory 下各目录记着的包（这份内容分几次打的全部包），键是目录在 directory 下的相对路径。"""
+    prefix = f"{directory}/"
+    return {relative[len(prefix) :]: entry["tars"] for relative, entry in state["packed"].items() if relative.startswith(prefix)}
+
+
+def stop_when(arguments: list[str], environment: dict, ready, logs: Path) -> None:
+    """起一条命令，ready() 成立时发停下的命令，等它照常停下（退出码 0）。"""
+    with open(logs, "w") as log:
+        process = subprocess.Popen(arguments, cwd=REPO_ROOT, env=environment, stdout=log, stderr=log)
+        try:
+            deadline = time.monotonic() + 600
+            while not ready():
+                assert process.poll() is None and time.monotonic() < deadline, logs.read_text()[-500:]
+                time.sleep(0.05)
+            process.send_signal(signal.SIGTERM)
+            assert process.wait(timeout=300) == 0, logs.read_text()[-500:]
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+
+
+def point(directory: Path) -> report.Point | None:
+    """成绩报告从一遍的训练目录或存档里读的第一个评测点。"""
+    entry = read_state(directory)["checkpoints"][FIRST]
+    return report._read_point(directory, entry["run_kind"], entry)
+
+
+def test_each_history_indexes_only_the_packs_of_its_own_results(qualified, copied, tmp_path):
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    environment = {**qualified.environment(), ARCHIVE_VARIABLE: str(archive)}
+    checkpoint, directory = copied / "checkpoints" / FIRST, results(copied, FIRST)
+    canonical = f"evaluations/{STEM}"
+    destination = archive / RUN
+    evaluation = command("evaluate", qualified, *qualified.qualification(), "--checkpoint", str(checkpoint))
+    # 第一份结果：评完、归档；欠下两组再补评（又一次复评 recheck-0002）、归档：同一份结果分两次打了包。
+    assert archive_run(copied, Storage(archive=archive))["archived"]
+    (directory / "summary.json").unlink()
+    for name in ("development-a00-g0123", "development-a00-g0124"):
+        (directory / "groups" / f"{name}.json").unlink()
+    resumed = subprocess.run(evaluation, cwd=REPO_ROOT, env=environment, timeout=600, capture_output=True, text=True)
+    assert resumed.returncode == 0, resumed.stderr
+    first = packs(read_state(copied), canonical)
+    assert "rechecks/recheck-0002/records" in first and len(first["records"]) == 2
+    before = {tar: digest(destination / tar) for tars in first.values() for tar in tars}
+
+    # 两次重评：第一份结果移进第一个历史目录，第二份（只有一次复评）移进第二个。
+    done = subprocess.run([*evaluation, "--again"], cwd=REPO_ROOT, env=environment, timeout=600, capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    second = packs(read_state(copied), canonical)
+    assert "rechecks/recheck-0002/records" not in second and not {tar for tars in second.values() for tar in tars} & before.keys()
+    done = subprocess.run([*evaluation, "--again"], cwd=REPO_ROOT, env=environment, timeout=600, capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+
+    older, newer = history(copied, FIRST)
+    state = read_state(copied)
+    # 每个历史目录名下正好是它那份结果打的包（分几次打的都在），不混进别的那份的；旧包原样还在。
+    assert packs(state, f"evaluations/{older.name}") == first and packs(state, f"evaluations/{newer.name}") == second
+    assert {tar: digest(destination / tar) for tar in before} == before
+    assert all((destination / tar).is_file() for tars in second.values() for tar in tars)
+
+
+@pytest.mark.parametrize("key", ["same", "another"])
+def test_an_again_stopped_half_way_reads_the_same_from_the_external_disk_as_from_the_archive(qualified, copied, short_run_records, tmp_path, key):
+    store, external = Storage(archive=tmp_path / "disk"), tmp_path / "external"
+    store.archive.mkdir()
+    assert archive_run(copied, store)["archived"]
+    copy_to_external(store, str(external))
+    directory = results(copied, FIRST)
+    extra, records = ((), None) if key == "same" else (("--step-limit", "9"), short_run_records)
+    arguments = [*command("evaluate", qualified, *qualified.qualification(records), "--checkpoint", str(copied / "checkpoints" / FIRST)), "--again", *extra]
+
+    stop_when(arguments, qualified.environment(), lambda: bool(history(copied, FIRST)) and len(groups(directory)) >= 2, tmp_path / "again.log")
+    assert archive_run(copied, store)["archived"]
+    copy_to_external(store, str(external))
+
+    # 外置硬盘上和存档里一样：只有新结果评完的组，这个点没评完；旧结果从历史目录取得到。
+    primary, outside = point(store.archive / RUN), point(external / RUN)
+    assert 0 < primary.groups_done < primary.groups and not primary.complete
+    assert (outside.groups_done, outside.complete, outside.qualifications) == (primary.groups_done, False, primary.qualifications)
+    [kept] = history(copied, FIRST)
+    assert len(groups(external / RUN / "evaluations" / kept.name)) == 2 * 500 // GROUP
+
+
+def test_packs_of_a_run_restored_from_the_archive_stay_findable_after_again(qualified, copied, tmp_path):
+    # 训练目录从完整存档放回来（外置硬盘上的那一份），在它上面 归档 → 重评 → 归档。
+    store, external = Storage(archive=tmp_path / "disk"), tmp_path / "external"
+    store.archive.mkdir()
+    assert archive_run(copied, store)["archived"]
+    copy_to_external(store, str(external))
+    restored, destination = external / RUN, store.archive / RUN
+    assert archive_run(restored, store)["archived"]
+    names = ("records", "states", "decisions")
+    before = {name: digest(destination / read_state(destination)["packed"][f"evaluations/{STEM}/{name}"]["tar"]) for name in names}
+
+    done = evaluate(qualified, restored / "checkpoints" / FIRST, "--again")
+    assert done.returncode == 0, done.stderr
+    assert archive_run(restored, store)["archived"]
+
+    # 按存档自己的归档索引从历史目录找旧结果的包：都在，内容没变。
+    [old] = history(restored, FIRST)
+    state = read_state(destination)
+    for name in names:
+        referred = destination / state["packed"][f"evaluations/{old.name}/{name}"]["tar"]
+        assert referred.is_file() and digest(referred) == before[name]
+
+
+def test_a_report_read_across_an_again_gives_no_mixed_reading(qualified, copied, short_run_records, monkeypatch):
+    read = report.read_group
+    switched = False
+
+    def across_switch(directory, group):
+        # 读完第一组之后真的重评一次（换钥匙）：结果目录换成新的一份。
+        nonlocal switched
+        found = read(directory, group)
+        if found is not None and not switched:
+            switched = True
+            done = evaluate(qualified, copied / "checkpoints" / FIRST, "--again", "--step-limit", "9", records=short_run_records)
+            assert done.returncode == 0, done.stderr
+        return found
+
+    monkeypatch.setattr(report, "read_group", across_switch)
+    with pytest.raises(report.ReportError, match="换了一份"):
+        point(copied)
+    assert switched
+    # 不再换的时候照常读：只有新的那一份。
+    monkeypatch.setattr(report, "read_group", read)
+    found = point(copied)
+    assert found.complete and found.qualifications == admitted_by(results(copied, FIRST))
+
+
+def final_points(qualified: Qualified, out: Path) -> list[str]:
+    """把 out 改成最终那一遍走到 8 亿步：7 亿、7.5 亿、8 亿三个评测检查点（权重同第一个评测检查点），都按当前钥匙评完。
+    开发池的组和存下的第一组照抄第一个评测点的；7.5 亿另读封存池，那几组照写（每局死亡），记着放行它的通过记录。"""
+    record = published(qualified.records)
+    keep_round(out, json.loads(record.read_bytes()))
+    source = results(out, FIRST)
+    settings = groups(source)["development-a10-g0000"]["settings"]
+    names = []
+    for sequence, steps in ((2, 700_000_000), (3, 750_000_000), (4, 800_000_000)):
+        saved = read_checkpoint(out / "checkpoints" / FIRST)
+        del saved["format"]
+        saved["identity"]["structure"]["run_kind"] = RUN_FINAL
+        saved["state"]["simulation_steps"] = steps
+        name = f"checkpoint-{sequence:06d}-evaluation.pt"
+        write_checkpoint(out / "checkpoints", name, saved)
+        shutil.copytree(source, results(out, name))
+        (results(out, name) / "summary.json").unlink()
+        names.append(name)
+    run = {"end_reason": "death", "total_floor": 6, "steps": 12} | dict.fromkeys(("entered_second_act", "entered_third_act", "reached_final_boss"), False)
+    for ascension in (10, 0):
+        for index in range(4_000 // GROUP):
+            group = {"settings": settings, "runs": [run] * GROUP, "evaluation_steps": 12 * GROUP, "started_at": 0.0, "seconds": 0.0, ADMITTED_BY: record.name}
+            (results(out, names[1]) / "groups" / f"sealed-a{ascension:02d}-g{index:04d}.json").write_text(json.dumps(group))
+    return names
+
+
+def test_a_recheck_does_not_skip_a_point_whose_again_stopped_before_its_first_group(qualified, copied, tmp_path):
+    seven, middle, eight = final_points(qualified, copied)
+    directory = results(copied, middle)
+    # 7.5 亿重评：先评封存池，评了几组、开发池还没开始就照常停下。
+    stop_when(
+        [*command("evaluate", qualified, *qualified.qualification(), "--checkpoint", str(copied / "checkpoints" / middle)), "--again"],
+        qualified.environment(),
+        lambda: bool(history(copied, middle)) and len(list((directory / "groups").glob("sealed-*.json"))) >= 2,
+        tmp_path / "again.log",
+    )
+    assert not list((directory / "groups").glob("development-*.json")) and not (directory / "first-group").exists()
+    before = files(results(copied, eight))
+
+    # 8 亿重评：最近的 7.5 亿存下的第一组还缺着，复评停下，不和 7 亿比；8 亿原来的结果不动。
+    done = evaluate(qualified, copied / "checkpoints" / eight, "--again")
+
+    assert done.returncode == 5 and "存下的第一组分数读不出" in done.stderr and seven not in done.stderr, done.stderr
+    assert files(results(copied, eight)) == before and not history(copied, eight)
+
+    # 7.5 亿接着评完之后，8 亿和它比。
+    finished = evaluate(qualified, copied / "checkpoints" / middle)
+    assert finished.returncode == 0, finished.stderr
+    done = evaluate(qualified, copied / "checkpoints" / eight, "--again")
+    assert done.returncode == 0 and f"复评和上一个评测检查点 {middle} 存下的第一组逐位相同" in done.stderr, done.stderr
 
 
 # ---- 资格生成 ----
