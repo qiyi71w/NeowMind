@@ -1099,6 +1099,9 @@ def evaluate_checkpoint(
     key = current_key(arguments, read_environment(arguments.device != "cpu"), identity["structure"]["network_size"])
     check_formal_evaluation(entry["run_kind"], identity, key)
     path, record = admit(arguments.qualification_records, arguments.qualification_checkpoint, key)
+    # 正式训练先查这次的通过记录和这一遍是不是同一轮资格：轮次不对是要找作者的事，不让"别的钥匙已有组"的提示盖住它。
+    if formal:
+        keep_round(out, record)
     others = other_admissions(results, path.name)
     if again and not others:
         check_finished(results, entry, arguments.group_size)
@@ -1107,8 +1110,6 @@ def evaluate_checkpoint(
             f"{name} 上已评的组是另一把钥匙下准入的（放行它们的通过记录：{'、'.join(other or '无' for other in others)}；这次是 {path.name}）："
             "不混着补评。要在这把钥匙下重取这份检查点的读数，用 evaluate --again"
         )
-    if formal:
-        keep_round(out, record)
     host = expected_host(key)
     staging = again_directory(results) if again else results
     stopped = recheck(arguments, signals, out, index, entry, record, host, staging / RECHECKS)

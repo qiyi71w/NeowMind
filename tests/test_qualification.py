@@ -22,7 +22,7 @@ from pathlib import Path
 import pytest
 import torch
 
-from qualified import GROUP, HOSTS, INTERVAL, PROCESS, REPO_ROOT, Qualified, fake_game
+from qualified import GROUP, HOSTS, INTERVAL, PROCESS, REPO_ROOT, Qualified, build, fake_game
 from neowmind import qualify as qualify_module
 from neowmind import report
 from neowmind.checkpoint import read_checkpoint, write_checkpoint
@@ -748,6 +748,32 @@ def final_points(qualified: Qualified, out: Path) -> list[str]:
             group = {"settings": settings, "runs": [run] * GROUP, "evaluation_steps": 12 * GROUP, "started_at": 0.0, "seconds": 0.0, ADMITTED_BY: record.name}
             (results(out, names[1]) / "groups" / f"sealed-a{ascension:02d}-g{index:04d}.json").write_text(json.dumps(group))
     return names
+
+
+def test_a_formal_evaluation_let_through_by_another_round_is_refused_for_the_round_before_the_key(qualified, copied, tmp_path, monkeypatch):
+    seven, _, _ = final_points(qualified, copied)
+    checkpoint, directory = copied / "checkpoints" / seven, results(copied, seven)
+    (directory / "groups" / "development-a00-g0124.json").unlink()
+    before = files(directory)
+    # 另一轮资格：另一份正常生成的资格检查点。两轮各在新的运行时镜像下做一次资格生成，这把新钥匙两轮都有通过记录。
+    (tmp_path / "another-round").mkdir()
+    other = build(tmp_path / "another-round")
+    assert digest(other.checkpoint) != digest(qualified.checkpoint)
+    monkeypatch.setenv(IMAGE_VARIABLE, "release-colab_another-image")
+    wrong, right = tmp_path / "wrong-round", tmp_path / "right-round"
+    shutil.copytree(other.records, wrong)
+    shutil.copytree(qualified.records, right)
+    assert other.qualify(wrong, tmp_path / "wrong-work").returncode == 0
+    assert qualified.qualify(right, tmp_path / "right-work").returncode == 0
+
+    # 另一轮的记录：先指出轮次不同（退出码 5），不是"别的钥匙已有组"，结果不动。
+    done = run(command("evaluate", qualified, *other.qualification(wrong), "--checkpoint", str(checkpoint)), qualified)
+    assert done.returncode == 5 and "资格检查点" in done.stderr and "不同" in done.stderr and "--again" not in done.stderr, done.stderr
+    assert files(directory) == before and not history(copied, seven)
+    # 这一轮在新钥匙下的记录：普通补评才因别的钥匙已有组拒绝，提示 --again。
+    done = evaluate(qualified, checkpoint, records=right)
+    assert done.returncode == 1 and "另一把钥匙下准入的" in done.stderr and "--again" in done.stderr, done.stderr
+    assert files(directory) == before and not history(copied, seven)
 
 
 def test_a_recheck_does_not_skip_a_point_whose_again_stopped_before_its_first_group(qualified, copied, tmp_path):
