@@ -111,7 +111,8 @@ NEOWMIND_GAME_DIR="$root/game" "$root/host/neowmind-host" list-interventions | t
 echo SETUP_OK
 """
 
-# 运行时上：后台起训练命令，脱离这条 SSH；记下外层脚本和训练程序的进程号，训练程序退出时把退出码写进 train.exit。
+# 运行时上：后台起训练命令，脱离这条 SSH；记下外层脚本和训练程序的进程号，训练程序退出时把退出码写进 train.exit。存档
+# 目录是暂存区（NEOWMIND_ARCHIVE_STAGING=1）：包由服务器拉走，换会话后新运行时上没有，归档不核对它们都在。
 LAUNCH_SCRIPT = r"""
 set -euo pipefail
 root=$1 log=$2
@@ -126,7 +127,7 @@ wait $!
 echo $? > "$NWM_ROOT/train.exit.tmp"
 mv "$NWM_ROOT/train.exit.tmp" "$NWM_ROOT/train.exit"
 EOF
-NWM_ROOT=$root NWM_LOG=$log NEOWMIND_GAME_DIR=$root/game NEOWMIND_ARCHIVE_DIR=$root/archive \
+NWM_ROOT=$root NWM_LOG=$log NEOWMIND_GAME_DIR=$root/game NEOWMIND_ARCHIVE_DIR=$root/archive NEOWMIND_ARCHIVE_STAGING=1 \
   setsid nohup bash "$root/run-train.sh" "$@" </dev/null >/dev/null 2>&1 &
 for _ in $(seq 300); do [ -s "$root/train.pid" ] && break; sleep 0.1; done
 cat "$root/train.pid"
@@ -162,12 +163,13 @@ while IFS= read -r -d '' directory; do
 done
 """
 
-# 运行时上：补做训练程序收场时没做成的归档。
+# 运行时上：补做训练程序收场时没做成的归档。运行时上的存档目录是暂存区（包由服务器拉走），和起训练时一样标明，归档不核对
+# 归档索引列着的包都在那里。
 ARCHIVE_SCRIPT = r"""
 set -euo pipefail
 root=$1 out=$2
 cd "$root/src"
-NEOWMIND_ARCHIVE_DIR="$root/archive" .venv/bin/python -m neowmind.retention archive --out "$out" >/dev/null
+NEOWMIND_ARCHIVE_DIR="$root/archive" NEOWMIND_ARCHIVE_STAGING=1 .venv/bin/python -m neowmind.retention archive --out "$out" >/dev/null
 """
 
 

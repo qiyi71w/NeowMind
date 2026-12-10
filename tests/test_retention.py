@@ -20,6 +20,7 @@ from neowmind import files
 from neowmind import evaluation
 from neowmind.evaluation import RUN_EXPLORATION, RUN_FINAL
 from neowmind.retention import (
+    STAGING_VARIABLE,
     RetentionError,
     Storage,
     annotate,
@@ -159,9 +160,63 @@ def test_records_whose_pack_is_gone_from_the_archive_are_packed_again_before_the
     entry = {"segment": 2, "resumed_simulation_steps": 0, "lost_seconds": 1.0, "lost_simulation_steps": 0}
     (out / "interruptions.jsonl").write_text(json.dumps(entry) + "\n")
 
-    archive_run(out, Storage(archive=archive))
+    report = archive_run(out, Storage(archive=archive))
 
-    assert "records/run-1.json" in packed_names(archive / "runs" / "s" / "segment-0002") or (killed / "records" / "run-1.json").is_file()
+    # 包里的文件都还在训练目录里：另打一个包，照常归档，索引里不再列着不在盘上的那个包名。
+    destination = archive / "runs" / "s"
+    assert report["archived"] and "records/run-1.json" in packed_names(destination / "segment-0002")
+    state = read_state(destination)
+    assert state["last_archive"]["archived"]
+    assert all((destination / tar).is_file() for entry in state["packed"].values() for tar in entry["tars"])
+
+
+def evaluation_archived_once(out: Path, archive: Path) -> Path:
+    """一遍训练归档过一次：评测点的一组对局记录打进了包，从训练目录清掉。返回存档里这一遍的目录。"""
+    finished_run(out)
+    records = out / "evaluations" / "point-1" / "records"
+    records.mkdir(parents=True)
+    (records / "a.json").write_bytes(b"aaaa")
+    assert archive_run(out, Storage(archive=archive))["archived"]
+    assert not records.exists()
+    return archive / "runs" / "s"
+
+
+def test_a_pack_gone_from_the_archive_whose_games_are_only_in_it_is_reported_and_nothing_is_archived(tmp_path):
+    out, archive = tmp_path / "out", tmp_path / "archive"
+    destination = evaluation_archived_once(out, archive)
+    (destination / "evaluations" / "point-1" / "records.tar.zst").unlink()
+    # 同一个评测点又写下一组：旧包里那一局已经清掉，只在那个不在了的包里。
+    (out / "evaluations" / "point-1" / "records").mkdir()
+    (out / "evaluations" / "point-1" / "records" / "b.json").write_bytes(b"bbbb")
+    before = read_state(out)
+
+    with pytest.raises(RetentionError, match=re.escape("evaluations/point-1/records.tar.zst")):
+        archive_run(out, Storage(archive=archive))
+
+    assert read_state(out) == before and (out / "evaluations" / "point-1" / "records" / "b.json").is_file()
+    assert not (destination / "evaluations" / "point-1" / "records.2.tar.zst").exists()
+
+
+@pytest.mark.parametrize("staging", [False, True])
+def test_switching_to_an_empty_archive_disk_is_refused_with_the_missing_packs_unless_it_is_staging(tmp_path, staging):
+    out = tmp_path / "out"
+    evaluation_archived_once(out, tmp_path / "old")
+    indexed = sorted(tar for entry in read_state(out)["packed"].values() for tar in entry["tars"])
+    new = Storage(archive=tmp_path / "new", staging=staging)
+    new.archive.mkdir()
+
+    if staging:
+        # Colab 运行时上的存档目录是暂存区：包被拉走了，不核对，照旧归档。
+        assert archive_run(out, new)["archived"]
+        return
+    with pytest.raises(RetentionError) as refused:
+        archive_run(out, new)
+    assert indexed and all(tar in str(refused.value) for tar in indexed)
+    assert not (tmp_path / "new" / "runs" / "s" / "archive.json").exists()
+
+
+def test_the_staging_mark_is_read_from_the_environment():
+    assert Storage.from_environment({STAGING_VARIABLE: "1"}).staging and not Storage.from_environment({}).staging
 
 
 def test_partial_records_of_crashed_hosts_are_packed_with_the_segment_and_the_evaluation_before_they_are_cleared(tmp_path):

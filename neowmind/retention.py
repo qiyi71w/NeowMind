@@ -84,6 +84,8 @@ ARCHIVE_VARIABLE = "NEOWMIND_ARCHIVE_DIR"
 BACKUP_VARIABLE = "NEOWMIND_BACKUP_DIR"
 LOCKSTEP_VARIABLE = "NEOWMIND_LOCKSTEP_DIR"
 WORKING_DISKS_VARIABLE = "NEOWMIND_WORKING_DISKS"
+# 设成 1：存档的目录是暂存区，包会被别处拉走（Colab 运行时上），归档不核对归档索引列着的包都在这个目录里。
+STAGING_VARIABLE = "NEOWMIND_ARCHIVE_STAGING"
 
 
 class RetentionError(Exception):
@@ -103,12 +105,14 @@ class Storage:
     robocopy 写，由 Google Drive 桌面版同步上去，WSL 里不存任何凭据；也可以是 WSL 里挂上的路径。
     lockstep：对拍记录和比对结果的目录。
     working_disks：另外几处限制训练目录可用空间的盘，例如 WSL 的虚拟磁盘文件所在的那个 Windows 盘。
+    staging：archive 是暂存区（Colab 运行时上的存档目录），里面的包会被拉走：归档不核对索引列着的包都在那里。
     """
 
     archive: Path | None = None
     backup: str | None = None
     lockstep: Path | None = None
     working_disks: tuple[Path, ...] = ()
+    staging: bool = False
 
     @classmethod
     def from_environment(cls, environ: Mapping[str, str] = os.environ) -> Storage:
@@ -117,7 +121,7 @@ class Storage:
             return Path(value) if value else None
 
         disks = tuple(Path(part) for part in environ.get(WORKING_DISKS_VARIABLE, "").split(os.pathsep) if part)
-        return cls(path(ARCHIVE_VARIABLE), environ.get(BACKUP_VARIABLE) or None, path(LOCKSTEP_VARIABLE), disks)
+        return cls(path(ARCHIVE_VARIABLE), environ.get(BACKUP_VARIABLE) or None, path(LOCKSTEP_VARIABLE), disks, environ.get(STAGING_VARIABLE) == "1")
 
 
 # ---- 训练目录 ----
@@ -855,6 +859,46 @@ def _in_pack(state: dict, relative: str, listing: str, destination: Path) -> boo
     return packed is not None and packed["listing"] == listing and (destination / packed["tar"]).is_file()
 
 
+def _still_in_directory(directory: Path, entry: dict, tar: str, listing: str) -> bool:
+    """一个不在了的包里的文件都还在训练目录的这个目录里（这次整个目录另打一个包）：包里记了文件名的按名字看；没记的，只有
+    它是这份内容最新的那个包、目录的文件清单和打它时一样才算。"""
+    member = (entry.get("members") or {}).get(tar)
+    if member is not None:
+        return all((directory / name).is_file() for name in member["files"])
+    return tar == entry["tar"] and entry["listing"] == listing
+
+
+def _account_for_packs(out: Path, destination: Path, state: dict, bulks: list[tuple[str, list[Path], int, str]], carried: list[str]) -> None:
+    """归档索引列着的包都要在另一块盘上，或者这次从训练目录照原名拷过去（训练目录是从完整副本放回来的）。不在的包里的
+    文件都还在训练目录里、这次另打进新包的，从索引里去掉那个包名。剩下的就是换了一块没有它们的盘：不补，抛 RetentionError
+    列出这块盘上缺的全部包，什么都不拷。"""
+    listings = {relative: listing for relative, _, _, listing in bulks}
+    absent: list[str] = []
+    healed: dict[str, list[str]] = {}
+    lost = False
+    for relative, entry in state["packed"].items():
+        for tar in entry["tars"]:
+            if (destination / tar).is_file():
+                continue
+            absent.append(tar)
+            if tar in carried:
+                continue
+            if relative in listings and _still_in_directory(out / relative, entry, tar, listings[relative]):
+                healed.setdefault(relative, []).append(tar)
+            else:
+                lost = True
+    if lost:
+        raise RetentionError(
+            f"存档的目录 {destination} 上没有归档索引列着的 {len(absent)} 个包：{'、'.join(sorted(absent))}。换了存档盘时，先把原来那块盘"
+            "（或外置硬盘上的完整副本）上这一遍的目录整个拷过去，再归档"
+        )
+    for relative, tars in healed.items():
+        entry = state["packed"][relative]
+        entry["tars"] = [tar for tar in entry["tars"] if tar not in tars]
+        if "members" in entry:
+            entry["members"] = {tar: member for tar, member in entry["members"].items() if tar not in tars}
+
+
 # ---- 归档 ----
 
 
@@ -1185,6 +1229,8 @@ def archive_run(out: Path, storage: Storage) -> dict:
         raise RetentionError(f"存档的目录 {destination} 和训练目录 {out} 是同一处或者套在一起")
     _claim(destination, first)
     files, bulks, carried = _plan(out, destination, state)
+    if not storage.staging:
+        _account_for_packs(out, destination, state, bulks, carried)
     needed = sum((out / relative).stat().st_size for relative in [*files, *carried]) + sum(size for _, _, size, _ in bulks)
     available = free_bytes([destination]) - ARCHIVE_MARGIN_BYTES
     if needed > available:

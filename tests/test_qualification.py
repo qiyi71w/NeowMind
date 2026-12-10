@@ -701,6 +701,26 @@ def test_a_run_restored_from_the_archive_and_archived_to_a_new_disk_has_every_in
     assert not tars & state["copied"].keys()
 
 
+def test_a_run_restored_and_evaluated_again_is_not_archived_to_a_new_disk_and_the_missing_packs_are_named(qualified, copied, tmp_path):
+    # 训练目录从完整存档放回来，重评，评测收场时归档到一块新的空盘：重评把放回来的包随结果目录改了名，新盘上没有、照原名
+    # 也拷不过去。不报已归档，写明缺的包；评测本身照常收场。
+    store, external, fresh = Storage(archive=tmp_path / "disk"), tmp_path / "external", tmp_path / "new"
+    store.archive.mkdir()
+    fresh.mkdir()
+    assert archive_run(copied, store)["archived"]
+    copy_to_external(store, str(external))
+    restored = external / RUN
+    arguments = [*command("evaluate", qualified, *qualified.qualification(), "--checkpoint", str(restored / "checkpoints" / FIRST)), "--again"]
+
+    done = subprocess.run(arguments, cwd=REPO_ROOT, env={**qualified.environment(), ARCHIVE_VARIABLE: str(fresh)}, timeout=600, capture_output=True, text=True)
+
+    assert done.returncode == 0, done.stderr
+    missing = sorted(tar for entry in read_state(restored)["packed"].values() for tar in entry["tars"] if not (fresh / RUN / tar).is_file())
+    assert "归档没做完" in done.stderr and history(restored, FIRST)
+    assert missing and all(tar in done.stderr for tar in missing), done.stderr
+    assert not (fresh / RUN / "archive.json").exists()
+
+
 def test_an_archive_failing_while_copying_the_history_keeps_a_copy_of_every_archived_group(qualified, copied, tmp_path, monkeypatch):
     store = Storage(archive=tmp_path / "disk")
     store.archive.mkdir()
