@@ -1395,13 +1395,13 @@ def segment_records(config):
 
 def test_raising_the_target_of_a_completed_run_continues_from_its_end_and_adds_to_its_archive(world):
     short = world.config(train_arguments=("--target-steps", "1000"))
-    assert colab_control.main(["run", "--config", str(write_config(short))]) == 0
+    assert bounded(world, lambda: colab_control.main(["run", "--config", str(write_config(short))])) == 0
     assert control_state(short)["completed"]["target_steps"] == 1000
     before = {name for name in drive_files(world, short) if not name.startswith("checkpoints/")}
 
     # 同一个流名、同样的配置，只把目标调大。
     longer = world.config(train_arguments=("--target-steps", "2000"))
-    assert colab_control.main(["run", "--config", str(write_config(longer))]) == 0
+    assert bounded(world, lambda: colab_control.main(["run", "--config", str(write_config(longer))])) == 0
 
     state = control_state(longer)
     assert len(world.colab()["attempts"]) == 2 and state["completed"]["target_steps"] == 2000 and not state["halted"]
@@ -1415,26 +1415,26 @@ def test_raising_the_target_of_a_completed_run_continues_from_its_end_and_adds_t
 def test_running_a_completed_run_again_with_the_same_target_grabs_nothing(world):
     config = world.config(train_arguments=("--target-steps", "1000"))
     path = write_config(config)
-    assert colab_control.main(["run", "--config", str(path)]) == 0
+    assert bounded(world, lambda: colab_control.main(["run", "--config", str(path)])) == 0
 
-    assert colab_control.main(["run", "--config", str(path)]) == 0
+    assert bounded(world, lambda: colab_control.main(["run", "--config", str(path)])) == 0
 
     assert len(world.colab()["attempts"]) == 1 and control_state(config)["completed"]
 
 
 def test_an_old_completed_record_without_its_target_counts_the_steps_the_mirror_reached(world):
     config = world.config(train_arguments=("--target-steps", "1000"))
-    assert colab_control.main(["run", "--config", str(write_config(config))]) == 0
+    assert bounded(world, lambda: colab_control.main(["run", "--config", str(write_config(config))])) == 0
     # 旧格式的完成记录不记目标。
     state = control_state(config)
     del state["completed"]["target_steps"]
     (config.run_directory / "control.json").write_text(json.dumps(state))
 
-    assert colab_control.main(["run", "--config", str(write_config(config))]) == 0
+    assert bounded(world, lambda: colab_control.main(["run", "--config", str(write_config(config))])) == 0
     assert len(world.colab()["attempts"]) == 1
 
     longer = world.config(train_arguments=("--target-steps", "2000"))
-    assert colab_control.main(["run", "--config", str(write_config(longer))]) == 0
+    assert bounded(world, lambda: colab_control.main(["run", "--config", str(write_config(longer))])) == 0
     assert len(world.colab()["attempts"]) == 2 and segment_records(longer)[-1]["simulation_steps"] == 2000
 
 
@@ -1444,7 +1444,7 @@ def test_an_old_completed_record_of_a_probe_that_wrote_no_checkpoint_does_not_gr
     state = {"halted": None, "completed": {"at": 1.0, "detail": "训练段 1 以 probe_finished 收场"}, "session": None, "sessions": [], "losses": {"count": 0, "checkpoint": None}}
     (config.run_directory / "control.json").write_text(json.dumps(state))
 
-    assert colab_control.Controller(config).run() == 0
+    assert bounded(world, colab_control.Controller(config).run) == 0
 
     assert world.colab()["attempts"] == [] and control_state(config)["completed"]
 
@@ -1466,28 +1466,56 @@ os.execv(trainer, [trainer, *arguments])
 '''
 
 
+class SkippingClock:
+    """控制端看到的 time 模块：time() 加上 offset 秒，别的照旧。"""
+
+    offset = 0.0
+
+    def time(self):
+        return time.time() + self.offset
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+
 def test_a_forked_trial_is_continued_without_fork_from_once_it_has_its_own_checkpoints(world, monkeypatch, tmp_path):
     guard = tmp_path / "fork-guard"
     guard.write_text(FORK_GUARD.replace("TRAINER_PATH", repr(str(world.colab_binary.parent / "trainer"))))
     guard.chmod(0o755)
     install_trainer(monkeypatch, guard)
-    launches = []
+    launches, delayed = [], []
     script = colab_control.Connection.script
 
     def recording(self, body, *arguments, timeout=600):
         if body == colab_control.LAUNCH_SCRIPT:
             launches.append(list(arguments[2:]))
+        elif not launches and not delayed:
+            # 第一台准备得慢：换会话只看检查点到没到，不看准备花了多久。
+            delayed.append(body)
+            time.sleep(3)
         return script(self, body, *arguments, timeout=timeout)
 
     monkeypatch.setattr(colab_control.Connection, "script", recording)
-    # 扫描试跑：从另一条运行的检查点分出，会话按时长换一台，一个会话跑不完。
+    # 扫描试跑：从另一条运行的检查点分出，一个会话跑不完。第一个会话拉到它自己的第一份检查点时，控制端看到的时钟跳过
+    # 会话时长，按时长换一台。
     source = "/content/out/screen-128x4/checkpoints/checkpoint-000042-evaluation.pt"
-    config = world.config(train_arguments=("--target-steps", "8000", "--fork-from", source), session_hours=2.0 / 3600)
+    config = world.config(train_arguments=("--target-steps", "8000", "--fork-from", source))
+    clock = SkippingClock()
+    monkeypatch.setattr(colab_control, "time", clock)
+    pull = colab_control.Controller.pull
 
-    assert colab_control.Controller(config).run() == 0
+    def pulling(self, *arguments, **options):
+        result = pull(self, *arguments, **options)
+        if not clock.offset and list((config.mirror / "checkpoints").glob("checkpoint-*-resume.pt")):
+            clock.offset = config.session_hours * 3600
+        return result
+
+    monkeypatch.setattr(colab_control.Controller, "pull", pulling)
+
+    assert bounded(world, colab_control.Controller(config).run) == 0
 
     state = control_state(config)
-    assert state["completed"] and not state["halted"] and len(launches) >= 2
+    assert state["completed"] and not state["halted"] and len(launches) >= 2 and delayed
     # 第一个会话还没有自己的检查点，从来源分出；之后的会话从自己的检查点接着训。
     assert launches[0][-2:] == ["--fork-from", source]
     assert all("--fork-from" not in launch for launch in launches[1:])
@@ -1704,7 +1732,7 @@ def test_a_final_archive_index_that_did_not_reach_the_archive_is_uploaded_from_t
     install_trainer(monkeypatch, trainer)
     config = world.config()
 
-    assert colab_control.Controller(config).run() == 0
+    assert bounded(world, colab_control.Controller(config).run) == 0
 
     state = control_state(config)
     assert state["completed"] and not state["halted"]
@@ -1720,7 +1748,7 @@ def test_a_final_archive_index_that_does_not_reach_drive_halts_as_an_incomplete_
     monkeypatch.setattr(colab_control, "Drive", LosesTheIndex)
     config = world.config()
 
-    assert colab_control.Controller(config).run() == 0
+    assert bounded(world, colab_control.Controller(config).run) == 0
 
     state = control_state(config)
     assert state["completed"] is None and "存档不完整" in state["halted"]["reason"]
