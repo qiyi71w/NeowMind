@@ -31,9 +31,20 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 
 from neowmind.checkpoint import KIND_EVALUATION, KIND_MILESTONE, KIND_RESUME, RESUME_KEPT, CheckpointError, list_checkpoints, read_checkpoint
-from neowmind.evaluation import ASCENSIONS, DEVELOPMENT_PREFIX, EVALUATION_INTERVAL, EVALUATIONS, checkpoint_run_kind
+from neowmind.evaluation import (
+    ASCENSIONS,
+    DEVELOPMENT_PREFIX,
+    EVALUATION_INTERVAL,
+    EVALUATIONS,
+    RUN_KINDS,
+    RUN_TRIAL,
+    checkpoint_run_kind,
+    evaluation_pools,
+    run_end,
+)
+from neowmind.evaluation_pools import DEVELOPMENT
 from neowmind.files import PARTIAL_SUFFIX, sync_directory, write_json, write_json_lines
-from neowmind.qualification import ROUND_FILE
+from neowmind.qualification import HOST_CANDIDATE_LIMIT, ROUND_FILE
 from neowmind.sampler import RESULT_PROBE, RESULT_REFUSED, RESULT_STOPPED, RESULT_TARGET
 
 REPOSITORY = Path(__file__).resolve().parents[1]
@@ -201,13 +212,19 @@ def annotate(out: Path, *, purpose: str | None = None, void: str | None = None, 
     return annotations
 
 
-# ---- 归档的状态：检查点的索引、拷过去的文件、打过的包、Google Drive 上末尾的那份 ----
+# ---- 归档的状态 ----
+# checkpoints：检查点的索引。copied：拷进存档的单个文件和拷时的大小、修改时刻。packed：训练目录里每个要打包的目录（按路径）
+# 现在这份内容打进的包：tars 是这份内容分几次打的全部包，tar 是最新的一个。pack_names：每个路径用过的包名，打新包按它
+# 接着编号，不覆盖已有的包（评测结果改了名之后，同一个路径下又有新的一份内容）。stale：改了名的评测结果在存档里留下、
+# 下次归档要删的单个文件。removed：从存档里删掉、之后没再拷过的单个文件，往外置硬盘拷时在那边也删掉。backup_tail：
+# Google Drive 上末尾的那一份检查点。
 
 
 def read_state(out: Path) -> dict:
     path = out / ARCHIVE_STATE
     state = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-    return {"format": ARCHIVE_FORMAT, "checkpoints": {}, "copied": {}, "packed": {}, "backup_tail": None, "last_archive": None, **state}
+    defaults = {"checkpoints": {}, "copied": {}, "packed": {}, "pack_names": {}, "stale": [], "removed": [], "backup_tail": None, "last_archive": None}
+    return {"format": ARCHIVE_FORMAT, **defaults, **state}
 
 
 def write_state(out: Path, state: dict) -> None:
@@ -561,20 +578,41 @@ CHECKPOINT_BYTES = {"128x4": 24_181_179, "192x4": 49_176_059, "256x4": 82_822_52
 WEIGHTS_BYTES = {"128x4": 6_041_411, "192x4": 12_290_115, "256x4": 20_701_699, "256x6": 27_027_727}
 HOST_BUILD_BYTES = 80_000_000
 EVALUATION_GAMES_PER_POINT = DEVELOPMENT_PREFIX * len(ASCENSIONS)  # 开发池前 500 个种子，两个进阶各一遍
-# 评测局的数据还没有实测：按一局 1,000 步，每步的决策细节按候选动作的上限 128 个、每个分数和概率各 4 字节，加价值头 8 个数估，偏大。
+# 评测局的数据还没有实测：按一局 1,000 步，每步的决策细节按候选动作的上限、每个分数和概率各 4 字节，加价值头 8 个数估，偏大。
 EVALUATION_STEPS_PER_GAME = 1_000
-DECISION_BYTES_PER_STEP = 128 * 8 + 32
+VALUE_BYTES_PER_STEP = 8 * 4
 EVALUATION_RESULT_BYTES_PER_GAME = 1_000
 
 
+def decision_bytes_per_step(candidate_limit: int) -> int:
+    """评测局每步的决策细节：每个候选动作的分数和概率各一个 float32（按候选动作的上限补齐），加价值头的 8 个 float32。"""
+    return candidate_limit * 2 * 4 + VALUE_BYTES_PER_STEP
+
+
+def end_pool_reads(kind: str, start: int, target: int) -> list[int]:
+    """从累计模拟步 start（不含）走到 target（含）经过的每个评测点上，开发池之外另读的池的种子数（没另读的点是 0）。"""
+    points = set(range((start // EVALUATION_INTERVAL + 1) * EVALUATION_INTERVAL, target + 1, EVALUATION_INTERVAL))
+    end = run_end(kind)
+    if end is not None and start < end <= target:
+        points.add(end)
+    return [sum(count for pool, count in evaluation_pools(kind, point) if pool != DEVELOPMENT) for point in sorted(points)]
+
+
 def estimate_run(
-    *, rate: float, network_size: str, target_steps: int, start_steps: int = 0, segment_hours: float = 8.0, end_pool_seeds: int = 0
+    *,
+    rate: float,
+    network_size: str,
+    target_steps: int,
+    start_steps: int = 0,
+    segment_hours: float = 8.0,
+    run_kind: str = RUN_TRIAL,
+    candidate_limit: int = HOST_CANDIDATE_LIMIT,
 ) -> dict:
     """估一遍训练（从 start_steps 到 target_steps）要占多少盘，单位字节。
 
     rate 是训练速率（模拟步/秒）；segment_hours 是一个训练段最长跑多久（训练目录里同时只有一个训练段的大文件）；
-    end_pool_seeds 是这一段里另读的池的种子数合计（探索阶段各遍终点 2,000；最终那一遍每段终点 4,000，5 亿到 10 亿这一段
-    连 7.5 亿步那次是 8,000），两个进阶各打一遍。
+    run_kind 定各评测点另读哪些池（探索阶段那一遍的终点读探索池，最终那一遍各段终点和 7.5 亿步读封存池），两个进阶各打一遍。
+    candidate_limit 是帧的候选动作个数上限，评测局的决策细节按它补齐。
     archive 是另一块盘上的完整存档，backup 是 Google Drive 上那一份，working 是训练目录里同时要有的。
     """
     if network_size not in CHECKPOINT_BYTES:
@@ -589,9 +627,11 @@ def estimate_run(
     milestones = math.floor(hours)
     points = target_steps // EVALUATION_INTERVAL - start_steps // EVALUATION_INTERVAL
     evaluation_checkpoints = points + (1 if target_steps % EVALUATION_INTERVAL else 0)
-    games = evaluation_checkpoints * EVALUATION_GAMES_PER_POINT + 2 * end_pool_seeds
-    per_game = EVALUATION_STEPS_PER_GAME * (RECORD_BYTES_PER_STEP + STATE_BYTES_PER_STEP + DECISION_BYTES_PER_STEP)
-    archived_per_game = EVALUATION_STEPS_PER_GAME * (RECORD_BYTES_PER_STEP / RECORD_COMPRESSION + STATE_BYTES_PER_STEP / STATE_COMPRESSION + DECISION_BYTES_PER_STEP)
+    reads = end_pool_reads(run_kind, start_steps, target_steps)
+    games = evaluation_checkpoints * EVALUATION_GAMES_PER_POINT + 2 * sum(reads)
+    decision = decision_bytes_per_step(candidate_limit)
+    per_game = EVALUATION_STEPS_PER_GAME * (RECORD_BYTES_PER_STEP + STATE_BYTES_PER_STEP + decision)
+    archived_per_game = EVALUATION_STEPS_PER_GAME * (RECORD_BYTES_PER_STEP / RECORD_COMPRESSION + STATE_BYTES_PER_STEP / STATE_COMPRESSION + decision)
     segments = math.ceil(hours / segment_hours)
     segment_steps = min(steps, segment_hours * 3600 * rate)
     archive = (
@@ -609,10 +649,11 @@ def estimate_run(
         + (RESUME_KEPT + 1 + evaluation_checkpoints) * checkpoint
         + 2 * weights
         + HOST_BUILD_BYTES
-        + (EVALUATION_GAMES_PER_POINT + 2 * end_pool_seeds) * per_game
+        + (EVALUATION_GAMES_PER_POINT + 2 * max(reads, default=0)) * per_game
     )
     return {
         "rate": rate,
+        "run_kind": run_kind,
         "network_size": network_size,
         "start_steps": start_steps,
         "target_steps": target_steps,
@@ -824,7 +865,9 @@ def _bulk(relative: PurePosixPath) -> bool:
 
 
 def _plan(out: Path, destination: Path, state: dict) -> tuple[list[str], list[tuple[str, list[Path], int, str]]]:
-    """这次要拷的：单个的文件（新的或改过的），要打包的目录（新的、里面变了的、包不在另一块盘上了的）。"""
+    """这次要拷的：单个的文件（新的或改过的），要打包的目录（新的、里面变了的、包不在另一块盘上了的）。训练目录是从存档
+    放回来的时候，里面有存档自己的包：它们按归档索引已经在存档里，不当作单个文件再拷。"""
+    packs = {name for names in state["pack_names"].values() for name in names} | {tar for entry in state["packed"].values() for tar in entry["tars"]}
     files: list[str] = []
     bulks: list[tuple[str, list[Path], int, str]] = []
     for directory, names, filenames in os.walk(out):
@@ -840,7 +883,7 @@ def _plan(out: Path, destination: Path, state: dict) -> tuple[list[str], list[tu
                     bulks.append((str(relative), members, size, listing))
         for name in filenames:
             relative = str(here / name)
-            if name.endswith(PARTIAL_SUFFIX) or relative == ARCHIVE_STATE:
+            if name.endswith(PARTIAL_SUFFIX) or relative == ARCHIVE_STATE or relative in packs:
                 continue
             status = (out / relative).stat()
             if state["copied"].get(relative) != [status.st_size, status.st_mtime_ns] or not (destination / relative).exists():
@@ -850,12 +893,14 @@ def _plan(out: Path, destination: Path, state: dict) -> tuple[list[str], list[tu
 
 def _pack(out: Path, relative: str, members: list[Path], size: int, listing: str, destination: Path, state: dict) -> None:
     """把训练目录里的一个目录打成一个 zstd 压缩的 tar，写到另一块盘上，读回来核对。目录里又多了东西、或者包不在了时
-    另打一个带序号的。评测结果下的目录另记每个包里的文件名和打包时刻（members）：同一组重评时每局文件的名字不变，Colab
-    控制端换会话时按打包时刻分清包里的是哪一次评测的，逐组核对评完的组的每局文件都进了存档。"""
+    另打一个；这个路径打过包就带序号，序号按这个路径用过的包名接着编，不覆盖已有的包。评测结果下的目录另记每个包里的文件名
+    和打包时刻（members）：同一组重评时每局文件的名字不变，Colab 控制端换会话时按打包时刻分清包里的是哪一次评测的，逐组核对
+    评完的组的每局文件都进了存档。"""
     packed_at = time.time()
     packed = state["packed"].get(relative)
     tars = packed["tars"] if packed else []
-    name = f"{relative}.tar.zst" if not tars else f"{relative}.{len(tars) + 1}.tar.zst"
+    used = state["pack_names"].setdefault(relative, list(tars))
+    name = f"{relative}.tar.zst" if not used else f"{relative}.{len(used) + 1}.tar.zst"
     target = destination / name
     target.parent.mkdir(parents=True, exist_ok=True)
     partial = target.with_name(target.name + PARTIAL_SUFFIX)
@@ -870,6 +915,7 @@ def _pack(out: Path, relative: str, members: list[Path], size: int, listing: str
     os.replace(partial, target)
     if _sha256(target) != writer.digest.hexdigest():
         raise RetentionError(f"打到 {target} 的包读回来和写下的不一样")
+    used.append(name)
     entry = {"files": len(members), "bytes": size, "listing": listing, "tar": name, "tars": [*tars, name]}
     if PurePosixPath(relative).parts[0] == EVALUATIONS:
         files = [path.relative_to(source).as_posix() for path in members]
@@ -895,6 +941,29 @@ def _packed(state: dict, relative: str, directory: Path, destination: Path) -> b
     """这个目录的内容都已经打进另一块盘上还在的包里（空目录没什么要打的）。"""
     members, _, listing = _directory_contents(directory)
     return not members or _in_pack(state, relative, listing, destination)
+
+
+def move_results(out: Path, source: Path, target: Path) -> None:
+    """把训练目录里的一个评测结果目录整个改名成 target（target 要还不在）。
+
+    归档索引里 source 下各目录现在这份内容打的包（可能已从训练目录清掉）整项改记到 target 名下：从 target 按归档索引找得到
+    它们，source 名下不再有，之后 source 路径下的新内容另打新包。包名按路径记在 pack_names 里，source 路径用过的包名留着，
+    新包接着编号，不覆盖已有的包。source 下拷进存档的单个文件下次归档时从存档里删掉（它们随 target 另拷一份）：存档里的
+    source 目录和训练目录里的一样，不留旧结果。"""
+    if target.exists():
+        raise RetentionError(f"{target} 已经在了：不覆盖")
+    state = read_state(out)
+    prefix = f"{source.relative_to(out).as_posix()}/"
+    base = target.relative_to(out).as_posix()
+    for relative in [relative for relative in state["packed"] if relative.startswith(prefix)]:
+        state["packed"][f"{base}/{relative[len(prefix):]}"] = state["packed"].pop(relative)
+    for relative in [relative for relative in state["copied"] if relative.startswith(prefix)]:
+        del state["copied"][relative]
+        state["stale"].append(relative)
+    # 先记索引再改名：中途被杀，索引里多几项对不上目录的，不丢找包的路。
+    write_state(out, state)
+    os.rename(source, target)
+    sync_directory(target.parent)
 
 
 def _overlaps(first: Path, second: Path) -> bool:
@@ -1050,9 +1119,14 @@ def probe_backup(storage: Storage, stream: str) -> None:
 
 
 def copy_to_external(storage: Storage, destination: str) -> None:
-    """外置硬盘接上时手动执行：另一块盘上的完整存档整个拷过去，对拍记录拷到它下面的 lockstep/。只加和更新，不删。"""
+    """外置硬盘接上时手动执行：另一块盘上的完整存档整个拷过去，对拍记录拷到它下面的 lockstep/。只加和更新；各遍归档时从
+    存档里删掉的单个文件（改了名的评测结果的旧拷贝，见各遍 archive.json 的 removed），外置硬盘上也先删掉。"""
     if storage.archive is None or not storage.archive.is_dir():
         raise RetentionError(f"要设 {ARCHIVE_VARIABLE}，并且那个目录在")
+    for path in sorted(storage.archive.glob(f"runs/*/{ARCHIVE_STATE}")):
+        run = path.parent.relative_to(storage.archive).as_posix()
+        for relative in json.loads(path.read_text(encoding="utf-8")).get("removed", []):
+            _remove(_join(destination, f"{run}/{relative}"))
     copy_tree(storage.archive, destination)
     if storage.lockstep is not None:
         copy_tree(storage.lockstep, _join(destination, "lockstep"))
@@ -1096,6 +1170,11 @@ def archive_run(out: Path, storage: Storage) -> dict:
     available = free_bytes([destination]) - ARCHIVE_MARGIN_BYTES
     if needed > available:
         raise RetentionError(f"另一块盘放不下：这次要拷 {needed / 2**30:.2f} GiB，只剩 {max(0, available) / 2**30:.2f} GiB（另留 1 GiB）")
+    # 改了名的评测结果（见 move_results）在存档里的旧拷贝：先删，新的那份照常拷。删掉、这次又没拷回来的记进 removed。
+    for relative in state["stale"]:
+        (destination / relative).unlink(missing_ok=True)
+    state["removed"] = sorted((set(state["removed"]) | set(state["stale"])) - set(files))
+    state["stale"] = []
     for relative in files:
         _copy_file(out / relative, destination / relative, verify=True)
         status = (out / relative).stat()
@@ -1145,7 +1224,12 @@ def main(argv: list[str] | None = None) -> int:
     estimate.add_argument("--target-steps", type=int, required=True)
     estimate.add_argument("--start-steps", type=int, default=0)
     estimate.add_argument("--segment-hours", type=float, default=8.0, help="一个训练段最长跑多久")
-    estimate.add_argument("--end-pool-seeds", type=int, default=0, help="这一段里另读的池的种子数合计（每读一次池加一次那个池的种子数）")
+    estimate.add_argument(
+        "--run-kind", choices=RUN_KINDS, default=RUN_TRIAL, help="运行类型：定各评测点另读哪些池（探索阶段的终点、最终那一遍各段终点和 7.5 亿步）"
+    )
+    estimate.add_argument(
+        "--candidate-limit", type=int, default=HOST_CANDIDATE_LIMIT, help="帧的候选动作个数上限（定数清单里的）：评测局的决策细节按它补齐"
+    )
     estimate.add_argument("--out", type=Path, default=Path("."), help="训练目录要放在哪（只用来看余量）")
     external = commands.add_parser("external", help="外置硬盘接上时：另一块盘上的完整存档和对拍记录整个拷过去")
     external.add_argument("destination", help="外置硬盘上的目录；Windows 路径（E:\\...）经 robocopy 拷")
@@ -1165,7 +1249,8 @@ def main(argv: list[str] | None = None) -> int:
                 target_steps=arguments.target_steps,
                 start_steps=arguments.start_steps,
                 segment_hours=arguments.segment_hours,
-                end_pool_seeds=arguments.end_pool_seeds,
+                run_kind=arguments.run_kind,
+                candidate_limit=arguments.candidate_limit,
             )
             short = space_shortfalls(found, arguments.out, storage)
             print(json.dumps({**found, "shortfalls": short}, ensure_ascii=False, indent=2))

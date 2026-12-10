@@ -16,7 +16,6 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from neowmind.evaluation import EVALUATION_INTERVAL, evaluation_pools, run_end
 from neowmind.evaluation_pools import DEVELOPMENT, EXPLORATION, SEALED, PoolError
 from neowmind.lockstep_all import SourceError, build_source
 from neowmind.policy_network import SIZES
@@ -417,18 +416,9 @@ def consistent(launch: Launch) -> str:
 # ---- 第 7 条 ----
 
 
-def end_pool_seeds(kind: str, start: int, target: int) -> int:
-    """从累计模拟步 start（不含）走到 target（含）经过的评测点上，开发池之外另读的池的种子数合计。"""
-    points = set(range((start // EVALUATION_INTERVAL + 1) * EVALUATION_INTERVAL, target + 1, EVALUATION_INTERVAL))
-    end = run_end(kind)
-    if end is not None and start < end <= target:
-        points.add(end)
-    return sum(count for point in points for pool, count in evaluation_pools(kind, point) if pool != DEVELOPMENT)
-
-
 def space(launch: Launch) -> str:
-    """按公开的训练速率和配置里的网络档位估这一遍从这里走到目标要占多少盘（neowmind.retention 的估算），和训练目录、
-    另一块盘的余量比。"""
+    """按公开的训练速率和配置里的网络档位、候选动作个数上限估这一遍从这里走到目标要占多少盘（neowmind.retention 的估算），
+    和训练目录、另一块盘的余量比。"""
     try:
         rate = read_published(launch.repository, launch.environment["commit"])["training_rate"]
     except Unmet as unmet:
@@ -440,7 +430,8 @@ def space(launch: Launch) -> str:
             network_size=network,
             target_steps=launch.target_steps,
             start_steps=launch.start_steps,
-            end_pool_seeds=end_pool_seeds(launch.run_kind, launch.start_steps, launch.target_steps),
+            run_kind=launch.run_kind,
+            candidate_limit=launch.fixing_list["candidate_limit"],
         )
         short = space_shortfalls(estimate, launch.out, launch.storage)
     except (RetentionError, OSError) as error:

@@ -286,9 +286,26 @@ def _started_size(results: Path) -> int | None:
     return None
 
 
+def _directory_identity(path: Path) -> tuple[int, int] | None:
+    try:
+        status = path.stat()
+    except FileNotFoundError:
+        return None
+    return status.st_dev, status.st_ino
+
+
 def _read_point(directory: Path, run_kind: str, entry: dict) -> Point | None:
-    """评测检查点 entry 上已评完的组。一组都还没评完、也没开过评时是 None（没读过任何池）。"""
+    """评测检查点 entry 上已评完的组。一组都还没评完、也没开过评时是 None（没读过任何池）。读的时候结果目录换了一份（重评
+    evaluate --again 把它移走、换上新的）抛 ReportError：一个点的读数只出自同一份结果。"""
     results = results_directory(directory, entry["name"])
+    identity = _directory_identity(results)
+    point = _read_groups(results, run_kind, entry)
+    if _directory_identity(results) != identity:
+        raise ReportError(f"{entry['name']} 的评测结果在读的时候换了一份（重评）：等重评停下再生成报告")
+    return point
+
+
+def _read_groups(results: Path, run_kind: str, entry: dict) -> Point | None:
     size = recorded_group_size(results) or _started_size(results)
     if size is None:
         return None
