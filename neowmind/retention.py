@@ -1039,8 +1039,8 @@ def _pack_sequence(relative: str, name: str) -> int | None:
 
 
 def _pulled_packs(destination: Path) -> dict[str, list[str]]:
-    """暂存区里已经拉走的包名（见 PULLED_PACKS），按它可能属于的路径分开；没有这个文件就是一个都没有。读不了、不是包名的
-    列表时抛 RetentionError：当成没有，就可能用拉走过的名字打新包。"""
+    """暂存区里已经拉走的包名（见 PULLED_PACKS），按它可能属于的路径分开；没有这个文件就是一个都没有。读不了、不是一列
+    包名（有一项不是 <路径>.tar.zst 或 <路径>.<n>.tar.zst）时抛 RetentionError：当成没有，就可能用拉走过的名字打新包。"""
     path = destination / PULLED_PACKS
     try:
         names = json.loads(path.read_text(encoding="utf-8"))
@@ -1054,15 +1054,18 @@ def _pulled_packs(destination: Path) -> dict[str, list[str]]:
     for name in names:
         stem = name.removesuffix(".tar.zst")
         # <路径>.<n>.tar.zst 也可能是名字带 .<n> 的路径的第一个包：两个路径下都算。
-        for candidate in {stem, stem.rpartition(".")[0]}:
-            if candidate and _pack_sequence(candidate, name) is not None:
-                by_path.setdefault(candidate, []).append(name)
+        owners = [candidate for candidate in {stem, stem.rpartition(".")[0]} if candidate and _pack_sequence(candidate, name) is not None]
+        if not owners:
+            raise RetentionError(f"暂存区里已经拉走的包名 {path} 里有一项不是包名：{name!r}")
+        for candidate in owners:
+            by_path.setdefault(candidate, []).append(name)
     return by_path
 
 
 def _pack(out: Path, relative: str, members: list[Path], size: int, listing: str, destination: Path, state: dict, pulled: list[str]) -> None:
     """把训练目录里的一个目录打成一个 zstd 压缩的 tar，写到另一块盘上，读回来核对。目录里又多了东西、或者包不在了时
-    另打一个；这个路径打过包就带序号，序号接在这个路径用过的包名里最大的序号之后（中间可以空号），不覆盖已有的包。
+    另打一个；这个路径打过包就带序号，序号接在这个路径用过的包名个数和其中最大的序号两者里大的那个之后（中间可以空号；
+    搬进历史目录的路径记着的是原路径的包名，个数照算），不用这个路径用过的任何名字，不覆盖已有的包。
     pulled 是暂存区里这个路径已经拉走的包名：索引不知道的记进 pack_names，也不再用。评测结果下的目录另记每个包里的
     文件名和打包时刻（members）：同一组重评时每局文件的名字不变，Colab 控制端换会话时按打包时刻分清包里的是哪一次评测
     的，逐组核对评完的组的每局文件都进了存档。"""
@@ -1071,7 +1074,7 @@ def _pack(out: Path, relative: str, members: list[Path], size: int, listing: str
     tars = packed["tars"] if packed else []
     used = state["pack_names"].setdefault(relative, list(tars))
     used.extend(sorted(name for name in set(pulled) if name not in used))
-    last = max((sequence for sequence in (_pack_sequence(relative, name) for name in used) if sequence is not None), default=0)
+    last = max([len(used), *(sequence for sequence in (_pack_sequence(relative, name) for name in used) if sequence is not None)])
     name = f"{relative}.tar.zst" if not last else f"{relative}.{last + 1}.tar.zst"
     target = destination / name
     target.parent.mkdir(parents=True, exist_ok=True)

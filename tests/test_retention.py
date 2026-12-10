@@ -7,6 +7,7 @@
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -250,7 +251,11 @@ def test_pack_names_already_pulled_from_the_staging_area_are_not_used_again(tmp_
     assert sorted(state["pack_names"]["segment-0001/records"]) == ["segment-0001/records.3.tar.zst", "segment-0001/records.4.tar.zst", "segment-0001/records.tar.zst"]
 
 
-@pytest.mark.parametrize("pulled", [b'["segment-0001/records.tar.zst"', b'{"packs": []}', b"[1]", b'["\xff"]'], ids=["cut", "object", "not-names", "not-utf8"])
+@pytest.mark.parametrize(
+    "pulled",
+    [b'["segment-0001/records.tar.zst"', b'{"packs": []}', b"[1]", b'["\xff"]', b'["segment-0001/records"]', b'[".tar.zst"]'],
+    ids=["cut", "object", "not-names", "not-utf8", "not-a-pack", "no-path"],
+)
 def test_an_unreadable_list_of_pulled_pack_names_refuses_the_archive(tmp_path, pulled):
     out = tmp_path / "out"
     destination = run_with_records(out, tmp_path / "staging", pulled)
@@ -292,6 +297,30 @@ def test_a_pack_an_older_version_recorded_as_a_copied_file_is_not_deleted_from_t
     state = json.loads((destination / "archive.json").read_text())
     assert state["packed"][f"evaluations/{history.name}/records"]["tars"] == [pack]
     assert (destination / pack).read_bytes() == content and pack not in state["copied"] and pack not in state["removed"]
+
+
+def test_a_new_pack_of_a_history_directory_holding_an_older_pack_file_does_not_take_that_files_name(tmp_path):
+    out, disk = tmp_path / "out", tmp_path / "disk"
+    destination = evaluation_archived_once(out, disk)
+    old = "evaluations/point-1/records.tar.zst"
+    # 训练目录从存档放回来，带着存档的包 A；重评把结果目录连同 A 移进历史目录，历史目录下又写了一份新的对局记录。
+    (out / old).write_bytes((destination / old).read_bytes())
+    history = out / "evaluations" / "point-1@20270101T000000Z"
+    move_results(out, out / "evaluations" / "point-1", history)
+    (history / "records").mkdir()
+    (history / "records" / "b.json").write_bytes(b"bbbb")
+    assert archive_run(out, Storage(archive=disk))["archived"]
+    tars = read_state(out)["packed"][f"evaluations/{history.name}/records"]["tars"]
+    assert tars == [old, f"evaluations/{history.name}/records.2.tar.zst"]
+
+    # 换到一块没有新包的盘：训练目录里随结果移过来的 A 不能顶替新包，缺新包就拒绝，那块盘上的索引不动。
+    other = tmp_path / "other"
+    shutil.copytree(disk, other)
+    (other / "runs" / "s" / tars[-1]).unlink()
+    published = (other / "runs" / "s" / "archive.json").read_bytes()
+    with pytest.raises(RetentionError, match=re.escape(tars[-1])):
+        archive_run(out, Storage(archive=other))
+    assert (other / "runs" / "s" / "archive.json").read_bytes() == published
 
 
 def test_partial_records_of_crashed_hosts_are_packed_with_the_segment_and_the_evaluation_before_they_are_cleared(tmp_path):
