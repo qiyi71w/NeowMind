@@ -1099,6 +1099,31 @@ def when(condition, then, *, timeout=60.0):
     return thread
 
 
+def bounded(world, function, seconds=120.0):
+    """在一个线程里跑 function，seconds 秒内没回来就让替身收场（运行时都停掉、Colab 授权出错，控制端停下）并判失败；
+    function 抛的异常照原样抛出。"""
+    result, errors = [], []
+
+    def body():
+        try:
+            result.append(function())
+        except BaseException as error:  # noqa: BLE001  原样转给调用方
+            errors.append(error)
+
+    thread = threading.Thread(target=body, daemon=True)
+    thread.start()
+    thread.join(seconds)
+    if thread.is_alive():
+        world.set_colab(auth=True)
+        for runtime in (world.root / "runtimes").iterdir():
+            (runtime / ".stopped").touch()
+        thread.join(30)
+        pytest.fail(f"控制端 {seconds:g} 秒内没回来")
+    if errors:
+        raise errors[0]
+    return result[0]
+
+
 def test_drive_that_does_not_answer_at_the_start_holds_back_uploads_but_not_training(world, monkeypatch):
     run = colab_control.Drive._run
     monkeypatch.setattr(colab_control.Drive, "_run", lambda self, *arguments, timeout=0: run(self, *arguments, timeout=1))
@@ -1623,6 +1648,29 @@ def test_a_final_archive_index_that_does_not_reach_drive_halts_as_an_incomplete_
     config = world.config()
 
     assert colab_control.Controller(config).run() == 0
+
+    state = control_state(config)
+    assert state["completed"] is None and "存档不完整" in state["halted"]["reason"]
+    assert "archive.json" not in drive_files(world, config)
+
+
+def test_a_repair_upload_of_the_final_index_that_keeps_failing_halts_as_an_incomplete_archive(world, monkeypatch):
+    # 训练程序没把最终索引拷进存档；从镜像补传它时，传 Drive 每次都明确报错，Drive 本身读得到。
+    class RefusesTheIndex(colab_control.Drive):
+        def upload(self, source, relatives):
+            super().upload(source, [relative for relative in relatives if relative != "archive.json"])
+            if "archive.json" in relatives:
+                raise colab_control.RemoteError("rclone copy 失败（1）：archive.json: permission denied")
+
+    final_copy = '    shutil.copy2(state_path, archive / "archive.json")\n'
+    trainer = world.root.parent / "trainer-without-final-index"
+    trainer.write_text(FAKE_TRAINER.replace(final_copy, ""))
+    trainer.chmod(0o755)
+    install_trainer(monkeypatch, trainer)
+    monkeypatch.setattr(colab_control, "Drive", RefusesTheIndex)
+    config = world.config()
+
+    assert bounded(world, colab_control.Controller(config).run, 60) == 0
 
     state = control_state(config)
     assert state["completed"] is None and "存档不完整" in state["halted"]["reason"]

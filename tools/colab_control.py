@@ -1088,15 +1088,26 @@ class Controller:
 
     def _finish_upload(self) -> str | None:
         """走完时：拉来的都传到 Drive，再核对 Drive 上的最终索引（archive.json）和镜像里的一样；不一样就从镜像补传一次
-        （照样先过目标绑定判定）再核对。返回停下的原因：Drive 上的目录不能写，镜像里没有最终索引，或者补传之后最终索引
-        还是不齐。"""
+        （照样先过目标绑定判定）再核对。补传那次传不上去、Drive 又读得到、上面的最终索引还是不对时，不再一轮轮重传。返回
+        停下的原因：Drive 上的目录不能写，镜像里没有最终索引，或者补传之后最终索引还是不齐。"""
         repaired = False
         ours = self.config.mirror / "archive.json"
+        incomplete = (
+            f"存档不完整：Drive 上 {self.config.drive_run}/archive.json（最终索引）和服务器上镜像里的不一样，从镜像补传了"
+            f"一次还是不齐；查明原因、把 {ours} 传到那里之后 resume：控制端只重新核对，不再起训练"
+        )
         while True:
-            while not self.upload():
+            if not self.upload():
                 if self.drive_conflict:
                     return self.drive_conflict
+                if repaired:
+                    try:
+                        if not self._final_index_on_drive():
+                            return incomplete
+                    except RemoteError as error:
+                        self._report_drive_error(error)
                 time.sleep(self.config.sync_minutes * 60)
+                continue
             try:
                 complete = self._final_index_on_drive()
             except RemoteError as error:
@@ -1111,10 +1122,7 @@ class Controller:
                     f"把最终索引补到 Drive 上的 {self.config.drive_run}/archive.json、镜像里放一份同样的，再 resume：控制端只重新核对，不再起训练"
                 )
             if repaired:
-                return (
-                    f"存档不完整：Drive 上 {self.config.drive_run}/archive.json（最终索引）和服务器上镜像里的不一样，从镜像补传了"
-                    f"一次还是不齐；查明原因、把 {ours} 传到那里之后 resume：控制端只重新核对，不再起训练"
-                )
+                return incomplete
             log("Drive 上的最终索引 archive.json 和镜像里的不一样，从镜像补传一次")
             self._stage_final_index()
             repaired = True
