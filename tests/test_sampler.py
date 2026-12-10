@@ -560,27 +560,41 @@ def test_a_frame_whose_valid_candidate_points_at_padding_or_below_minus_one_disc
 # ---------------------------------------------------------------------------
 
 
-def test_batch_records_and_the_segment_record_carry_the_longest_attention_count_of_their_forwards(bench):
+def long_combat_frame(step: int, ascension: int) -> bytes:
+    """战斗帧多两张手牌：过注意力 1 个全局槽 + 5 个池化槽 + 5 条记录 = 11 条，超过台架的常用档 10，不到保底档 14。"""
+    payload = fake_host.frame(step, 0, ascension, True, [])
+    ints = list(struct.unpack(f"<{len(payload) // 4}i", payload))
+    entities = 40 + 8 * 3  # 实体记录那一段的起点：全局字段 40 个，公开奖励事实 8 × 3
+    hand_card = [fake_host.HAND_CARD, fake_host.ALPHA, 1, -1, 0, 2] + [0] * 14
+    for index in (3, 4):
+        ints[entities + index * 20 : entities + (index + 1) * 20] = hand_card
+    ints[21] = ints[23] = 5
+    return struct.pack(f"<{len(ints)}i", *ints)
+
+
+def test_batch_records_and_the_finishing_status_carry_the_longest_attention_count_of_their_forwards(bench):
     table = bench(hosts=1, batch=2)
     (host,) = table.open(1)
 
-    def decide(in_combat: bool) -> None:
-        host.channel.send(fake_host.STEP, fake_host.frame(host.step, 0, host.ascension, in_combat, []))
+    def decide(payload: bytes) -> None:
+        host.channel.send(fake_host.STEP, payload)
         host.answered()
 
-    # 假宿主的帧：战斗内 1 个全局槽 + 5 个池化槽 + 3 条记录，战斗外 1 + 3 + 3。第一批的三次前向都是战斗帧，第二批的两次都不是。
-    for _ in range(3):
-        decide(True)
+    # 第一批三次前向：先是 11 条（走保底档），再是两次 9 条的普通战斗帧；第二批两次战斗外 7 条。
+    decide(long_combat_frame(host.step, host.ascension))
+    for _ in range(2):
+        decide(fake_host.frame(host.step, 0, host.ascension, True, []))
     table.learned(table.handed_over())
     for _ in range(2):
-        decide(False)
+        decide(fake_host.frame(host.step, 0, host.ascension, False, []))
     table.learned(table.handed_over())
     record = table.stop()
 
     batches = [json.loads(line) for line in (table.directory / "batches.jsonl").read_text().splitlines()]
-    assert [batch["attention_count_max"] for batch in batches] == [9, 7]
-    # 训练段的读数取各批里最大的，不是最后一批的。
-    assert (record["attention_count_max"], record["fallback_forwards"]) == (9, 0)
+    # 批记录取这一批各次前向里最大的，不是最后一次的；保底次数照实数。
+    assert [(batch["attention_count_max"], batch["fallback_forwards"]) for batch in batches] == [(11, 1), (7, 0)]
+    # 收场时交给主控、写进训练段记录的读数取各批里最大的，不是最后一批的。
+    assert (record["attention_count_max"], record["fallback_forwards"]) == (11, 1)
 
 
 def recorded(sampler: Sampler) -> tuple[list, list]:
@@ -602,11 +616,35 @@ def recorded(sampler: Sampler) -> tuple[list, list]:
 
 
 def microseconds(values: list[float]) -> str:
-    return f"n={len(values)} 中位 {statistics.median(values) * 1e6:.0f} µs，最小 {min(values) * 1e6:.0f}，最大 {max(values) * 1e6:.0f}" if values else "无"
+    if not values:
+        return "n=0"
+    return f"n={len(values)} 中位 {statistics.median(values) * 1e6:.0f} µs，最小 {min(values) * 1e6:.0f}，最大 {max(values) * 1e6:.0f}"
 
 
 SAMPLES = 30  # 每档至少这么多个落在区间内的样本
 GAP = (300e-6, 450e-6)  # 次帧在首帧被读到之后这么久发出
+
+
+class Pacing:
+    """测量循环里发次帧之前睡多久：按上一次的实测间隔往区间中间调，一次 10 µs，不小于 0。"""
+
+    def __init__(self, interval: tuple[float, float]) -> None:
+        self.middle = sum(interval) / 2
+        self.pause = self.middle - 50e-6
+
+    def observe(self, gap: float) -> None:
+        self.pause = max(0.0, self.pause + (10e-6 if gap < self.middle else -10e-6))
+
+
+def test_the_measurement_pacing_recovers_from_a_run_of_oversleeps():
+    pacing = Pacing(GAP)
+    for _ in range(33):
+        pacing.observe(GAP[1] * 3)
+        assert pacing.pause >= 0
+        time.sleep(pacing.pause)
+    for _ in range(5):
+        pacing.observe(GAP[0] / 2)
+    assert pacing.pause == pytest.approx(50e-6)
 
 
 @pytest.mark.parametrize(("gather_wait", "joins"), [(200e-6, False), (500e-6, True)])
@@ -616,45 +654,50 @@ def test_a_second_frame_joins_the_forward_of_the_first_only_within_the_gather_wa
     arrivals, forwards = recorded(table.sampler)
     first, second, _idle = table.open(3)
 
-    # 只有一台发帧：前向开始比攒批截止晚多少。
+    # 只有一台发帧：前向开始比"读到这一帧 + 攒批等待"晚多少。按读到的时刻算，不按采样端自己定的截止，截止定错了也量得出。
     lateness = []
     for _ in range(SAMPLES * 2):
-        done = len(forwards)
+        read, done = len(arrivals), len(forwards)
         first.decide()
-        began, deadline, slots = forwards[done]
+        began, _, slots = forwards[done]
         assert slots == (first.slot,)
-        lateness.append(began - deadline)
+        lateness.append(began - arrivals[read][0] - gather_wait)
 
     # 两台先后发帧。间隔取"采样端读到首帧"到"测试发出次帧"：采样端正在前向时要等前向完才读次帧，读到的时刻不代表它何时到的。
-    # sleep 让出 GIL，采样端线程照常醒；睡多久按上一次的实测间隔往区间中间调。
+    # 次帧先构好，发送前后各取一次时刻；两个时刻都落在区间里的样本才计。sleep 让出 GIL，采样端线程照常醒。
     gaps, joined = [], []
-    pause = sum(GAP) / 2 - 50e-6
+    pacing = Pacing(GAP)
     for _ in range(SAMPLES * 20):
         if len(gaps) >= SAMPLES:
             break
         read, done = len(arrivals), len(forwards)
+        payload = fake_host.frame(second.step, 0, second.ascension, True, [])
         first.ask()
-        time.sleep(pause)
-        sent = time.monotonic()
-        second.ask()
+        time.sleep(pacing.pause)
+        before = time.monotonic()
+        second.channel.send(fake_host.STEP, payload)
+        after = time.monotonic()
         first.answered()
         second.answered()
-        gap = sent - next(when for when, slot in arrivals[read:] if slot == first.slot)
-        pause += 10e-6 if gap < sum(GAP) / 2 else -10e-6
-        if GAP[0] <= gap <= GAP[1]:
-            gaps.append(gap)
+        received = next(when for when, slot in arrivals[read:] if slot == first.slot)
+        pacing.observe(before - received)
+        if GAP[0] <= before - received and after - received <= GAP[1]:
+            gaps.append(before - received)
             joined.append(any(set(slots) == {first.slot, second.slot} for _, _, slots in forwards[done:]))
 
     report = (
-        f"攒批等待 {gather_wait * 1e6:.0f} µs；只有一台发帧时前向比截止晚：{microseconds(lateness)}；"
-        f"间隔落在 {GAP[0] * 1e6:.0f}–{GAP[1] * 1e6:.0f} µs 的（{microseconds(gaps)}）里并进首帧那一波的 {sum(joined)} 次"
+        f"攒批等待 {gather_wait * 1e6:.0f} µs；只有一台发帧时前向比读到它加攒批等待晚：{microseconds(lateness)}；"
+        f"间隔落在 {GAP[0] * 1e6:.0f}–{GAP[1] * 1e6:.0f} µs 的有效样本（{microseconds(gaps)}）里并进首帧那一波的 {sum(joined)} 次"
     )
     print(report)
     assert len(gaps) >= SAMPLES, report
+    # 两档都不在攒批等待过完之前前向（没等够）、也不拖到之后很久（被拉长到毫秒）。读到的时刻记在采样端醒来之后，比截止的起点
+    # 晚几微秒，所以下限留四分之一个攒批等待的余量；不等的采样端会早整整一个攒批等待。
+    assert min(lateness) > -gather_wait / 4 and statistics.median(lateness) < 250e-6, report
     if joins:
         assert sum(joined) * 5 >= len(joined) * 4, report
     else:
-        assert sum(joined) * 5 <= len(joined) and statistics.median(lateness) < 250e-6, report
+        assert sum(joined) * 5 <= len(joined), report
 
 
 def test_a_forward_starts_as_soon_as_every_host_has_a_request(bench):
@@ -717,6 +760,42 @@ def test_a_request_read_together_with_the_expired_gather_timer_goes_into_the_nex
     second.answered()
 
     assert [slots for _, _, slots in forwards] == [(first.slot,), (second.slot,)]
+
+
+def test_a_request_left_for_the_next_forward_waits_from_when_it_was_read_not_from_the_end_of_the_forward(bench):
+    gather_wait = 0.05
+    table = bench(hosts=3, batch=1024, gather_wait=gather_wait)
+    _, forwards = recorded(table.sampler)
+    first, second, third = table.open(3)
+    held = HeldSelector(table.sampler)
+    table.sampler._selector = held
+    held.armed = True
+    forwarding, proceed = threading.Event(), threading.Event()
+    run_forward = table.sampler._run_forward
+
+    def slow_first_forward(ready) -> None:
+        if not forwarding.is_set():
+            forwarding.set()
+            assert proceed.wait(WAIT)
+        run_forward(ready)
+
+    table.sampler._run_forward = slow_first_forward
+
+    # first 的截止和 second 的请求在同一次等待里就绪：second 读到了，留到下一波。
+    first.ask()
+    assert held.holding.wait(WAIT)
+    second.ask()
+    time.sleep(2 * gather_wait)
+    held.release.set()
+    # first 那一波的前向拖得比一个攒批等待还长：second 的等待期在这期间过去，之后 third 才发帧。
+    assert forwarding.wait(WAIT)
+    time.sleep(2 * gather_wait)
+    third.ask()
+    proceed.set()
+    for host in (first, second, third):
+        host.answered()
+
+    assert [slots for _, _, slots in forwards] == [(first.slot,), (second.slot,), (third.slot,)]
 
 
 # ---------------------------------------------------------------------------

@@ -470,7 +470,8 @@ class Sampler:
         timeout = 0.0 if ready and not stalled and len(ready) == self.settings.hosts else 1.0
         waiting = {host.slot: host.request for host in ready}
         events = (self._control if stalled else self._selector).select(timeout)
-        waited = time.monotonic() - now
+        woke = time.monotonic()  # 这一轮读到的请求最晚在这一刻已经到了
+        waited = woke - now
         if stalled:
             self._window.slot_wait += waited
             self._totals.slot_wait += waited
@@ -500,20 +501,20 @@ class Sampler:
         if self._stopping is None and self._filling is not None:
             ready = self._ready_requests()
             if expired:
-                # 截止到了：这一波只带这次等待之前就已就绪的请求；同一轮里才读到的留到下一波，凑批的等待从那时算起。
+                # 截止到了：这一波只带这次等待之前就已就绪的请求；同一轮里才读到的留到下一波。
                 wave = [host for host in ready if waiting.get(host.slot) is host.request]
-                if not wave:
-                    self._gather_deadline = None
             elif len(ready) == self.settings.hosts:
                 wave = ready
             else:
                 wave = []
             if wave:
-                self._run_forward(wave)
+                self._run_forward(wave)  # 前向清掉这一波的截止
                 self._drain_results()
-            elif ready and self._gather_deadline is None:
-                # 这一轮才到的头一个请求：凑批的等待从现在算起。
-                self._gather_deadline = time.monotonic() + self.settings.gather_wait
+            elif expired:
+                self._gather_deadline = None
+            if len(wave) < len(ready) and self._gather_deadline is None:
+                # 这一轮才读到、没进这一波的头一个请求：凑批的等待从读到它时算起，不等前向做完。
+                self._gather_deadline = woke + self.settings.gather_wait
         self._check_stop()
         self._check_pause()
 
@@ -1011,12 +1012,13 @@ class Sampler:
                 if host.run.preference is not None:
                     offsets[row] = host.run.preference
             offsets = offsets.to(self.device)
-        scores, values, length, dangling, longest = self._forward(batch, offsets)
+        outputs = self._forward(batch, offsets)
+        scores, values, dangling = outputs.scores, outputs.values, outputs.dangling
         for tally in (self._window, self._totals):
             tally.forwards += 1
             tally.requests += len(ready)
-            tally.fallback_forwards += int(length == self._forward.fallback_length)
-            tally.attention_count_max = max(tally.attention_count_max, longest)
+            tally.fallback_forwards += int(outputs.attention_length == self._forward.fallback_length)
+            tally.attention_count_max = max(tally.attention_count_max, outputs.attention_count_max)
         if any(dangling):
             # 指针悬空的帧不合协议：不抽动作、不成行，这台宿主照断开处理。同一次前向里别的帧照常。
             kept = []

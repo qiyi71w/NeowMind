@@ -263,6 +263,16 @@ def learner_forward(
         return network.outputs(batch, plan, length, network.static_table(), offsets)
 
 
+class SamplingOutputs(NamedTuple):
+    """采样端和评测的一次前向的结果。"""
+
+    scores: torch.Tensor  # (行, 候选动作) float32，没有的候选动作是 -inf
+    values: torch.Tensor  # (行, 8) float32
+    attention_length: int  # 这次补到的过注意力条数：等于保底档时就是走了保底档
+    dangling: list[bool]  # 每一行的指针有没有悬空，见 FrameEncoder.dangling
+    attention_count_max: int  # 这次前向实际最多的过注意力条数，不计指针悬空的帧
+
+
 class SamplingForward(nn.Module):
     """采样端和评测的前向：用存好的静态表示的表，实体记录和候选动作固定按帧的上限。
 
@@ -339,12 +349,9 @@ class SamplingForward(nn.Module):
             return self.network(batch, plan, length, self.table, offsets)
 
     @torch.no_grad()
-    def forward(
-        self, batch: RawBatch, offsets: torch.Tensor | None = None
-    ) -> tuple[torch.Tensor, torch.Tensor, int, list[bool], int]:
-        """分数、价值头的 8 个输出、这次补到的过注意力条数（等于保底档时就是走了保底档）、每一行的指针有没有
-        悬空（见 FrameEncoder.dangling），以及这次前向实际最多的过注意力条数。悬空的行照样算出分数，但不合协议，
-        调用方不拿它抽动作；它不让这次前向走保底档，也不计入实际最多的条数（与选档同一口径）。"""
+    def forward(self, batch: RawBatch, offsets: torch.Tensor | None = None) -> SamplingOutputs:
+        """见 SamplingOutputs。悬空的行照样算出分数，但不合协议，调用方不拿它抽动作；它不让这次前向走保底档，
+        也不计入实际最多的条数（与选档同一口径）。"""
         if batch.entities.shape[1] != self.entity_limit or batch.candidates.shape[1] != self.candidate_limit:
             raise ValueError("采样端的批要按帧的上限补齐实体记录和候选动作")
         if offsets is None:
@@ -357,7 +364,7 @@ class SamplingForward(nn.Module):
         scores, values = self._run(batch, offsets, length)
         if self.compiled:
             scores, values = scores.clone(), values.clone()
-        return scores, values, length, [flag == 1 for flag in flags], longest
+        return SamplingOutputs(scores, values, length, [flag == 1 for flag in flags], longest)
 
 
 class WeightsMismatch(ValueError):

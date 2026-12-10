@@ -67,7 +67,7 @@ def sampled(learner: Learner, segments, preferences: PreferenceTable) -> tuple:
             entity_length=ENTITY_LIMIT,
             candidate_length=CANDIDATE_LIMIT,
         )
-        scores, _, _, _, _ = forward(batch, vectors[[decision.preference for decision in segment.decisions]])
+        scores = forward(batch, vectors[[decision.preference for decision in segment.decisions]]).scores
         log_p = torch.log_softmax(scores, dim=1)
         decisions = tuple(dataclasses.replace(decision, log_prob=float(log_p[row, decision.action])) for row, decision in enumerate(segment.decisions))
         result.append(dataclasses.replace(segment, decisions=decisions))

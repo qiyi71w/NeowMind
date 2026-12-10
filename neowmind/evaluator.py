@@ -449,12 +449,12 @@ class Evaluator:
             candidate_length=hello.candidate_limit,
             rows=self.settings.group_size,
         ).to(self.device)
-        scores, values, _, dangling, longest = self._forward(batch)
-        scores, values = scores.cpu(), values.cpu()
+        outputs = self._forward(batch)
+        scores, values, dangling = outputs.scores.cpu(), outputs.values.cpu(), outputs.dangling
         probabilities = torch.softmax(scores, dim=1)
         actions = scores.argmax(dim=1).tolist()
         running.forwards += 1
-        running.attention_count_max = max(running.attention_count_max, longest)
+        running.attention_count_max = max(running.attention_count_max, outputs.attention_count_max)
         self._forwards += 1
         for row, member in enumerate(running.members):
             if member.result is not None:
