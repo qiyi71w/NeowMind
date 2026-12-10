@@ -384,10 +384,10 @@ def test_sampling_table_is_recomputed_when_weights_change():
     frame, _ = combat_frame()
     batch = batch_of(frame, full=True)
     sampler = SamplingForward(network(seed=0), entity_limit=ENTITY_LIMIT, candidate_limit=CANDIDATE_LIMIT, common_length=None, fp16=False)
-    before, _, _, _, _ = sampler(batch)
+    before = sampler(batch).scores
     other = network(seed=1)
     sampler.load_weights(other.state_dict())
-    after, _, _, _, _ = sampler(batch)
+    after = sampler(batch).scores
     expected = learner_forward(other, batch, fp16=False).scores
     assert not torch.allclose(before, after)
     assert torch.allclose(after, expected, atol=1e-5)
@@ -399,14 +399,14 @@ def test_each_sampler_keeps_its_own_weights_and_table():
     shared = network(seed=0)
     first = SamplingForward(shared, entity_limit=ENTITY_LIMIT, candidate_limit=CANDIDATE_LIMIT, common_length=None, fp16=False)
     second = SamplingForward(shared, entity_limit=ENTITY_LIMIT, candidate_limit=CANDIDATE_LIMIT, common_length=None, fp16=False)
-    old, old_values, _, _, _ = second(batch)
+    old = second(batch)
     other = network(seed=1)
     first.load_weights(other.state_dict())
     # 经一个换了权重，另一个仍完整地用原来那一份：不会出现新权重配旧静态表示的混合。
-    kept, kept_values, _, _, _ = second(batch)
-    assert torch.equal(kept, old) and torch.equal(kept_values, old_values)
+    kept = second(batch)
+    assert torch.equal(kept.scores, old.scores) and torch.equal(kept.values, old.values)
     expected = learner_forward(other, batch, fp16=False).scores
-    assert torch.allclose(first(batch)[0], expected, atol=1e-5)
+    assert torch.allclose(first(batch).scores, expected, atol=1e-5)
 
 
 # ---------------------------------------------------------------------------
@@ -705,7 +705,7 @@ def test_sampler_uses_common_length_unless_some_frame_needs_more():
     assert torch.allclose(mixed[:2], scores, atol=1e-5) and torch.allclose(mixed_values[:2], values, atol=1e-5)
     assert torch.isfinite(mixed[2, :2]).all()
     evaluation = SamplingForward(net, entity_limit=ENTITY_LIMIT, candidate_limit=CANDIDATE_LIMIT, common_length=None, fp16=False)
-    assert evaluation(batch_of(*short, full=True))[2] == evaluation.fallback_length
+    assert evaluation(batch_of(*short, full=True)).attention_length == evaluation.fallback_length
     with pytest.raises(ValueError, match="上限"):
         sampler(batch_of(*short))
 
@@ -716,8 +716,9 @@ def test_sampler_reports_the_longest_attention_count_it_actually_ran():
     # 两次都走常用档 24，补到的长度相同；实际最多的条数各是那次最长的一帧：1 个全局槽 + 3 个池化槽 + 玩家和各瓶药水。
     for potions in (4, 12):
         batch = batch_of(long_frame(2), long_frame(potions), full=True)
-        _, _, length, _, longest = sampler(batch)
-        assert (length, longest) == (24, 1 + 3 + 1 + potions) == (24, int(net.encoder.plan(batch).attention_count.max()))
+        outputs = sampler(batch)
+        assert (outputs.attention_length, outputs.attention_count_max) == (24, 1 + 3 + 1 + potions)
+        assert outputs.attention_count_max == int(net.encoder.plan(batch).attention_count.max())
 
 
 def test_a_long_frame_with_a_dangling_pointer_leaves_the_other_frames_of_its_forward_alone():
@@ -809,8 +810,8 @@ def test_compiled_and_uncompiled_paths_share_weights_on_gpu():
     plain.load_weights(other)
     compiled.load_weights(other)
     batch = batches[0].to("cuda")
-    expected, _, _, _, _ = plain(batch)
-    scores, _, _, _, _ = compiled(batch)
+    expected = plain(batch).scores
+    scores = compiled(batch).scores
     valid = torch.isfinite(expected)
     assert torch.allclose(scores[valid], expected[valid], atol=2e-2)
 

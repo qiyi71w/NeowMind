@@ -1011,12 +1011,13 @@ class Sampler:
                 if host.run.preference is not None:
                     offsets[row] = host.run.preference
             offsets = offsets.to(self.device)
-        scores, values, length, dangling, longest = self._forward(batch, offsets)
+        outputs = self._forward(batch, offsets)
+        scores, values, dangling = outputs.scores, outputs.values, outputs.dangling
         for tally in (self._window, self._totals):
             tally.forwards += 1
             tally.requests += len(ready)
-            tally.fallback_forwards += int(length == self._forward.fallback_length)
-            tally.attention_count_max = max(tally.attention_count_max, longest)
+            tally.fallback_forwards += int(outputs.attention_length == self._forward.fallback_length)
+            tally.attention_count_max = max(tally.attention_count_max, outputs.attention_count_max)
         if any(dangling):
             # 指针悬空的帧不合协议：不抽动作、不成行，这台宿主照断开处理。同一次前向里别的帧照常。
             kept = []
