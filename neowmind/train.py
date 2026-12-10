@@ -1031,11 +1031,15 @@ class EvaluationSession(_Processes):
             *self._host_limits(),
         ]
 
+    def _stem(self, name: str) -> str:
+        """这次评测会话里一个进程的文件名（不带后缀）：宿主日志和它的半截对局记录按它配对。"""
+        return f"session-{self.session:04d}-{name}"
+
     def _log_path(self, name: str) -> Path:
-        return self.results / "logs" / f"session-{self.session:04d}-{name}.log"
+        return self.results / "logs" / f"{self._stem(name)}.log"
 
     def _crash_path(self, name: str) -> Path:
-        return self.results / "crashes" / f"session-{self.session:04d}-{name}.record"
+        return self.results / "crashes" / f"{self._stem(name)}.record"
 
     def _write_record(self) -> int:
         status = self._final_status()
