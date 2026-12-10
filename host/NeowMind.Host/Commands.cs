@@ -413,7 +413,7 @@ internal static class Commands
         GameRuntime runtime = GameRuntime.Start(gameDir, languageOverride: null, record.ProfileFiles);
         Vocabulary vocabulary = Vocabulary.Build(runtime.Pack);
         SelectionProbe.Install();
-        LockstepEnd end = LockstepReplay.Run(runtime, vocabulary, record, untilSeq, outputs.Capture, outputs.Frames);
+        LockstepEnd end = LockstepReplay.Run(runtime, vocabulary, CardLevels.Build(), record, untilSeq, outputs.Capture, outputs.Frames);
         Console.WriteLine($"lockstep_end reason={end.Reason} next_record_seq={end.NextSeq}");
         return 0;
     }

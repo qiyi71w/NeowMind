@@ -547,7 +547,7 @@ internal static class ScenarioChecks
         try
         {
             using FileStream capture = File.Create(Path.Combine(dir, "host.jsonl"));
-            LockstepEnd end = LockstepReplay.Run(scenario.Runtime, scenario.Vocabulary, record, untilSeq, capture, frames: null, arrange: s =>
+            LockstepEnd end = LockstepReplay.Run(scenario.Runtime, scenario.Vocabulary, scenario.CardLevels, record, untilSeq, capture, frames: null, arrange: s =>
             {
                 replayed.Me = s.Me;
                 arrange(s, replayed);
