@@ -924,7 +924,8 @@ class Controller:
         东西）时把账本绑定到这个目标；有算不上又补不了的，返回停下的原因，不写不删，账本不动。查不了 Drive 抛 RemoteError。
 
         - 旧格式（账本不记目标）：账本记为已传、按轮换规则此刻仍应在 Drive 上的文件，逐个核对在这个目标上、大小一样，
-          都在才补写目标；已经按规则轮换删掉的续训检查点不核对。
+          都在才补写目标；已经按规则轮换删掉的续训检查点不核对，也不留在账本里：没核对过的条目不能在之后授权删除这个
+          目标上的同名文件。
         - 账本记的是别的目标（配置里的 drive 换了）：在那里传过的不算在这里。服务器上还在的（宿主构建的包，以及训练目录
           镜像里还留着同一版的单个文件）改记为待传，传到这里；服务器上一份都没有的补不到这里，停下。"""
         target = self.config.drive_run
@@ -944,9 +945,16 @@ class Controller:
                     f"上传账本是旧格式（不记 Drive 目标），记着已传、此刻应在 Drive 上的 {len(missing)} 个文件不在 {target} 上"
                     f"（{'、'.join(missing[:3])}）：drive 换过的话改回原来的目标再 resume，不然换个流名"
                 )
-            self._bind_ledger()
+            with self.transfers_lock:
+                transfers = self._transfers()
+                transfers["uploaded"] = {relative: transfers["uploaded"][relative] for relative in expected}
+                transfers["drive"] = target
+                self._save_transfers(transfers)
             self._mark_owned()
-            log(f"旧格式的上传账本核对过了：此刻应在 Drive 上的 {len(expected)} 个文件都在 {target} 上，补写了目标")
+            log(
+                f"旧格式的上传账本核对过了：此刻应在 Drive 上的 {len(expected)} 个文件都在 {target} 上，补写了目标"
+                f"（已经轮换删掉的 {len(uploaded) - len(expected)} 个不核对，从账本里去掉）"
+            )
             return None
 
         def on_server(relative: str) -> Path | None:

@@ -1809,6 +1809,29 @@ def test_an_old_state_whose_uploaded_files_are_on_the_target_is_bound_to_it_and_
     assert json.loads((config.run_directory / "drive-owned").read_text())["drive"] == config.drive_run
 
 
+def test_a_rolled_checkpoint_an_old_state_lists_does_not_authorize_deleting_a_same_named_file_on_the_target(world):
+    config = world.config()
+    drive = world.drive / "runs" / config.stream
+    record = first_segment(config, config.mirror)
+    first_segment(config, drive)
+    for base in (config.mirror, drive):
+        (base / "checkpoints").mkdir()
+        (base / "checkpoints" / "checkpoint-000004-resume.pt").write_text("four")
+    # 账本记着传过、按轮换规则已经删了的旧点不核对；目标上后来出现了一份同名的别的文件。
+    (drive / "checkpoints" / "checkpoint-000001-resume.pt").write_text("not the one the ledger lists")
+    old_state(config, {
+        "segment-0001/segment.json": f"{len(record)} 1",
+        "checkpoints/checkpoint-000004-resume.pt": "4 1",
+        "checkpoints/checkpoint-000001-resume.pt": "3 1",
+    })
+    controller = colab_control.Controller(config)
+
+    assert controller.upload() is True
+
+    assert (drive / "checkpoints" / "checkpoint-000001-resume.pt").read_text() == "not the one the ledger lists"
+    assert "checkpoints/checkpoint-000001-resume.pt" not in controller._transfers()["uploaded"]
+
+
 def test_an_old_state_whose_uploaded_files_are_missing_from_the_target_halts_without_writing_or_trusting_them(world):
     config = world.config()
     record = first_segment(config, config.mirror)
