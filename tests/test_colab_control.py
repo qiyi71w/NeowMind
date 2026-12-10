@@ -1568,7 +1568,7 @@ def test_only_the_group_whose_run_files_are_not_in_the_archive_is_owed_again_and
     # 第一组的每局文件在已经传到 Drive 的包里；第二组的只在丢掉的运行时上。
     packs = {f"{POINT}/{directory}": {f"{POINT}/{directory}.tar.zst": [f"{name}.{suffix}" for name in names]} for directory, suffix in (("records", "record"), ("states", "states"), ("decisions", "decisions"))}
     write_index(config, packs)
-    controller._save_transfers({"pulled": {}, "uploaded": {tar: "5 1" for members in packs.values() for tar in members}})
+    controller._save_transfers({"pulled": {}, "uploaded": {tar: "5 1" for members in packs.values() for tar in members}, "drive": config.drive_run})
     # 上一台在拉存档之前没了：第二组的结果还有一份在 dropped/ 里。
     stale = group_path(results_directory(config.dropped, CHECKPOINT), second)
     stale.parent.mkdir(parents=True)
@@ -1580,6 +1580,22 @@ def test_only_the_group_whose_run_files_are_not_in_the_archive_is_owed_again_and
     assert [group for group in owed_groups(restored, RUN_TRIAL, 1_000_000, 10) if group in (first, second)] == [second]
     assert group_path(restored, first).is_file() and not (restored / "summary.json").exists()
     assert not (results / "summary.json").exists() and not stale.exists()
+
+
+def test_packs_an_unadopted_old_ledger_claims_to_have_uploaded_do_not_keep_a_group(world):
+    config = world.config()
+    controller = colab_control.Controller(config)
+    group = evaluation_groups(RUN_TRIAL, 1_000_000, 10)[0]
+    results = results_directory(config.mirror, CHECKPOINT)
+    names = evaluated_group(results, group)
+    packs = {f"{POINT}/{directory}": {f"{POINT}/{directory}.tar.zst": [f"{name}.{suffix}" for name in names]} for directory, suffix in (("records", "record"), ("states", "states"), ("decisions", "decisions"))}
+    write_index(config, packs)
+    # 旧格式账本（不记目标）说这些包都传过了，Drive 还没核对过、服务器上也没有。
+    controller._save_transfers({"pulled": {}, "uploaded": {tar: "5 1" for members in packs.values() for tar in members}})
+
+    out = restore_on_a_fresh_runtime(world, config, controller)
+
+    assert group in owed_groups(results_directory(out, CHECKPOINT), RUN_TRIAL, 1_000_000, 10)
 
 
 def test_a_run_without_network_decisions_or_whose_host_crashed_needs_only_the_files_the_evaluator_writes_for_it(world):
@@ -1867,7 +1883,7 @@ def test_a_group_ended_after_the_last_archive_by_an_older_training_program_is_ow
     (config.mirror / "archive.json").write_text(json.dumps(index))
     tars = [tar for directory, entry in index["packed"].items() if directory.startswith("evaluations/") for tar in entry["tars"]]
     assert len(tars) == 3
-    controller._save_transfers({"pulled": {}, "uploaded": {tar: "5 1" for tar in tars}})
+    controller._save_transfers({"pulled": {}, "uploaded": {tar: "5 1" for tar in tars}, "drive": config.drive_run})
     # B 在那次归档开始之后才评完（索引只记到秒：同一秒里的分不清先后），它的每局文件只在丢掉的运行时上。
     evaluated_group(results, b)
     later = datetime.fromisoformat(index["last_archive"]["at"]).timestamp() + b_after_start

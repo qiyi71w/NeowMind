@@ -1549,7 +1549,8 @@ class Controller:
 
     def _archive_evidence(self) -> tuple[dict[str, float], dict[str, float]]:
         """按训练目录的归档索引，评测的每局文件进了哪些已经拉到服务器或传到 Drive 的包。这里只看文件在不在存档里，不写
-        Drive：传到哪个目标都算，目标对不对由 _drive_owned 管。
+        Drive。传过的只算账本记着传到当前目标、核对过的：旧格式账本还没采纳（Drive 一时查不了）、或者记的是别的目标时，
+        它声称已传的包不算。
 
         - files：每局文件（相对训练目录）→ 装着它的这些包里最晚的打包时刻。包里记了文件名和打包时刻（members）时用。
         - directories：训练程序早于"包里记文件名"时打的目录（整个目录的索引条目都没有 members）→ 最近一次归档成功的
@@ -1566,7 +1567,7 @@ class Controller:
             archived_at = None
         with self.transfers_lock:
             transfers = self._transfers()
-        landed = transfers["pulled"].keys() | transfers["uploaded"].keys()
+        landed = transfers["pulled"].keys() | self._uploaded_here(transfers).keys()
         files: dict[str, float] = {}
         directories: dict[str, float] = {}
         for directory, entry in (index.get("packed") or {}).items():
