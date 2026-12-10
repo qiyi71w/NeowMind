@@ -312,9 +312,10 @@ internal static class Commands
             throw new HostFailure(ExitCode.Usage, "半截对局记录没有房间状态摘要，也不出对拍用的整状态摘要：不能带 --states 或 --lockstep-out。");
         }
         RoomStates? states = statesPath == null ? null : new RoomStates(RoomStates.Parse(File.ReadAllBytes(statesPath)));
-        // 两个输出在启动游戏之前就打开，确认都不是要核对的文件才截断（见 OutputFiles）。
+        // 两个输出在启动游戏之前就打开、核对过不是要核对的文件（见 OutputFiles）。走向文件当场清空、边走边写；
+        // 整状态校验和只在全部核对通过之后才清空写出，中途失败时原有的文件不动，这次新建的删掉。
         (string, string)[] inputs = statesPath == null ? [("--record", recordPath)] : [("--record", recordPath), ("--states", statesPath)];
-        FileStream?[] outputs;
+        OutputFile?[] outputs;
         try
         {
             outputs = OutputFiles.Open(
@@ -328,8 +329,8 @@ internal static class Commands
             Console.WriteLine($"failure_differs before_start {expected}");
             throw;
         }
-        using StreamWriter? trace = outputs[0] is { } traceFile ? TraceWriter(traceFile) : null;
-        using FileStream? lockstep = outputs[1];
+        using StreamWriter? trace = outputs[0] is { } traceFile ? TraceWriter(traceFile.Truncate()) : null;
+        using OutputFile? lockstep = outputs[1];
 
         GameRuntime runtime = GameRuntime.Start(gameDir, language);
         Vocabulary vocabulary = Vocabulary.Build(runtime.Pack);
@@ -350,7 +351,7 @@ internal static class Commands
         }
         // 行数也要对上：重走提前结束时，原来那份摘要剩下的行就是没核对到的房间。
         states?.ToBytes();
-        lockstep?.Write(result.Lockstep!);
+        lockstep?.Truncate().Write(result.Lockstep!);
         Console.WriteLine(
             $"replay_identical steps={result.Outcome.Steps} end_reason={RunRecord.EndReasonName(result.Outcome.EndReason)} record_sha256={Convert.ToHexStringLower(SHA256.HashData(result.Record))}"
             + (states == null ? "" : $" room_states_identical rooms={states.Rooms}"));

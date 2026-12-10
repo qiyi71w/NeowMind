@@ -18,11 +18,11 @@ internal sealed class LockstepOutputs : IDisposable
 
     public static LockstepOutputs Open(string recordDir, LockstepRecord record, string? captureOut, string? framesOut)
     {
-        FileStream?[] opened = OutputFiles.Open(
+        OutputFile?[] opened = OutputFiles.Open(
             record.Files.Select(path => ($"记录里的 {Path.GetRelativePath(recordDir, path)}", path)),
             [("--capture-out", captureOut), ("--frames-out", framesOut)],
             static (flag, _, e) => new HostFailure(ExitCode.Usage, $"{flag} 打不开：{e.Message}"));
-        return new LockstepOutputs(opened[0], opened[1]);
+        return new LockstepOutputs(opened[0]?.Truncate(), opened[1]?.Truncate());
     }
 
     public void Dispose()

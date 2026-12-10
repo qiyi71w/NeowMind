@@ -74,6 +74,35 @@ public class ReplayOutputTests(CrashedServe crashed) : IClassFixture<CrashedServ
     }
 
     [Fact]
+    public void 重走不一致或游戏起不来时_整状态校验和输出不写_已有的文件不变_不存在的不留下()
+    {
+        using TemporaryDirectory work = new();
+        // 结局那一行的哈希改掉一位：摘要照样解析得了，重走到最后一行报不一致。
+        string[] lines = File.ReadAllLines(crashed.CompletedStates);
+        lines[^1] = lines[^1][..^1] + (lines[^1][^1] == '0' ? '1' : '0');
+        string tampered = Path.Combine(work.Path, "tampered.states");
+        File.WriteAllText(tampered, string.Join('\n', lines) + "\n");
+        string existing = Path.Combine(work.Path, "existing.lockstep");
+        File.WriteAllText(existing, "上一次留下的内容\n");
+        byte[] before = SHA256.HashData(File.ReadAllBytes(existing));
+        string missing = Path.Combine(work.Path, "missing.lockstep");
+        string fakeGame = Path.Combine(work.Path, "no-game");
+        Directory.CreateDirectory(fakeGame);
+
+        foreach (string output in (ReadOnlySpan<string>)[existing, missing])
+        {
+            HostRun mismatch = HostRun.Execute(["replay", "--record", crashed.CompletedRecord, "--states", tampered, "--lockstep-out", output]);
+            HostRun noGame = HostRun.Execute(["replay", "--record", crashed.CompletedRecord, "--lockstep-out", output], gameDir: fakeGame);
+
+            Assert.True(mismatch.ExitCode == 10, $"{output}：退出码 {mismatch.ExitCode}\n{mismatch.Error}");
+            Assert.Contains("房间状态摘要", mismatch.Error, StringComparison.Ordinal);
+            Assert.True(noGame.ExitCode is not (0 or 2), $"{output}：退出码 {noGame.ExitCode}\n{noGame.Error}");
+        }
+        Assert.Equal(before, SHA256.HashData(File.ReadAllBytes(existing)));
+        Assert.False(File.Exists(missing));
+    }
+
+    [Fact]
     public void 输出各自独立时照常重走_已有的输出文件先清空再写_记录不变()
     {
         using TemporaryDirectory work = new();

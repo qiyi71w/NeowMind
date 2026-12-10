@@ -995,7 +995,7 @@ end <结束原因> act <第几幕> floor <整局的层数>
 
 `room` 是进了一个房间：从地图上走进去的栈深度是 1，事件里打的战斗是 2。`potion_reward_blocked` 说下一帧的奖励里有药水，而药水栏满着。`boss_won` 是打赢了一个 Boss。Crystal Sphere 小游戏里的点击是 `step` 行，场合写作 `CrystalSphere minigame`。开局的 Neow 在第一行 `room` 之前。
 
-走向文件写不进去（例如磁盘满了）时，这一局按宿主内部错误停下（退出码 1），不报结局，哪怕写不进去的是结局那一行；`check-scenario --scenario trace-end-fails` 核对这一条。`replay` 的 `--trace-out` 或 `--lockstep-out` 与 `--record` 或 `--states` 是同一个文件，或者这两个输出是同一个文件时，宿主在写任何东西之前就以退出码 2 拒绝，这次新建的输出删掉。`replay` 的两个输出和"实机对拍"里对拍重走的输出一样在启动游戏之前打开、认的是打开的那个文件本身，确认都不是才清空，所以经符号链接、硬链接或 `..` 绕过来的别名也拦得住。
+走向文件写不进去（例如磁盘满了）时，这一局按宿主内部错误停下（退出码 1），不报结局，哪怕写不进去的是结局那一行；`check-scenario --scenario trace-end-fails` 核对这一条。`replay` 的 `--trace-out` 或 `--lockstep-out` 与 `--record` 或 `--states` 是同一个文件，或者这两个输出是同一个文件时，宿主在写任何东西之前就以退出码 2 拒绝，这次新建的输出删掉。`replay` 的两个输出和"实机对拍"里对拍重走的输出一样在启动游戏之前打开、认的是打开的那个文件本身，所以经符号链接、硬链接或 `..` 绕过来的别名也拦得住。确认都不是之后，走向文件当场清空、边走边写；`--lockstep-out` 要等记录和状态摘要都核对通过才清空写出，重走失败时原有的文件不变，这次新建的删掉。
 
 ```sh
 python -m neowmind.act_one_coverage --vocabulary <vocabulary.txt> <目录或文件> [<目录或文件> …]
