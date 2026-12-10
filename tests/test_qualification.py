@@ -25,6 +25,7 @@ import torch
 from qualified import GROUP, HOSTS, INTERVAL, PROCESS, REPO_ROOT, Qualified, build, fake_game
 from neowmind import qualify as qualify_module
 from neowmind import report
+from neowmind import retention
 from neowmind.checkpoint import read_checkpoint, write_checkpoint
 from neowmind.evaluation import ADMITTED_BY, DEVELOPMENT, RUN_FINAL, run_id, run_name
 from neowmind.evaluation_pools import load_pools
@@ -698,6 +699,34 @@ def test_a_run_restored_from_the_archive_and_archived_to_a_new_disk_has_every_in
     tars = {tar for entry in state["packed"].values() for tar in entry["tars"]}
     assert tars and all(digest(destination / tar) == digest(store.archive / RUN / tar) for tar in tars)
     assert not tars & state["copied"].keys()
+
+
+def test_an_archive_failing_while_copying_the_history_keeps_a_copy_of_every_archived_group(qualified, copied, tmp_path, monkeypatch):
+    store = Storage(archive=tmp_path / "disk")
+    store.archive.mkdir()
+    assert archive_run(copied, store)["archived"]
+    destination = store.archive / RUN
+    archived = {path.name: path.read_bytes() for path in (destination / "evaluations" / STEM / "groups").glob("*.json")}
+    done = evaluate(qualified, copied / "checkpoints" / FIRST, "--again")
+    assert done.returncode == 0, done.stderr
+    [kept] = history(copied, FIRST)
+    # 下一次归档往另一块盘拷历史目录的第一个文件时出错。
+    copy = retention._copy_file
+
+    def fail_on_the_history(source, target, **options):
+        if kept.name in target.as_posix():
+            raise OSError("注入：往另一块盘拷历史目录时出错")
+        return copy(source, target, **options)
+
+    monkeypatch.setattr(retention, "_copy_file", fail_on_the_history)
+    with pytest.raises(OSError, match="注入"):
+        archive_run(copied, store)
+
+    # 上一次归档的每一组在另一块盘上仍有一份读得出的：在原处，或者已在历史目录下。
+    assert archived
+    for name, content in archived.items():
+        found = [path for path in (destination / "evaluations" / directory / "groups" / name for directory in (STEM, kept.name)) if path.is_file()]
+        assert any(path.read_bytes() == content for path in found), name
 
 
 def test_a_report_read_across_an_again_gives_no_mixed_reading(qualified, copied, short_run_records, monkeypatch):
