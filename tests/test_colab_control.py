@@ -1946,6 +1946,29 @@ def test_an_old_state_whose_uploaded_files_are_missing_from_the_target_halts_wit
     assert (config.run_directory / "drive-owned").read_text() == ""
 
 
+def test_an_old_state_whose_first_segment_matches_but_a_kept_file_differs_in_size_halts_without_writing_or_deleting(world):
+    config = world.config()
+    drive = world.drive / "runs" / config.stream
+    record = first_segment(config, config.mirror)
+    first_segment(config, drive)
+    (config.mirror / "checkpoints").mkdir()
+    (config.mirror / "checkpoints" / "checkpoint-000004-resume.pt").write_text("four")
+    # 首段对得上；账本记着传过、此刻应留在 Drive 上的检查点，目标上的同名文件大小不一样。
+    (drive / "checkpoints").mkdir()
+    (drive / "checkpoints" / "checkpoint-000004-resume.pt").write_text("a different checkpoint")
+    old_state(config, {"segment-0001/segment.json": f"{len(record)} 1", "checkpoints/checkpoint-000004-resume.pt": "4 1"})
+    ledger = (config.run_directory / "transfers.json").read_text()
+    before = {path.relative_to(drive).as_posix(): path.read_text() for path in drive.rglob("*") if path.is_file()}
+
+    assert bounded(world, colab_control.Controller(config).run) == 0
+
+    reason = control_state(config)["halted"]["reason"]
+    assert "旧格式" in reason and "checkpoints/checkpoint-000004-resume.pt" in reason and world.colab()["attempts"] == []
+    assert {path.relative_to(drive).as_posix(): path.read_text() for path in drive.rglob("*") if path.is_file()} == before
+    assert (config.run_directory / "transfers.json").read_text() == ledger
+    assert (config.run_directory / "drive-owned").read_text() == ""
+
+
 def test_switching_to_an_empty_target_with_files_no_server_copy_matches_halts_without_writing(world, tmp_path):
     # 传到 A 的那一版服务器上一份都没有了：暂存传完就删了，镜像里那份是另一版（修改时刻不同）。
     a = world.config()
