@@ -52,8 +52,8 @@ HOST_BUILDS = "host-builds"
 LOSS_LIMIT = 3
 # 评测结果的布局和评测端写每局文件的规则，照 neowmind/evaluation.py、neowmind/evaluator.py（控制端只用标准库，不引用
 # neowmind）：<训练目录>/evaluations/<评测检查点>/groups/<组>.json 是一组的结果，同一目录下的 summary.json 是这个评测点
-# 的汇总；宿主崩溃的局计为输。
-EVALUATION_GROUPS = "evaluations/*/groups/*.json"
+# 的汇总；开评之前的复评在 <评测检查点>/rechecks/recheck-<序号>/ 下，布局相同、没有汇总；宿主崩溃的局计为输。
+EVALUATION_GROUPS = ("evaluations/*/groups/*.json", "evaluations/*/rechecks/recheck-*/groups/*.json")
 EVALUATION_SUMMARY = "summary.json"
 END_HOST_CRASH = "host_crash"
 # 信号检查和预查正常收场时训练段记录的结果，照 neowmind/sampler.py 的 RESULT_PROBE。
@@ -1527,10 +1527,11 @@ class Controller:
         """逐组核对镜像（和 dropped/）里的评测结果：一组评完时评测端写下的每局文件（见 run_files），都要能在这一组的结果
         写下之后打的、已经拉到服务器或传到 Drive 的包里找到（见 _archive_evidence）。同一组重评时文件名不变，之前那次评测
         打的包里的同名文件是上一次的，不算。找不到的组（会话在归档之前没了，那些文件只在运行时上）删掉组的结果，下一会话
-        按欠着的组重评；同一个评测点的汇总一起作废。镜像和 dropped/ 里的都删，放回时不会带回去。"""
+        按欠着的组重评；同一个评测点的汇总一起作废。镜像和 dropped/ 里的都删，放回时不会带回去。复评的组也这样核对：没有
+        每局文件的旧复评组删掉（复评只由同一次评测拿来比，下一次复评写在新序号的目录里）。"""
         config = self.config
         bases = (config.mirror, config.dropped)
-        groups = sorted({path.relative_to(base).as_posix() for base in bases for path in base.glob(EVALUATION_GROUPS)})
+        groups = sorted({path.relative_to(base).as_posix() for base in bases for pattern in EVALUATION_GROUPS for path in base.glob(pattern)})
         if not groups:
             return
         evidence = self._archive_evidence()

@@ -21,7 +21,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import colab_control  # noqa: E402
 
-from neowmind.evaluation import RUN_TRIAL, evaluation_groups, group_path, owed_groups, results_directory, run_id, run_name  # noqa: E402
+from neowmind.evaluation import RECHECKS, RUN_TRIAL, evaluation_groups, group_path, owed_groups, results_directory, run_id, run_name  # noqa: E402
 from neowmind.retention import Storage, archive_run  # noqa: E402
 
 
@@ -1596,6 +1596,31 @@ def test_packs_an_unadopted_old_ledger_claims_to_have_uploaded_do_not_keep_a_gro
     out = restore_on_a_fresh_runtime(world, config, controller)
 
     assert group in owed_groups(results_directory(out, CHECKPOINT), RUN_TRIAL, 1_000_000, 10)
+
+
+def test_a_recheck_group_whose_run_files_are_not_in_the_archive_is_removed_and_one_whose_are_is_kept(world, tmp_path):
+    config = world.config()
+    controller = colab_control.Controller(config)
+    first_segment(config, config.mirror)
+    a, b = evaluation_groups(RUN_TRIAL, 1_000_000, 10)[:2]
+    recheck = results_directory(config.mirror, CHECKPOINT) / RECHECKS / "recheck-0001"
+    for name in evaluated_group(recheck, a):
+        for directory, suffix in (("records", "record"), ("states", "states"), ("decisions", "decisions")):
+            (recheck / directory).mkdir(exist_ok=True)
+            (recheck / directory / f"{name}.{suffix}").write_text("bytes")
+    archive_run(config.mirror, Storage(archive=tmp_path / "archive"))
+    index = json.loads((config.mirror / "archive.json").read_text())
+    tars = [tar for directory, entry in index["packed"].items() if "/rechecks/" in directory for tar in entry["tars"]]
+    assert len(tars) == 3
+    controller._save_transfers({"pulled": {}, "uploaded": {tar: "5 1" for tar in tars}, "drive": config.drive_run})
+    # B 在归档之后才复评完，每局文件只在丢掉的运行时上。
+    evaluated_group(recheck, b)
+
+    out = restore_on_a_fresh_runtime(world, config, controller)
+
+    restored = results_directory(out, CHECKPOINT) / RECHECKS / "recheck-0001"
+    assert group_path(restored, a).is_file() and not group_path(restored, b).exists()
+    assert not group_path(recheck, b).exists()
 
 
 def test_a_run_without_network_decisions_or_whose_host_crashed_needs_only_the_files_the_evaluator_writes_for_it(world):
