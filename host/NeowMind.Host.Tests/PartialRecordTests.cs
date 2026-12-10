@@ -208,6 +208,23 @@ public class PartialRecordTests(CrashedServe crashed) : IClassFixture<CrashedSer
         Assert.DoesNotContain("failure_reproduced", replay.Output, StringComparison.Ordinal);
         Assert.Contains($"写不了 {work.Path}", replay.Error, StringComparison.Ordinal);
     }
+
+    [Fact]
+    public void 截在换行处的记录前缀_没有结局行也没有故障行_打开重走输出之前就判为不完整()
+    {
+        using TemporaryDirectory work = new();
+        // 半截记录写到一半被打断、正好截在最后一步的换行处。
+        string prefix = Path.Combine(work.Path, "cut.record");
+        File.WriteAllLines(prefix, crashed.Lines[..^1]);
+        string trace = Path.Combine(work.Path, "replay.trace");
+
+        HostRun replay = HostRun.Execute(["replay", "--record", prefix, "--trace-out", trace]);
+
+        Assert.Equal(10, replay.ExitCode);
+        Assert.Contains("对局记录不完整", replay.Error, StringComparison.Ordinal);
+        Assert.DoesNotContain("failure_", replay.Output, StringComparison.Ordinal);
+        Assert.False(File.Exists(trace));
+    }
 }
 
 /// <summary>一次 serve：先正常打完一局，再打一局在写第一行走向时出错停下，留下半截对局记录。几条测试共用。</summary>

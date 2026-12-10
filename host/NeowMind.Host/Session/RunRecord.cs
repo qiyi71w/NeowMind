@@ -224,6 +224,11 @@ internal sealed class RecordedRun
             failure = new RecordedFailure(code, parts[2]);
             lines = lines[..^1];
         }
+        else if (!lines[^1].StartsWith("outcome ", StringComparison.Ordinal))
+        {
+            // 写到一半就断了的记录可能正好截在某一行的换行处：没有结局行也没有故障行就不是一份写完了的记录。
+            throw new HostFailure(ExitCode.ReplayMismatch, $"对局记录不完整：最后一行既不是结局（outcome）也不是故障（{RunRecord.FailureKey}）：{lines[^1]}");
+        }
         Dictionary<string, string> header = new(StringComparer.Ordinal);
         List<int> choices = [];
         foreach (string line in lines.AsSpan(1))

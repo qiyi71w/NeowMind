@@ -270,6 +270,7 @@ internal static class Commands
     private static string UnexpectedMessage(Exception exception) => $"{exception.GetType().Name}: {exception.Message}";
 
     // 一局当中出错停下：这一局的半截对局记录写到 --crash-record 给的路径。不在一局当中时不写。
+    // 先写到旁边的 .tmp 文件，写完再改名：写到一半被杀或盘满时，给的路径上不会留下一份截断的记录（镜像和归档都不收 .tmp）。
     // 写不出来（包括路径本身不能用）只在标准错误上说一句：宿主照常以原来的错误退出。
     private static void WriteCrashRecord(string? path, RunSession session, HostFailure failure)
     {
@@ -284,7 +285,9 @@ internal static class Commands
             {
                 Directory.CreateDirectory(directory);
             }
-            File.WriteAllBytes(full, record);
+            string partial = full + ".tmp";
+            File.WriteAllBytes(partial, record);
+            File.Move(partial, full, overwrite: true);
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
         {

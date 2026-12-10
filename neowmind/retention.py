@@ -837,8 +837,9 @@ def _plain_owner(info: tarfile.TarInfo) -> tarfile.TarInfo:
 
 
 def _directory_contents(directory: Path) -> tuple[list[Path], int, str]:
-    """目录里的文件（排好序）、合计字节、文件清单的摘要（相对路径、大小、修改时刻）。清单变了，就有还没打进包的东西。"""
-    files = sorted(path for path in directory.rglob("*") if path.is_file())
+    """目录里的文件（排好序）、合计字节、文件清单的摘要（相对路径、大小、修改时刻）。清单变了，就有还没打进包的东西。
+    写到一半的临时文件（宿主写半截对局记录时先写的 .tmp）不算：它们不是写完的文件，不进包。"""
+    files = sorted(path for path in directory.rglob("*") if path.is_file() and not path.name.endswith(PARTIAL_SUFFIX))
     digest = hashlib.sha256()
     size = 0
     for path in files:

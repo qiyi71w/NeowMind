@@ -698,9 +698,13 @@ def test_partial_records_left_by_a_crashed_host_reach_the_server_mirror_with_the
         crash = runtime / "out" / config.stream / "segment-0001" / "crashes" / "host-01-0001.record"
         crash.parent.mkdir(parents=True)
         crash.write_text("neowmind-run-record 1\nfailure 1 写不了走向文件\n")
+        # 另一次启动写半截记录时被打断，只留下写到一半的临时文件。
+        residue = crash.with_name("host-01-0002.record.tmp")
+        residue.write_text("neowmind-run-record 1\nstep 0 client 3 1 ")
         controller.pull(connection, config.run_directory / "sessions" / "x")
     finally:
         connection.close()
+    assert sorted(path.name for path in (config.mirror / "segment-0001" / "crashes").iterdir()) == ["host-01-0001.record"]
     assert (config.mirror / "segment-0001" / "crashes" / "host-01-0001.record").read_text() == crash.read_text()
 
 

@@ -170,13 +170,16 @@ def test_partial_records_of_crashed_hosts_are_packed_with_the_segment_and_the_ev
     for path in (segment, evaluation):
         path.parent.mkdir(parents=True)
         path.write_text("neowmind-run-record 1\nfailure 1 写不了走向文件\n")
+    # 另一次启动写半截记录时被打断，只留下写到一半的临时文件。
+    residue = segment.with_name("host-01-0002.record.tmp")
+    residue.write_text("neowmind-run-record 1\nstep 0 client 3 1 ")
 
     archive_run(out, Storage(archive=archive))
 
     base = archive / "runs" / "s"
     for pack, member in ((base / "segment-0001" / "crashes.tar.zst", "crashes/host-01-0001.record"), (base / "evaluations" / "point-1" / "crashes.tar.zst", "crashes/session-0001-host-02-0001.record")):
         with tarfile.open(pack) as packed:
-            assert member in packed.getnames()
+            assert packed.getnames() == [member]
     assert not segment.parent.exists() and not evaluation.parent.exists()
 
 
