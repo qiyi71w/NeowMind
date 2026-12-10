@@ -1764,8 +1764,22 @@ def test_a_fork_source_given_as_a_link_is_uploaded_as_the_checkpoint_it_points_t
     assert (world.root / "fork-source-read").read_bytes() == checkpoint.read_bytes()
 
 
-def test_a_fork_source_missing_while_the_run_still_needs_it_halts_before_requesting_a_runtime(world):
+@pytest.mark.parametrize("failure", ["missing", "link loop", "no permission"])
+def test_a_fork_source_missing_while_the_run_still_needs_it_halts_before_requesting_a_runtime(world, monkeypatch, failure):
     source = world.config().home / "runs" / "screen-128x4" / "out" / "checkpoints" / "checkpoint-000042-evaluation.pt"
+    if failure != "missing":
+        source.parent.mkdir(parents=True)
+        source.write_bytes(b"screen checkpoint at 42")
+        # 服务器上的 Python 3.12 这样报：链接成环时 resolve() 抛 RuntimeError，上级目录不让进时 is_file() 抛 PermissionError。
+        method, error = ("resolve", RuntimeError("Symlink loop")) if failure == "link loop" else ("is_file", PermissionError(13, "Permission denied"))
+        original, target = getattr(type(source), method), source.resolve()
+
+        def failing(self, *arguments, **options):
+            if self in (source, target):
+                raise error
+            return original(self, *arguments, **options)
+
+        monkeypatch.setattr(type(source), method, failing)
     config = world.config(fork_from=source)
 
     assert bounded(world, colab_control.Controller(config).run) == 0

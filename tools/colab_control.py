@@ -1593,18 +1593,31 @@ class Controller:
         """分出的来源在服务器上的文件和这个会话的训练命令带的 --fork-from：配置里声明了来源、镜像里还没有这条运行自己的
         检查点时，--fork-from 是来源传到运行时上的位置（remote_root 下的 fork-source/）；有了自己的检查点就从它接着训，
         不带（训练程序会拒绝），返回 None。来源是链接时传它指向的那份检查点，用那份的文件名：训练程序把来源的文件名记进
-        训练段记录的 started_from。"""
+        训练段记录的 started_from。解析不了链接（成环、上级目录不让进）时停下等作者。"""
         config = self.config
         if config.fork_from is None or newest_checkpoint(config.mirror / "checkpoints"):
             return None
-        local = config.fork_from.resolve()
+        try:
+            local = config.fork_from.resolve()
+        except (OSError, RuntimeError) as error:  # Python 3.12 遇到成环的链接抛 RuntimeError
+            raise self._unreadable_fork_source(error) from error
         return local, f"{config.remote_root}/fork-source/{local.name}"
+
+    def _unreadable_fork_source(self, error: BaseException | None = None) -> ControlError:
+        detail = f"（{error}）" if error is not None else ""
+        return ControlError(f"分出的来源检查点在服务器上不在或读不了：{self.config.fork_from}{detail}；放回这份文件或改配置里的 fork_from 再 resume")
 
     def _check_fork_source(self) -> None:
         """还要从来源分出（见 _fork_source）时，抢卡之前看来源能不能作为普通文件读到；不能就停下等作者，不白占一台运行时。"""
         fork = self._fork_source()
-        if fork is not None and not (fork[0].is_file() and os.access(fork[0], os.R_OK)):
-            raise ControlError(f"分出的来源检查点在服务器上不在或读不了：{self.config.fork_from}；放回这份文件或改配置里的 fork_from 再 resume")
+        if fork is None:
+            return
+        try:
+            readable = fork[0].is_file() and os.access(fork[0], os.R_OK)
+        except OSError as error:  # Python 3.12 的 is_file() 遇到不让进的上级目录抛 PermissionError
+            raise self._unreadable_fork_source(error) from error
+        if not readable:
+            raise self._unreadable_fork_source()
 
     def upload_fork_source(self, connection: Connection, local: Path, remote: str) -> None:
         """把服务器上分出的来源检查点 local 传到运行时上的 remote，两端比 SHA-256。抢到运行时之后来源没了、读不了时停下等
@@ -1613,7 +1626,7 @@ class Controller:
             with local.open("rb") as file:
                 expected = hashlib.file_digest(file, "sha256").hexdigest()
         except OSError as error:
-            raise ControlError(f"分出的来源检查点在服务器上读不了：{self.config.fork_from}（{error}）；放回这份文件或改配置里的 fork_from 再 resume") from error
+            raise self._unreadable_fork_source(error) from error
         connection.run(f"mkdir -p {shlex.quote(remote.rsplit('/', 1)[0])}")
         connection.rsync("--partial", str(local), connection.remote(remote), timeout=3 * 3600)
         found = connection.run(f"sha256sum {shlex.quote(remote)}", timeout=600).split()[0]
