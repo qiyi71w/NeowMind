@@ -164,8 +164,13 @@ def results_directory(out: Path, checkpoint: str) -> Path:
 
 
 def history_directory(results: Path) -> Path:
-    """重评时放这个评测点原有结果的历史目录：同级的 <检查点名>@<现在的 UTC 时刻>/。"""
-    return results.with_name(f"{results.name}{HISTORY_SEPARATOR}{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}")
+    """重评时放这个评测点原有结果的历史目录：同级的 <检查点名>@<现在的 UTC 时刻>/。同一秒里已经有这个名字的（同一秒里第二次
+    重评），后面接着加 -2、-3……：每次一个新目录，按名字排仍是先后的次序。"""
+    name = f"{results.name}{HISTORY_SEPARATOR}{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}"
+    target, number = results.with_name(name), 2
+    while target.exists():
+        target, number = results.with_name(f"{name}-{number}"), number + 1
+    return target
 
 
 def again_directory(results: Path) -> Path:

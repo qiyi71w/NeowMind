@@ -17,6 +17,7 @@ from pathlib import Path
 import pytest
 
 from neowmind import files
+from neowmind import evaluation
 from neowmind.evaluation import RUN_EXPLORATION, RUN_FINAL
 from neowmind.retention import (
     RetentionError,
@@ -31,6 +32,7 @@ from neowmind.retention import (
     end_pool_reads,
     estimate_run,
     keep_host_build,
+    move_results,
     read_state,
     write_run_description,
 )
@@ -412,3 +414,20 @@ def test_the_estimate_counts_evaluation_decisions_at_the_configured_candidate_li
 def test_the_estimate_counts_the_extra_pools_read_at_the_evaluation_points_after_the_start(kind, start, target, total, largest):
     reads = end_pool_reads(kind, start, target)
     assert (sum(reads), max(reads, default=0)) == (total, largest)
+
+
+def test_two_moves_into_history_in_the_same_second_each_get_their_own_directory(tmp_path, monkeypatch):
+    # 同一秒里两次重评：第二次的历史目录另取一个名字，两份旧结果各自留着。
+    second = time.gmtime(1_800_000_000)
+    monkeypatch.setattr(evaluation.time, "gmtime", lambda: second)
+    results = tmp_path / "evaluations" / "checkpoint-000001-evaluation"
+    moved = []
+    for content in ("first", "second"):
+        (results / "groups").mkdir(parents=True)
+        (results / "groups" / "development-a10-g0000.json").write_text(content)
+        target = evaluation.history_directory(results)
+        move_results(tmp_path, results, target)
+        moved.append(target)
+
+    assert len(set(moved)) == 2 and sorted(moved) == moved
+    assert [(target / "groups" / "development-a10-g0000.json").read_text() for target in moved] == ["first", "second"]
