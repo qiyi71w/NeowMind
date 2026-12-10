@@ -110,6 +110,11 @@ internal sealed class RunSession : IPlayerAtScreens
     private CombatRoom? _wonRoom;
     // 打赢了最终 Boss：游戏判定的通关。
     private bool _victory;
+    // 打赢最终 Boss 之后接着走到游戏宣布通关（只有对拍重走要，见 Play 的 finishRun）。
+    private bool _finishRun;
+    // 打赢最终 Boss 那一刻查不到词表编号的次数（只在 finishRun 时记）。之后的终局事件（TheArchitect 的对白选项）不在词表里：
+    // 训练和评测走不到这一段，帧里记作未知，不算启动时的枚举漏了东西。
+    private int? _unknownLookupsAtVictory;
     private bool _reachedFinalBoss;
     // 玩家已经从当前房间"继续"了，下一步在地图上选点。进出房间时清掉。
     private bool _roomDone;
@@ -163,6 +168,10 @@ internal sealed class RunSession : IPlayerAtScreens
     /// <param name="roomStates">给了就往里面写每个房间结束时的状态摘要（重走时它带着原来那份，逐行核对）。</param>
     /// <param name="arrange">只给核对用（<see cref="ScenarioChecks" />、<see cref="PermutationCheck" />）：开局之后、第一个决策点之前布置局面。serve、replay、lockstep 不给。</param>
     /// <param name="meter">计步的局里给：这一局每个模拟步的额度和完成记录。</param>
+    /// <param name="finishRun">
+    /// 只给对拍重走（lockstep）：打赢最终 Boss 之后不就此结束，照原版接着走那场战斗的终结奖励、最后那个事件，
+    /// 直到游戏宣布通关才以通关结束，实机记录里玩家在这一段的输入也照记录走。之后的每一步照常计步。其余入口不给，打赢最终 Boss 就结束。
+    /// </param>
     public RunResult Play(
         RunHeader header,
         CharacterModel character,
@@ -172,7 +181,8 @@ internal sealed class RunSession : IPlayerAtScreens
         bool lockstep,
         RoomStates? roomStates = null,
         Action<RunSession>? arrange = null,
-        StepMeter? meter = null)
+        StepMeter? meter = null,
+        bool finishRun = false)
     {
         _source = source;
         _meter = meter;
@@ -195,6 +205,8 @@ internal sealed class RunSession : IPlayerAtScreens
         _combatEnded = false;
         _wonRoom = null;
         _victory = false;
+        _finishRun = finishRun;
+        _unknownLookupsAtVictory = null;
         _reachedFinalBoss = false;
         _roomDone = false;
         _restChosen = false;
@@ -255,11 +267,12 @@ internal sealed class RunSession : IPlayerAtScreens
             ScreenStandIns.Current = null;
         }
         _runtime.ThrowIfGameLoggedErrors("收尾");
-        if (_vocabulary.UnknownLookups > 0)
+        int unknownLookups = _unknownLookupsAtVictory ?? _vocabulary.UnknownLookups;
+        if (unknownLookups > 0)
         {
             throw new HostFailure(
                 ExitCode.Unexpected,
-                $"这一局里有 {_vocabulary.UnknownLookups} 次查不到词表编号，第一个是 {_vocabulary.FirstUnknown}：启动时的枚举漏了东西。");
+                $"这一局里有 {unknownLookups} 次查不到词表编号，第一个是 {_vocabulary.FirstUnknown}：启动时的枚举漏了东西。");
         }
 
         Outcome outcome = _outcome!;
@@ -278,12 +291,18 @@ internal sealed class RunSession : IPlayerAtScreens
             {
                 return;
             }
+            if (_finishRun && _victory && _run.CurrentRoom is { IsVictoryRoom: true } && _run.IsGameOver)
+            {
+                // 游戏宣布通关（RunManager.WinRun）时记下这一局的结局，再让全部玩家死去。
+                End(EndReason.Victory);
+                return;
+            }
             if (_me.Creature.IsDead)
             {
                 End(EndReason.Death);
                 return;
             }
-            if (_victory)
+            if (_victory && !_finishRun)
             {
                 // 打赢了最终 Boss。原版之后只剩这场战斗的奖励和最后那个事件（几句对白，然后游戏宣布通关），都不改结局。
                 End(EndReason.Victory);
@@ -476,6 +495,27 @@ internal sealed class RunSession : IPlayerAtScreens
         }
     }
 
+    /// <summary>
+    /// 对拍重走：实机上点了一件金币不够的商品（原版商品格子不看金币就调购买入口）。游戏照样走购买入口，判为金币不够，
+    /// 金币和货架都不变；宿主照样调这个入口，不算一步。游戏真卖了就是宿主的候选动作列错了，这一局停下。
+    /// </summary>
+    internal void PurchaseRefused(MerchantEntry entry)
+    {
+        Task<bool> bought = TryPurchase(entry);
+        RunGame(bought, "点一件金币不够的商品");
+        if (!Stopped && bought.Result)
+        {
+            throw new HostFailure(ExitCode.Unexpected, $"宿主列为金币不够的商品，游戏卖了：{entry.GetType().Name}。");
+        }
+    }
+
+    // 原版商品格子：用本地玩家的那份货架调这件商品的购买入口。删牌那一项有它自己的同名入口（不是覆写），原版删牌格子调的是那一个。
+    private Task<bool> TryPurchase(MerchantEntry entry)
+    {
+        MerchantInventory inventory = ((MerchantRoom)_run.CurrentRoom!).GetLocalInventory();
+        return entry is MerchantCardRemovalEntry removal ? removal.OnTryPurchaseWrapper(inventory) : entry.OnTryPurchaseWrapper(inventory);
+    }
+
     private void Apply(Binding binding)
     {
         RunManager manager = RunManager.Instance;
@@ -522,16 +562,8 @@ internal sealed class RunSession : IPlayerAtScreens
                 break;
             }
             case BindingKind.BuyShopEntry:
-            {
-                // 原版商品格子：用本地玩家的那份货架调这件商品的购买入口。删牌那一项有它自己的同名入口（不是覆写），
-                // 原版删牌格子调的是那一个。
-                MerchantInventory inventory = ((MerchantRoom)_run.CurrentRoom!).GetLocalInventory();
-                Task<bool> bought = binding.ShopEntry is MerchantCardRemovalEntry removal
-                    ? removal.OnTryPurchaseWrapper(inventory)
-                    : binding.ShopEntry!.OnTryPurchaseWrapper(inventory);
-                RunGame(bought, "买东西");
+                RunGame(TryPurchase(binding.ShopEntry!), "买东西");
                 break;
-            }
             case BindingKind.OpenChest:
                 // 原版宝箱房间点箱子：普通奖励（金币等），再给额外奖励（有遗物加了奖励时出一组奖励）。
                 _treasure = TreasureStage.Opened;
@@ -854,7 +886,8 @@ internal sealed class RunSession : IPlayerAtScreens
         _encoder.WatchCombat(_me);
     }
 
-    // 打赢 Boss 是一条公开奖励事实。打赢最终 Boss 就是通关，这一局在这里结束；别的 Boss 之后照原版给奖励，再换幕或者去打第二个 Boss。
+    // 打赢 Boss 是一条公开奖励事实。打赢最终 Boss 就是通关，这一局在这里结束（对拍重走时接着走到游戏宣布通关，见 finishRun）；
+    // 别的 Boss 之后照原版给奖励，再换幕或者去打第二个 Boss。
     private void OnCombatWon(CombatRoom room)
     {
         if (room.RoomType == RoomType.Elite)
@@ -868,7 +901,11 @@ internal sealed class RunSession : IPlayerAtScreens
             if (AtFinalBoss(room))
             {
                 _victory = true;
-                return;
+                _unknownLookupsAtVictory = _finishRun ? _vocabulary.UnknownLookups : null;
+                if (!_finishRun)
+                {
+                    return;
+                }
             }
         }
         _wonRoom = room;

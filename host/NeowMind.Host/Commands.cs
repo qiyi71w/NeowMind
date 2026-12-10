@@ -103,12 +103,13 @@ internal static class Commands
             case "check-scenario":
             {
                 // 核对用：布置好局面，经和 serve 同一个会话打，打印看得到的事实。布置的办法只在这个子命令里。
-                // 给了 --socket 就像 serve 那样连上客户端，每一帧发给它、照它回的动作走。
+                // 给了 --socket 就像 serve 那样连上客户端，每一帧发给它、照它回的动作走。对拍的核对场景把两边的事件写到 --lockstep-out。
                 string scenario = arguments.Required("--scenario");
                 string? traceDir = arguments.Optional("--trace-dir");
                 string? socketPath = arguments.Optional("--socket");
+                string? lockstepDir = arguments.Optional("--lockstep-out");
                 arguments.RequireAllUsed();
-                return ScenarioChecks.Run(gameDir, scenario, traceDir, socketPath);
+                return ScenarioChecks.Run(gameDir, scenario, traceDir, socketPath, lockstepDir);
             }
             case "check-permutation":
             {
@@ -315,93 +316,43 @@ internal static class Commands
         }
 
         LockstepRecord record = LockstepRecord.Load(recordDir, untilSeq);
+        RefuseOverwritingRecord(recordDir, record, captureOut, framesOut);
         GameRuntime runtime = GameRuntime.Start(gameDir, languageOverride: null, record.ProfileFiles);
         Vocabulary vocabulary = Vocabulary.Build(runtime.Pack);
         SelectionProbe.Install();
-        CharacterModel character = ModelDb.AllCharacters.FirstOrDefault(candidate => candidate.Id.ToString() == record.Character)
-            ?? throw new HostFailure(ExitCode.LockstepRecord, $"对拍记录里的角色 {record.Character} 不是一个可选的角色。");
-        RunSession session = new(runtime, vocabulary, Wire.DefaultEntityLimit, Wire.DefaultCandidateLimit);
-
-        using CaptureLog? log = captureOut == null ? null : new CaptureLog(captureOut);
-        LockstepInputs inputs = new(record) { ApplyQueued = session.ApplyQueued, SelectRefusedReward = session.SelectRefusedReward };
-        LockstepHooks hooks = LockstepHooks.Install(log, inputs.OnAnchor);
-        inputs.Hooks = hooks;
-        hooks.Note("host_lockstep", w =>
-        {
-            w.WritePropertyName("game");
-            w.WriteStartObject();
-            w.WriteString("version", GameIdentity.Version);
-            w.WriteString("steam_build_id", GameIdentity.SteamBuildId);
-            w.WriteString("main_assembly_sha256", GameIdentity.MainAssemblySha256);
-            w.WriteEndObject();
-            w.WritePropertyName("profile_sha256");
-            w.WriteStartObject();
-            foreach ((string path, string sha) in record.ProfileSha256)
-            {
-                w.WriteString(path, sha);
-            }
-            w.WriteEndObject();
-            w.WriteString("language", runtime.Language);
-            w.WriteString("seed", record.Seed);
-            w.WriteNumber("ascension", record.Ascension);
-            w.WriteString("character", record.Character);
-            w.WriteNumber("until_seq", untilSeq);
-        });
-
-        string manifestSha = FixedProfile.Sha256(FixedProfile.BuildManifest(runtime.ProfileFiles));
-        RunHeader header = Header(vocabulary, Wire.DefaultEntityLimit, Wire.DefaultCandidateLimit, record.Seed, record.Ascension, character, int.MaxValue) with
-        {
-            ProfileName = manifestSha == FixedProfile.ManifestSha256 ? FixedProfile.Name : "lockstep-record-profile",
-            ProfileProgressSha256 = FixedProfile.Sha256(runtime.ProfileFiles[FixedProfile.ProgressPath]),
-            ProfileManifestSha256 = manifestSha,
-        };
-        string reason;
-        string? message = null;
-        int steps = 0;
-        try
-        {
-            RunResult result = session.Play(header, character, runId: 0, inputs, expectedRecord: null, lockstep: false);
-            reason = RunRecord.EndReasonName(result.Outcome.EndReason);
-            steps = result.Outcome.Steps;
-        }
-        catch (HostFailure failure) when (inputs.Exhausted)
-        {
-            reason = "record_end";
-            message = failure.Message;
-        }
-        catch (HostFailure failure)
-        {
-            reason = "failure";
-            message = failure.Message;
-            FinishLockstep(hooks, inputs, framesOut, reason, message, steps);
-            throw;
-        }
-        FinishLockstep(hooks, inputs, framesOut, reason, message, steps);
-        Console.WriteLine($"lockstep_end reason={reason} next_record_seq={inputs.Next?.Seq.ToString(CultureInfo.InvariantCulture) ?? "-"}");
+        LockstepEnd end = LockstepReplay.Run(runtime, vocabulary, record, untilSeq, captureOut, framesOut);
+        Console.WriteLine($"lockstep_end reason={end.Reason} next_record_seq={end.NextSeq}");
         return 0;
     }
 
-    private static void FinishLockstep(LockstepHooks hooks, LockstepInputs inputs, string? framesOut, string reason, string? message, int steps)
+    // 输出与读过的记录（事件流、档案副本的各个文件）是同一个文件，或者两个输出是同一个文件时，在写任何东西之前拒绝：
+    // 写出去会盖掉要比的记录，或者后写的盖掉先写的。同一个文件按设备号加 inode 认，别名（符号链接、硬链接）也算。
+    private static void RefuseOverwritingRecord(string recordDir, LockstepRecord record, string? captureOut, string? framesOut)
     {
-        hooks.Note("host_end", w =>
+        (string Path, FileIdentity Id)[] inputs = record.Files.Select(static path => (path, FileIdentity.Of(path))).ToArray();
+        var outputs = new List<(string Flag, FileIdentity Id)>();
+        foreach ((string flag, string? output) in (ReadOnlySpan<(string, string?)>)[("--capture-out", captureOut), ("--frames-out", framesOut)])
         {
-            w.WriteString("reason", reason);
-            w.WriteString("message", message);
-            w.WriteNumber("steps", steps);
-            if (inputs.Next is { } next)
+            if (output == null)
             {
-                w.WriteNumber("next_record_seq", next.Seq);
-                w.WriteString("next_record_kind", next.EventKind);
+                continue;
             }
-            else
+            FileIdentity id = FileIdentity.Of(output);
+            foreach ((string input, FileIdentity inputId) in inputs)
             {
-                w.WriteNull("next_record_seq");
-                w.WriteNull("next_record_kind");
+                if (inputId == id)
+                {
+                    throw new HostFailure(ExitCode.Usage, $"{flag} 和记录里的 {Path.GetRelativePath(recordDir, input)} 是同一个文件：写出去会盖掉要比的记录。");
+                }
             }
-        });
-        if (framesOut != null)
-        {
-            File.WriteAllText(framesOut, inputs.Frames);
+            foreach ((string other, FileIdentity otherId) in outputs)
+            {
+                if (otherId == id)
+                {
+                    throw new HostFailure(ExitCode.Usage, $"{flag} 和 {other} 是同一个文件：后写的会盖掉先写的。");
+                }
+            }
+            outputs.Add((flag, id));
         }
     }
 

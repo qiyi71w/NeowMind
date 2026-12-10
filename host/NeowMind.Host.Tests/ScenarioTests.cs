@@ -45,6 +45,25 @@ public class ScenarioTests
         Assert.True(Int(facts["last_step_seen"]) > Int(first["step"]));
     }
 
+    [Fact]
+    public void 对拍重走的打法打赢最终Boss之后接着走终结奖励和最后那个事件_到游戏宣布通关才以通关结束()
+    {
+        JsonObject facts = Check("whole-run-ending");
+
+        Assert.Equal("victory", facts["end_reason"]!.GetValue<string>());
+        Assert.Equal(2, Int(facts["act_index"]));
+        Assert.True(Bool(facts["reached_final_boss"]));
+        // 最终 Boss 的事实不在结局里，在打赢之后的下一帧里报出；之后是那场战斗的终结奖励，再是最后那个事件的对白，最后一步是它的"继续"。
+        Assert.True(Int(facts["final_boss_fact_step"]) >= 0);
+        Assert.Equal(0, Int(facts["outcome_boss_facts"]));
+        Assert.Equal(["Rewards", "EventOption"], Strings(facts["occasions_after_final_boss"]));
+        Assert.Equal("option PROCEED", facts["last_frame_chosen"]!.GetValue<string>());
+        // 游戏宣布通关时这一局在最后那个房间里，宣布之后游戏让玩家死去：结局仍是通关。
+        Assert.True(Bool(facts["ended_in_victory_room"]));
+        Assert.True(Bool(facts["player_dead"]));
+        Assert.Equal(Int(facts["last_step_seen"]) + 1, Int(facts["steps"]));
+    }
+
     private static void AssertWholeRun(JsonObject facts, int bossesInLastAct)
     {
         Assert.Equal("victory", facts["end_reason"]!.GetValue<string>());
