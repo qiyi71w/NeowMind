@@ -194,6 +194,20 @@ public class PartialRecordTests(CrashedServe crashed) : IClassFixture<CrashedSer
             Assert.Contains("--crash-record 不能是空路径", run.Error, StringComparison.Ordinal);
         }
     }
+
+    [Fact]
+    public void 照半截记录重走_走向文件打不开时_照实际的错退出并打出记录里的那一个_不说成到了故障点()
+    {
+        using TemporaryDirectory work = new();
+
+        // 走向文件的目标是一个目录。
+        HostRun replay = HostRun.Execute(["replay", "--record", crashed.Record, "--trace-out", work.Path]);
+
+        Assert.Equal(1, replay.ExitCode);
+        Assert.Contains($"failure_differs before_start recorded_exit_code=1 recorded_message={crashed.Fault.Message}", replay.Output, StringComparison.Ordinal);
+        Assert.DoesNotContain("failure_reproduced", replay.Output, StringComparison.Ordinal);
+        Assert.Contains($"写不了 {work.Path}", replay.Error, StringComparison.Ordinal);
+    }
 }
 
 /// <summary>一次 serve：先正常打完一局，再打一局在写第一行走向时出错停下，留下半截对局记录。几条测试共用。</summary>

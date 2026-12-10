@@ -326,7 +326,18 @@ internal static class Commands
             ?? throw new HostFailure(ExitCode.ReplayMismatch, $"对局记录里的角色 {recorded.Character} 不是一个可选的角色。");
         RunSession session = new(runtime, vocabulary, CardLevels.Build(), recorded.EntityLimit, recorded.CandidateLimit);
         RunHeader header = Header(vocabulary, recorded.EntityLimit, recorded.CandidateLimit, recorded.Seed, recorded.Ascension, character, recorded.StepLimit);
-        using StreamWriter? trace = traceOut == null ? null : OpenTrace(traceOut);
+        StreamWriter? opened;
+        try
+        {
+            opened = traceOut == null ? null : OpenTrace(traceOut);
+        }
+        catch (HostFailure) when (recorded.Failure is { } expected)
+        {
+            // 半截记录：重走还没开始就停下了，不是走到了记录里的故障点。照实际的错误退出，同时打出记录里的那一个。
+            Console.WriteLine($"failure_differs before_start {expected}");
+            throw;
+        }
+        using StreamWriter? trace = opened;
         session.Trace = trace;
         if (recorded.Failure != null)
         {
