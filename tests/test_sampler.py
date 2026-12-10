@@ -616,11 +616,35 @@ def recorded(sampler: Sampler) -> tuple[list, list]:
 
 
 def microseconds(values: list[float]) -> str:
-    return f"n={len(values)} 中位 {statistics.median(values) * 1e6:.0f} µs，最小 {min(values) * 1e6:.0f}，最大 {max(values) * 1e6:.0f}" if values else "无"
+    if not values:
+        return "n=0"
+    return f"n={len(values)} 中位 {statistics.median(values) * 1e6:.0f} µs，最小 {min(values) * 1e6:.0f}，最大 {max(values) * 1e6:.0f}"
 
 
 SAMPLES = 30  # 每档至少这么多个落在区间内的样本
 GAP = (300e-6, 450e-6)  # 次帧在首帧被读到之后这么久发出
+
+
+class Pacing:
+    """测量循环里发次帧之前睡多久：按上一次的实测间隔往区间中间调，一次 10 µs，不小于 0。"""
+
+    def __init__(self, interval: tuple[float, float]) -> None:
+        self.middle = sum(interval) / 2
+        self.pause = self.middle - 50e-6
+
+    def observe(self, gap: float) -> None:
+        self.pause = max(0.0, self.pause + (10e-6 if gap < self.middle else -10e-6))
+
+
+def test_the_measurement_pacing_recovers_from_a_run_of_oversleeps():
+    pacing = Pacing(GAP)
+    for _ in range(33):
+        pacing.observe(GAP[1] * 3)
+        assert pacing.pause >= 0
+        time.sleep(pacing.pause)
+    for _ in range(5):
+        pacing.observe(GAP[0] / 2)
+    assert pacing.pause == pytest.approx(50e-6)
 
 
 @pytest.mark.parametrize(("gather_wait", "joins"), [(200e-6, False), (500e-6, True)])
@@ -630,45 +654,50 @@ def test_a_second_frame_joins_the_forward_of_the_first_only_within_the_gather_wa
     arrivals, forwards = recorded(table.sampler)
     first, second, _idle = table.open(3)
 
-    # 只有一台发帧：前向开始比攒批截止晚多少。
+    # 只有一台发帧：前向开始比"读到这一帧 + 攒批等待"晚多少。按读到的时刻算，不按采样端自己定的截止，截止定错了也量得出。
     lateness = []
     for _ in range(SAMPLES * 2):
-        done = len(forwards)
+        read, done = len(arrivals), len(forwards)
         first.decide()
-        began, deadline, slots = forwards[done]
+        began, _, slots = forwards[done]
         assert slots == (first.slot,)
-        lateness.append(began - deadline)
+        lateness.append(began - arrivals[read][0] - gather_wait)
 
     # 两台先后发帧。间隔取"采样端读到首帧"到"测试发出次帧"：采样端正在前向时要等前向完才读次帧，读到的时刻不代表它何时到的。
-    # sleep 让出 GIL，采样端线程照常醒；睡多久按上一次的实测间隔往区间中间调。
+    # 次帧先构好，发送前后各取一次时刻；两个时刻都落在区间里的样本才计。sleep 让出 GIL，采样端线程照常醒。
     gaps, joined = [], []
-    pause = sum(GAP) / 2 - 50e-6
+    pacing = Pacing(GAP)
     for _ in range(SAMPLES * 20):
         if len(gaps) >= SAMPLES:
             break
         read, done = len(arrivals), len(forwards)
+        payload = fake_host.frame(second.step, 0, second.ascension, True, [])
         first.ask()
-        time.sleep(pause)
-        sent = time.monotonic()
-        second.ask()
+        time.sleep(pacing.pause)
+        before = time.monotonic()
+        second.channel.send(fake_host.STEP, payload)
+        after = time.monotonic()
         first.answered()
         second.answered()
-        gap = sent - next(when for when, slot in arrivals[read:] if slot == first.slot)
-        pause += 10e-6 if gap < sum(GAP) / 2 else -10e-6
-        if GAP[0] <= gap <= GAP[1]:
-            gaps.append(gap)
+        received = next(when for when, slot in arrivals[read:] if slot == first.slot)
+        pacing.observe(before - received)
+        if GAP[0] <= before - received and after - received <= GAP[1]:
+            gaps.append(before - received)
             joined.append(any(set(slots) == {first.slot, second.slot} for _, _, slots in forwards[done:]))
 
     report = (
-        f"攒批等待 {gather_wait * 1e6:.0f} µs；只有一台发帧时前向比截止晚：{microseconds(lateness)}；"
-        f"间隔落在 {GAP[0] * 1e6:.0f}–{GAP[1] * 1e6:.0f} µs 的（{microseconds(gaps)}）里并进首帧那一波的 {sum(joined)} 次"
+        f"攒批等待 {gather_wait * 1e6:.0f} µs；只有一台发帧时前向比读到它加攒批等待晚：{microseconds(lateness)}；"
+        f"间隔落在 {GAP[0] * 1e6:.0f}–{GAP[1] * 1e6:.0f} µs 的有效样本（{microseconds(gaps)}）里并进首帧那一波的 {sum(joined)} 次"
     )
     print(report)
     assert len(gaps) >= SAMPLES, report
+    # 两档都不在攒批等待过完之前前向（没等够）、也不拖到之后很久（被拉长到毫秒）。读到的时刻记在采样端醒来之后，比截止的起点
+    # 晚几微秒，所以下限留四分之一个攒批等待的余量；不等的采样端会早整整一个攒批等待。
+    assert min(lateness) > -gather_wait / 4 and statistics.median(lateness) < 250e-6, report
     if joins:
         assert sum(joined) * 5 >= len(joined) * 4, report
     else:
-        assert sum(joined) * 5 <= len(joined) and statistics.median(lateness) < 250e-6, report
+        assert sum(joined) * 5 <= len(joined), report
 
 
 def test_a_forward_starts_as_soon_as_every_host_has_a_request(bench):
