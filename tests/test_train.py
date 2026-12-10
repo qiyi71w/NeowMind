@@ -452,6 +452,13 @@ def test_a_trial_forked_from_a_checkpoint_gets_a_new_stream_and_its_own_director
     # 分出的运行不能在下一段变成正式训练：正式训练的每一遍都从零起。
     done = run(fake_host, out, 4_000, "--run-kind", "exploration", stream="fork-stream")
     assert done.returncode == 1 and "分出" in done.stderr and not (out / "segment-0002").exists()
+    # 换一台运行时接着训（Colab 控制端放回训练目录再起同一条命令）：原样带着 --fork-from 拒绝，不起新训练段；不带才从
+    # 自己的检查点接着训。
+    again = run(fake_host, out, 4_000, "--fork-from", str(source), stream="fork-stream")
+    assert again.returncode == 1 and "--fork-from" in again.stderr and not (out / "segment-0002").exists()
+    plain = run(fake_host, out, 4_000, stream="fork-stream")
+    assert plain.returncode == 0, plain.stderr
+    assert record(out, 2)["simulation_steps"] == 4_000 and not record(out, 2)["started_from"]["fork"]
 
 
 @pytest.mark.parametrize(

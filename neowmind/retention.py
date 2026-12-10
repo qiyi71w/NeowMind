@@ -850,7 +850,8 @@ def _plan(out: Path, destination: Path, state: dict) -> tuple[list[str], list[tu
 
 def _pack(out: Path, relative: str, members: list[Path], size: int, listing: str, destination: Path, state: dict) -> None:
     """把训练目录里的一个目录打成一个 zstd 压缩的 tar，写到另一块盘上，读回来核对。目录里又多了东西、或者包不在了时
-    另打一个带序号的。"""
+    另打一个带序号的。评测结果下的目录另记每个包里的文件名（members）：Colab 控制端换会话时按它逐组核对评完的组的
+    每局文件都进了存档。"""
     packed = state["packed"].get(relative)
     tars = packed["tars"] if packed else []
     name = f"{relative}.tar.zst" if not tars else f"{relative}.{len(tars) + 1}.tar.zst"
@@ -868,7 +869,10 @@ def _pack(out: Path, relative: str, members: list[Path], size: int, listing: str
     os.replace(partial, target)
     if _sha256(target) != writer.digest.hexdigest():
         raise RetentionError(f"打到 {target} 的包读回来和写下的不一样")
-    state["packed"][relative] = {"files": len(members), "bytes": size, "listing": listing, "tar": name, "tars": [*tars, name]}
+    entry = {"files": len(members), "bytes": size, "listing": listing, "tar": name, "tars": [*tars, name]}
+    if PurePosixPath(relative).parts[0] == EVALUATIONS:
+        entry["members"] = {**(packed or {}).get("members", {}), name: [path.relative_to(source).as_posix() for path in members]}
+    state["packed"][relative] = entry
 
 
 def _claim(destination: Path, first: dict) -> None:

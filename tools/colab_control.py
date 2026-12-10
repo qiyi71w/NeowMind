@@ -49,6 +49,14 @@ PULL_OPTIONS = ("--no-links", "--no-D")
 HOST_BUILDS = "host-builds"
 # 连续丢掉这么多个会话、拉到的最新检查点一直没往前走时停下等作者。
 LOSS_LIMIT = 3
+# 评测结果的布局和评测端写每局文件的规则，照 neowmind/evaluation.py、neowmind/evaluator.py（控制端只用标准库，不引用
+# neowmind）：<训练目录>/evaluations/<评测检查点>/groups/<组>.json 是一组的结果，同一目录下的 summary.json 是这个评测点
+# 的汇总；宿主崩溃的局计为输。
+EVALUATION_GROUPS = "evaluations/*/groups/*.json"
+EVALUATION_SUMMARY = "summary.json"
+END_HOST_CRASH = "host_crash"
+# 信号检查和预查正常收场时训练段记录的结果，照 neowmind/sampler.py 的 RESULT_PROBE。
+RESULT_PROBE = "probe_finished"
 
 # 运行时上：装 rsync，建根目录。
 TOOLS_SCRIPT = r"""
@@ -209,10 +217,46 @@ def newest_checkpoint(directory: Path) -> str | None:
     return found[-1][2] if found else None
 
 
+def without_fork_source(arguments: tuple[str, ...] | list[str]) -> list[str]:
+    """训练命令的参数去掉 --fork-from <来源> 和 --fork-from=<来源>。"""
+    kept: list[str] = []
+    skip = False
+    for argument in arguments:
+        if skip:
+            skip = False
+        elif argument == "--fork-from":
+            skip = True
+        elif not argument.startswith("--fork-from="):
+            kept.append(argument)
+    return kept
+
+
+def rolled_away(relative: str, floor: int | None) -> bool:
+    """按控制端的轮换规则 Drive 上已经删了的文件：比训练目录里还有的续训检查点（最旧的序号是 floor）都旧的续训检查点。
+    训练目录里一份续训检查点都没有（floor 是 None）时不删。"""
+    folder, _, name = relative.partition("/")
+    found = checkpoints([name]) if folder == "checkpoints" and floor is not None else []
+    return bool(found) and found[0][1] == "resume" and found[0][0] < floor
+
+
+def run_files(result: dict) -> list[str]:
+    """一组评完时评测端写下的每局文件，相对评测结果的目录。照 neowmind/evaluator.py：宿主打完一局写对局记录和状态摘要，
+    宿主崩溃（计为输）的局不写；评测端在这局有网络决策时写决策细节，没有时不写。"""
+    files = []
+    for run in result["runs"]:
+        name = f"run-{run['run_id']:016x}"
+        if run["end_reason"] != END_HOST_CRASH:
+            files += [f"records/{name}.record", f"states/{name}.states"]
+        if run["client_decisions"]:
+            files.append(f"decisions/{name}.decisions")
+    return files
+
+
 def newest_record(out: Path) -> dict | None:
-    """训练命令最后收场的那一份记录：训练段的记录和评测模式每次启动的记录里，收场时刻最晚的那一份。"""
+    """训练命令最后收场的那一份记录：训练段的记录和评测模式每次启动的记录（含开评之前的复评）里，收场时刻最晚的那一份。"""
     paths = [path for path in out.glob("segment-*/segment.json") if SEGMENT_NAME.fullmatch(path.parent.name)]
     paths += out.glob("evaluations/*/session-*.json")
+    paths += out.glob("evaluations/*/rechecks/recheck-*/session-*.json")
     newest = None
     for path in paths:
         try:
@@ -254,6 +298,8 @@ def judge_exit(code: int, record: dict | None, requested: str | None, reached: i
         if requested:
             return "continue", f"{where} 按要求停下"
         return "continue", f"{where} 没人要它停却停下了（运行时可能在收回），换一台接着训"
+    if result == RESULT_PROBE:
+        return "complete", f"{where} 以 {result} 收场，信号检查或预查走完了"
     if reached < target:
         if requested:
             return "continue", f"{where} 以 {result} 收场时按要求停下，检查点走到 {reached}，目标 {target}，换一台接着训"
@@ -671,6 +717,18 @@ class Drive:
         done = self._run("lsf", "--files-only", f"{self.target}/{relative}", timeout=600)
         return done.stdout.split() if done.returncode == 0 else []
 
+    def sizes(self) -> dict[str, int]:
+        """目标下每个文件（相对路径）的大小；目录还没有时是空的。查不了抛 RemoteError。"""
+        done = self._run("lsjson", "--recursive", "--files-only", self.target, timeout=3600)
+        if done.returncode == 3:  # rclone：目录不存在
+            return {}
+        if done.returncode != 0:
+            raise RemoteError(f"rclone lsjson 失败（{done.returncode}）：{done.stderr.strip()[-300:]}")
+        try:
+            return {item["Path"]: int(item["Size"]) for item in json.loads(done.stdout)}
+        except (ValueError, KeyError, TypeError) as error:
+            raise RemoteError(f"rclone lsjson 的输出读不了：{error}") from error
+
     def delete(self, relative: str) -> None:
         done = self._run("deletefile", f"{self.target}/{relative}", timeout=600)
         if done.returncode != 0:
@@ -754,8 +812,13 @@ class Controller:
             self.notifier.halt(message)
             return 0
         if state["completed"]:
-            log(f"这一遍已经走完：{state['completed']['detail']}")
-            return 0
+            finished = self._completed_target(state["completed"])
+            if self.config.target_steps <= finished:
+                log(f"这一遍已经走完：{state['completed']['detail']}")
+                return 0
+            log(f"目标从 {finished} 调高到 {self.config.target_steps}：清掉走完的标记，从镜像接着训，Drive 上的存档接着往后加")
+            state["completed"] = None
+            self.state.save()
         self.config.mirror.mkdir(parents=True, exist_ok=True)
         self.config.stage.mkdir(parents=True, exist_ok=True)
         # 要抢卡时先查 Drive：那里是别的一遍时一台都不抢。有会话要认回时先认回，Drive 卡着也不耽误重连，交给传 Drive 的线程去查。
@@ -776,12 +839,29 @@ class Controller:
             self.upload_now.set()
             uploader.join()
 
+    def _completed_target(self, completed: dict) -> int:
+        """走完时的目标。旧的完成记录不记目标：按镜像里检查点已经走到的步数算；一份检查点都没有（信号检查、预查走完了，
+        不写检查点）时当作目标没变。"""
+        if completed.get("target_steps") is not None:
+            return completed["target_steps"]
+        return reached_steps(self.config.mirror) or self.config.target_steps
+
     def _drive_owned(self) -> bool:
-        """这一遍能不能往 Drive 上的 runs/<流名>/ 写。那里只放这一遍：还没认定过那里是这一遍的时候，那里要么没有东西，
-        要么第一个训练段的开始时刻和这一遍的对得上，不然记下冲突（drive_conflict），不写，同一个流名在别处起过的另一遍
-        不会被覆盖。查过之后这个进程里不再查；开始往那里传之后记在 drive-owned 里，第一次上传传到一半失败、重启之后也照样
-        认得。查不了（出错、超时、一时读不了记录）时这一次不写，下次再查；拉取和管运行时照常。"""
-        if self.drive_owner_checked or self.drive_owned_flag.exists() or self._transfers()["uploaded"]:
+        """这一遍能不能往 Drive 上的 runs/<流名>/ 写：写 Drive、删 Drive 的每条路都先过这一关。
+
+        那里只放这一遍。归属标记（drive-owned）和上传账本（transfers.json）记着认定过、传过的是哪个目标：归属标记记的是
+        配置里的目标，账本记的也是它（或者账本还没传过东西）时直接认，不查 Drive。别的情形（没记过、记的是别的目标、旧格式
+        不记目标）都重做首段核对：那里要么没有东西，要么第一个训练段的开始时刻和这一遍的对得上，不然记下冲突
+        （drive_conflict），不写不删，同一个流名在别处起过的另一遍不会被覆盖。首段核对过了，再看上传账本记的已传文件
+        算不算在这个目标上（见 _adopt_ledger）。查过之后这个进程里不再查。查不了（出错、超时、一时读不了记录）时这一次
+        不写，下次再查；拉取和管运行时照常。"""
+        if self.drive_owner_checked:
+            return True
+        target = self.config.drive_run
+        with self.transfers_lock:
+            transfers = self._transfers()
+        if self._owned_target() == target and (transfers.get("drive") == target or not transfers["uploaded"]):
+            self.drive_owner_checked = True
             return True
         try:
             found = self.drive.entries()
@@ -795,12 +875,106 @@ class Controller:
         except (ValueError, KeyError, TypeError):
             same = False
         if found and not same:
-            if self.drive_conflict is None:
-                self.drive_conflict = f"Drive 上 {self.config.drive_run} 已经有东西（{'、'.join(found[:3])}），不是这一遍的：一个流名只给一遍用，换个流名，或者把那里的东西挪走再 resume"
-                self.notifier.alert(self.drive_conflict)
+            self._conflict(f"Drive 上 {target} 已经有东西（{'、'.join(found[:3])}），不是这一遍的：一个流名只给一遍用，换个流名，或者把那里的东西挪走再 resume")
+            return False
+        try:
+            problem = self._adopt_ledger()
+        except RemoteError as error:
+            self._report_drive_error(error)
+            return False
+        if problem:
+            self._conflict(problem)
             return False
         self.drive_owner_checked = True
         return True
+
+    def _conflict(self, message: str) -> None:
+        """Drive 上的目录不能写：记下说明，通知一次；管这一遍的循环看到它就停下等作者。"""
+        if self.drive_conflict is None:
+            self.drive_conflict = message
+            self.notifier.alert(message)
+
+    def _adopt_ledger(self) -> str | None:
+        """首段核对过了之后，上传账本记的已传文件算不算已经在当前目标上。算得上（账本记的就是这个目标，或者还没传过
+        东西）时把账本绑定到这个目标；有算不上又补不了的，返回停下的原因，不写不删，账本不动。查不了 Drive 抛 RemoteError。
+
+        - 旧格式（账本不记目标）：账本记为已传、按轮换规则此刻仍应在 Drive 上的文件，逐个核对在这个目标上、大小一样，
+          都在才补写目标；已经按规则轮换删掉的续训检查点不核对。
+        - 账本记的是别的目标（配置里的 drive 换了）：在那里传过的不算在这里。服务器上还在的（宿主构建的包）改记为待传，
+          传到这里；已经从服务器上删了的补不到这里，停下。"""
+        target = self.config.drive_run
+        with self.transfers_lock:
+            transfers = self._transfers()
+        bound, uploaded, pulled = transfers.get("drive"), transfers["uploaded"], transfers["pulled"]
+        if bound == target or not uploaded:
+            self._bind_ledger()
+            return None
+        floor = self._resume_floor()
+        expected = {relative: signature for relative, signature in uploaded.items() if not rolled_away(relative, floor)}
+        if bound is None:
+            sizes = self.drive.sizes()
+            missing = sorted(relative for relative, signature in expected.items() if sizes.get(relative) != int(signature.split()[0]))
+            if missing:
+                return (
+                    f"上传账本是旧格式（不记 Drive 目标），记着已传、此刻应在 Drive 上的 {len(missing)} 个文件不在 {target} 上"
+                    f"（{'、'.join(missing[:3])}）：drive 换过的话改回原来的目标再 resume，不然换个流名"
+                )
+            self._bind_ledger()
+            self._mark_owned()
+            log(f"旧格式的上传账本核对过了：此刻应在 Drive 上的 {len(expected)} 个文件都在 {target} 上，补写了目标")
+            return None
+
+        def on_server(relative: str) -> bool:
+            return self._landed(relative, expected[relative]) or (relative in pulled and self._landed(relative, pulled[relative]))
+
+        gone = sorted(relative for relative in expected if not on_server(relative))
+        if gone:
+            return (
+                f"drive 从 {bound} 换成了 {target}：传到 {bound} 的 {len(gone)} 个文件服务器上已经删了，补不到新目标"
+                f"（{'、'.join(gone[:3])}）：改回原来的目标再 resume，或者换个流名"
+            )
+        with self.transfers_lock:
+            transfers = self._transfers()
+            for relative, signature in expected.items():
+                transfers["pulled"].setdefault(relative, signature)
+            transfers["uploaded"] = {}
+            transfers["drive"] = target
+            self._save_transfers(transfers)
+        log(f"drive 从 {bound} 换成了 {target}：服务器上还在的 {len(expected)} 个文件重新传到新目标")
+        return None
+
+    def _owned_target(self) -> str | None:
+        """归属标记里记的目标；没有这个文件，或者是旧格式（空文件，不记目标）时是 None。"""
+        try:
+            return json.loads(self.drive_owned_flag.read_text(encoding="utf-8")).get("drive")
+        except (OSError, ValueError, AttributeError):
+            return None
+
+    def _mark_owned(self) -> None:
+        """归属标记记下这一遍往哪个目标传。只在目标绑定判定（_drive_owned）过了之后调。"""
+        target = self.config.drive_run
+        if self._owned_target() != target:
+            partial = self.drive_owned_flag.with_name(self.drive_owned_flag.name + ".tmp")
+            partial.write_text(json.dumps({"drive": target, "at": time.time()}, ensure_ascii=False), encoding="utf-8")
+            os.replace(partial, self.drive_owned_flag)
+
+    def _bind_ledger(self) -> None:
+        """上传账本记下它记的已传是传到当前目标的。只在目标绑定判定（_drive_owned）过了之后调。"""
+        with self.transfers_lock:
+            transfers = self._transfers()
+            if transfers.get("drive") != self.config.drive_run:
+                transfers["drive"] = self.config.drive_run
+                self._save_transfers(transfers)
+
+    def _uploaded_here(self, transfers: dict) -> dict:
+        """上传账本里传到当前目标的文件：账本记的是别的目标，或者是旧格式（不记目标）时一个都不算。"""
+        return transfers["uploaded"] if transfers.get("drive") == self.config.drive_run else {}
+
+    def _resume_floor(self) -> int | None:
+        """训练目录的镜像里最旧的那份续训检查点的序号；一份都没有时是 None。"""
+        directory = self.config.mirror / "checkpoints"
+        kept = [sequence for sequence, kind, _ in checkpoints(os.listdir(directory)) if kind == "resume"] if directory.is_dir() else []
+        return min(kept, default=None)
 
     def _report_drive_error(self, error: Exception) -> None:
         """Drive 出错只在这一阵第一次出错时通知；传成功一次之后重新计。"""
@@ -861,11 +1035,11 @@ class Controller:
             return self._halt(f"会话 {session['name']} 没停掉，还在计费：去 Colab 停掉它再 resume")
         self._record_end(session, outcome, detail)
         if outcome == "complete":
-            while not self.upload():
-                if self.drive_conflict:
-                    return self._halt(self.drive_conflict, upload=False)
-                time.sleep(self.config.sync_minutes * 60)
-            self.state.data["completed"] = {"at": time.time(), "detail": detail}
+            problem = self._finish_upload()
+            if problem:
+                return self._halt(problem, upload=False)
+            # 记下走完时的目标：同一个流名之后调高目标时从镜像接着训（见 _run_locked）。
+            self.state.data["completed"] = {"at": time.time(), "detail": detail, "target_steps": self.config.target_steps}
             self.state.save()
             self.notifier.halt(f"这一遍走完了：{detail}")
             return 0
@@ -884,6 +1058,55 @@ class Controller:
             self.state.data["losses"] = {"count": 0, "checkpoint": None}
             self.state.save()
         return None
+
+    def _finish_upload(self) -> str | None:
+        """走完时：拉来的都传到 Drive，再核对 Drive 上的最终索引（archive.json）和镜像里的一样；不一样就从镜像补传一次
+        （照样先过目标绑定判定）再核对。返回停下的原因：Drive 上的目录不能写，或者补传之后最终索引还是不齐。"""
+        repaired = False
+        while True:
+            while not self.upload():
+                if self.drive_conflict:
+                    return self.drive_conflict
+                time.sleep(self.config.sync_minutes * 60)
+            try:
+                complete = self._final_index_on_drive()
+            except RemoteError as error:
+                self._report_drive_error(error)
+                time.sleep(self.config.sync_minutes * 60)
+                continue
+            if complete:
+                return None
+            if repaired:
+                return (
+                    f"存档不完整：Drive 上 {self.config.drive_run}/archive.json（最终索引）和服务器上镜像里的不一样，从镜像补传了"
+                    f"一次还是不齐；把 {self.config.mirror / 'archive.json'} 传上去核对过再 resume"
+                )
+            log("Drive 上的最终索引 archive.json 和镜像里的不一样，从镜像补传一次")
+            self._stage_final_index()
+            repaired = True
+
+    def _final_index_on_drive(self) -> bool:
+        """Drive 上的 archive.json 和镜像里的那份内容一样。镜像里没有（训练程序没归档过）时没什么要核对的。读不了 Drive
+        抛 RemoteError。"""
+        try:
+            ours = (self.config.mirror / "archive.json").read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return True
+        theirs = self.drive.read("archive.json")
+        try:
+            return theirs is not None and json.loads(theirs) == json.loads(ours)
+        except ValueError:
+            return False
+
+    def _stage_final_index(self) -> None:
+        """镜像里的 archive.json 放进待传的存档：下一次上传把它传到 Drive。"""
+        staged = self.config.stage / "archive.json"
+        shutil.copy2(self.config.mirror / "archive.json", staged)
+        status = staged.stat()
+        with self.transfers_lock:
+            transfers = self._transfers()
+            transfers["pulled"]["archive.json"] = f"{status.st_size} {status.st_mtime_ns}"
+            self._save_transfers(transfers)
 
     def _halt(self, reason: str, *, upload: bool = True) -> int:
         if upload:
@@ -1227,10 +1450,12 @@ class Controller:
         self.state.save()
 
     def restore(self, connection: Connection) -> None:
-        """把服务器上的训练目录镜像放回运行时，同一条训练命令就从最新的一份检查点接着训。上一台在拉存档之前没了时，镜像
-        那次删掉、改掉的旧文件先放回去，再放镜像（同名的以镜像为准）：留存会把它们重新归档。宿主构建的包放回运行时的
-        存档目录：训练目录里一直留着宿主构建，包在存档里时归档不会重打一份。"""
+        """把服务器上的训练目录镜像放回运行时，同一条训练命令就从最新的一份检查点接着训。放回之前先逐组核对评测结果（见
+        _drop_groups_without_records）。上一台在拉存档之前没了时，镜像那次删掉、改掉的旧文件先放回去，再放镜像（同名的
+        以镜像为准）：留存会把它们重新归档。宿主构建的包放回运行时的存档目录：训练目录里一直留着宿主构建，包在存档里时
+        归档不会重打一份。"""
         config = self.config
+        self._drop_groups_without_records()
         connection.run(f"mkdir -p {shlex.quote(config.remote_out)} {shlex.quote(config.remote_archive)}")
         if config.dropped.is_dir() and any(config.dropped.iterdir()):
             connection.rsync(f"{config.dropped}/", connection.remote(f"{config.remote_out}/"))
@@ -1240,14 +1465,73 @@ class Controller:
         if builds.is_dir():
             connection.rsync(f"{builds}", connection.remote(f"{config.remote_archive}/"))
 
+    def _drop_groups_without_records(self) -> None:
+        """逐组核对镜像（和 dropped/）里的评测结果：一组评完时评测端写下的每局文件（见 run_files），都要能按训练目录的
+        归档索引（archive.json 的 packed 里每个包记的文件名）在已经拉到服务器或传到 Drive 的包里找到。找不到的组（会话在
+        归档之前没了，那些文件只在运行时上）删掉组的结果，下一会话按欠着的组重评；同一个评测点的汇总一起作废。镜像和
+        dropped/ 里的都删，放回时不会带回去。"""
+        config = self.config
+        bases = (config.mirror, config.dropped)
+        groups = sorted({path.relative_to(base).as_posix() for base in bases for path in base.glob(EVALUATION_GROUPS)})
+        if not groups:
+            return
+        archived = self._archived_run_files()
+        dropped: dict[str, list[str]] = {}
+        for relative in groups:
+            point = relative.rsplit("/", 2)[0]
+            if all(self._group_archived(base / relative, point, archived) for base in bases if (base / relative).is_file()):
+                continue
+            for base in bases:
+                (base / relative).unlink(missing_ok=True)
+            dropped.setdefault(point, []).append(Path(relative).stem)
+        for point, names in dropped.items():
+            for base in bases:
+                (base / point / EVALUATION_SUMMARY).unlink(missing_ok=True)
+            log(f"{point} 的组 {'、'.join(names)} 的每局文件没进存档，删掉组的结果和这个评测点的汇总，下一会话重评")
+
+    def _archived_run_files(self) -> set[str]:
+        """按归档索引，已经拉到服务器或传到 Drive 的包里的评测每局文件（相对训练目录）。这里只看文件在不在存档里，不写
+        Drive：传到哪个目标都算，目标对不对由 _drive_owned 管。训练程序早于"包里记文件名"时写下的索引条目只能按目录看：
+        这个目录打过的包都拉到或传过了，就把整个目录（相对训练目录）算进去；不然训练用的 commit 比控制端旧时，每个会话都会
+        把评过的组全删掉重评。"""
+        try:
+            packed = json.loads((self.config.mirror / "archive.json").read_text(encoding="utf-8")).get("packed", {})
+        except (OSError, ValueError):
+            packed = {}
+        with self.transfers_lock:
+            transfers = self._transfers()
+        landed = transfers["pulled"].keys() | transfers["uploaded"].keys()
+        archived: set[str] = set()
+        for directory, entry in packed.items():
+            if not directory.startswith("evaluations/"):
+                continue
+            members = entry.get("members")
+            if members is None:
+                if set(entry.get("tars") or [entry.get("tar")]) <= landed:
+                    archived.add(directory)
+            else:
+                archived.update(f"{directory}/{name}" for tar, names in members.items() if tar in landed for name in names)
+        return archived
+
+    @staticmethod
+    def _group_archived(path: Path, point: str, archived: set[str]) -> bool:
+        try:
+            files = run_files(json.loads(path.read_text(encoding="utf-8")))
+        except (OSError, ValueError, KeyError, TypeError):
+            return False
+        return all(f"{point}/{name}" in archived or f"{point}/{name.split('/')[0]}" in archived for name in files)
+
     def launch(self, connection: Connection, session: dict) -> None:
         config = self.config
         count = sum(1 for entry in self.state.data["sessions"]) + 1
+        own = newest_checkpoint(config.mirror / "checkpoints")
+        # 分出的运行有了自己的检查点之后，接着训不带 --fork-from（训练程序会拒绝）；还没有时照旧从来源分出。
+        train_arguments = without_fork_source(config.train_arguments) if own else list(config.train_arguments)
         arguments = [
             "--host", f"{config.remote_root}/host/neowmind-host",
             "--out", config.remote_out,
             "--stream", config.stream,
-            *config.train_arguments,
+            *train_arguments,
         ]  # fmt: skip
         log_path = f"{config.remote_root}/train-{count:03d}.log"
         pid = connection.script(LAUNCH_SCRIPT, config.remote_root, log_path, *arguments).strip()
@@ -1256,7 +1540,7 @@ class Controller:
         session["phase"] = "training"
         self.state.save()
         self.notifier.status = f"训练中：{session['name']}"
-        log(f"在 {session['name']} 上起了训练（进程 {pid}），从 {newest_checkpoint(config.mirror / 'checkpoints') or '零'} 起")
+        log(f"在 {session['name']} 上起了训练（进程 {pid}），从 {own or '零'} 起")
 
     # ---- 拉取和上传 ----
 
@@ -1309,6 +1593,8 @@ class Controller:
         skipped: list[str] = []
         with self.transfers_lock:
             transfers = self._transfers()
+            # 传到别的目标的（或者旧格式账本里的）不算已传：重新拉，传到当前目标。
+            uploaded = self._uploaded_here(transfers)
             for index in range(0, len(fields), 3):
                 relative, size, mtime = fields[index : index + 3]
                 try:
@@ -1317,7 +1603,7 @@ class Controller:
                     signature = None
                 if signature is None or not safe_relative(relative):
                     skipped.append(relative)
-                elif transfers["uploaded"].get(relative) != signature and transfers["pulled"].get(relative) != signature:
+                elif uploaded.get(relative) != signature and transfers["pulled"].get(relative) != signature:
                     wanted[relative] = signature
             # 正在拉的文件传 Drive 的线程先不碰：拉完之前，服务器上那一份可能还是旧的。
             self.pulling |= set(wanted)
@@ -1370,7 +1656,7 @@ class Controller:
             packed = {}
         with self.transfers_lock:
             transfers = self._transfers()
-        have = transfers["pulled"].keys() | transfers["uploaded"].keys()
+        have = transfers["pulled"].keys() | self._uploaded_here(transfers).keys()
         left = []
         for index in range(0, len(fields), 2):
             relative, counts = fields[index], fields[index + 1].split()
@@ -1413,7 +1699,8 @@ class Controller:
                 size = sum((config.stage / relative).stat().st_size for relative in pending)
                 self._check_backlog(size)
                 began = time.monotonic()
-                self.drive_owned_flag.touch()
+                self._mark_owned()
+                self._bind_ledger()
                 try:
                     self.drive.upload(config.stage, sorted(pending))
                 except (RemoteError, OSError) as error:
@@ -1447,19 +1734,23 @@ class Controller:
             self.backlog_alerted = False
 
     def _roll_drive_checkpoints(self) -> None:
-        directory = self.config.mirror / "checkpoints"
-        kept = [sequence for sequence, kind, _ in checkpoints(os.listdir(directory)) if kind == "resume"] if directory.is_dir() else []
-        if not kept:
+        """Drive 上的续训检查点只留训练目录里还有的那几份：比它们都旧、上传账本记着传到了当前目标的删掉。账本没绑定
+        当前目标时一份都不删。"""
+        floor = self._resume_floor()
+        if floor is None:
             return
+        with self.transfers_lock:
+            uploaded = self._uploaded_here(self._transfers())
         try:
             listed = self.drive.names("checkpoints")
         except RemoteError as error:
             log(str(error))
             return
-        for sequence, kind, name in checkpoints(listed):
-            if kind == "resume" and sequence < min(kept):
+        for _, _, name in checkpoints(listed):
+            relative = f"checkpoints/{name}"
+            if relative in uploaded and rolled_away(relative, floor):
                 try:
-                    self.drive.delete(f"checkpoints/{name}")
+                    self.drive.delete(relative)
                 except RemoteError as error:
                     log(str(error))
 
