@@ -237,7 +237,7 @@ public class PartialRecordTests(CrashedServe crashed) : IClassFixture<CrashedSer
         // 第三次要决策时客户端不回答、关掉连接：宿主正停在一局当中等动作。
         Assert.ThrowsAny<Exception>(() => session.Play(CrashedServe.Seed, 0, CrashedServe.Ironclad, stepLimit: 100, runId: 1, _ =>
             ++decisions == 3 ? throw new InvalidOperationException("客户端走开了") : 0));
-        session.Close();
+        session.Disconnect();
 
         Assert.Equal(7, session.WaitForExit());
         string[] lines = File.ReadAllLines(record);
