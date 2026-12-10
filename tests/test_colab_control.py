@@ -11,6 +11,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tarfile
 import threading
 import time
 from datetime import datetime
@@ -1557,19 +1558,28 @@ def test_an_evaluation_group_whose_run_files_were_lost_with_the_session_is_owed_
     assert not group_path(results_directory(config.mirror, CHECKPOINT), group).exists()
 
 
-def test_only_the_group_whose_run_files_are_not_in_the_archive_is_owed_again_and_the_summary_is_voided(world):
+def test_only_the_group_whose_run_files_are_not_in_the_archive_is_owed_again_and_the_summary_is_voided(world, tmp_path):
     config = world.config()
     controller = colab_control.Controller(config)
+    first_segment(config, config.mirror)
     first, second = evaluation_groups(RUN_TRIAL, 1_000_000, 10)[:2]
     results = results_directory(config.mirror, CHECKPOINT)
     names = evaluated_group(results, first)
+    for name in names:
+        for directory, suffix in (("records", "record"), ("states", "states"), ("decisions", "decisions")):
+            (results / directory).mkdir(exist_ok=True)
+            (results / directory / f"{name}.{suffix}").write_text("bytes")
+    earlier = time.time() - 5
+    os.utime(group_path(results, first), (earlier, earlier))
+    # 第一组评完后归档：包拉到服务器、传到 Drive。
+    archive_run(config.mirror, Storage(archive=tmp_path / "archive"))
+    shutil.copytree(tmp_path / "archive" / "runs" / config.stream, config.stage)
+    pulled = {path.relative_to(config.stage).as_posix(): f"{path.stat().st_size} {path.stat().st_mtime_ns}" for path in config.stage.rglob("*") if path.is_file()}
+    controller._save_transfers({"pulled": pulled, "uploaded": {}})
+    assert controller.upload() is True
+    # 第二组在归档之后才评完，每局文件只在丢掉的运行时上；上一台在拉存档之前没了，它的结果还有一份在 dropped/ 里。
     evaluated_group(results, second)
     (results / "summary.json").write_text("{}")
-    # 第一组的每局文件在已经传到 Drive 的包里；第二组的只在丢掉的运行时上。
-    packs = {f"{POINT}/{directory}": {f"{POINT}/{directory}.tar.zst": [f"{name}.{suffix}" for name in names]} for directory, suffix in (("records", "record"), ("states", "states"), ("decisions", "decisions"))}
-    write_index(config, packs)
-    controller._save_transfers({"pulled": {}, "uploaded": {tar: "5 1" for members in packs.values() for tar in members}, "drive": config.drive_run})
-    # 上一台在拉存档之前没了：第二组的结果还有一份在 dropped/ 里。
     stale = group_path(results_directory(config.dropped, CHECKPOINT), second)
     stale.parent.mkdir(parents=True)
     stale.write_text(group_path(results, second).read_text())
@@ -1580,6 +1590,9 @@ def test_only_the_group_whose_run_files_are_not_in_the_archive_is_owed_again_and
     assert [group for group in owed_groups(restored, RUN_TRIAL, 1_000_000, 10) if group in (first, second)] == [second]
     assert group_path(restored, first).is_file() and not (restored / "summary.json").exists()
     assert not (results / "summary.json").exists() and not stale.exists()
+    # 留下的第一组，它的每局文件确实在传到 Drive 的包里。
+    with tarfile.open(world.drive / "runs" / config.stream / POINT / "records.tar.zst") as pack:
+        assert {f"records/{name}.record" for name in names} <= set(pack.getnames())
 
 
 def test_packs_an_unadopted_old_ledger_claims_to_have_uploaded_do_not_keep_a_group(world):
