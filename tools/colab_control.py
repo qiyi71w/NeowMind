@@ -370,8 +370,6 @@ class Config:
         reserved = {"--host", "--out", "--stream"} & given
         if reserved:
             raise ControlError(f"{', '.join(sorted(reserved))} 由控制端给，train_arguments 里不能写")
-        if config.fork_from is not None and not config.fork_from.is_file():
-            raise ControlError(f"fork_from 要写服务器上一份检查点文件：{config.fork_from}")
         if config.target_steps <= 0:
             raise ControlError("--target-steps 要大于 0")
         # 仓库地址和程序包会原样送到运行时上，运行时别人也看得见：地址里不能带凭据，程序包只能是 packages/ 里的文件名。
@@ -1251,6 +1249,7 @@ class Controller:
             if kept is not None:
                 log(f"认回上次抢到的 {kept}")
                 return kept
+        self._check_fork_source()
         base = f"{config.session_prefix}-{secrets.token_hex(3)}"
         self.state.data["grabbing"] = base
         self.state.save()
@@ -1579,21 +1578,29 @@ class Controller:
 
     def _fork_source(self) -> tuple[Path, str] | None:
         """分出的来源在服务器上的文件和这个会话的训练命令带的 --fork-from：配置里声明了来源、镜像里还没有这条运行自己的
-        检查点时，--fork-from 是来源传到运行时上的位置（remote_root 下的 fork-source/，保留原文件名：训练程序把来源的文件名
-        记进训练段记录的 started_from）；有了自己的检查点就从它接着训，不带（训练程序会拒绝），返回 None。"""
+        检查点时，--fork-from 是来源传到运行时上的位置（remote_root 下的 fork-source/）；有了自己的检查点就从它接着训，
+        不带（训练程序会拒绝），返回 None。来源是链接时传它指向的那份检查点，用那份的文件名：训练程序把来源的文件名记进
+        训练段记录的 started_from。"""
         config = self.config
         if config.fork_from is None or newest_checkpoint(config.mirror / "checkpoints"):
             return None
-        return config.fork_from, f"{config.remote_root}/fork-source/{config.fork_from.name}"
+        local = config.fork_from.resolve()
+        return local, f"{config.remote_root}/fork-source/{local.name}"
+
+    def _check_fork_source(self) -> None:
+        """还要从来源分出（见 _fork_source）时，抢卡之前看来源能不能作为普通文件读到；不能就停下等作者，不白占一台运行时。"""
+        fork = self._fork_source()
+        if fork is not None and not (fork[0].is_file() and os.access(fork[0], os.R_OK)):
+            raise ControlError(f"分出的来源检查点在服务器上不在或读不了：{self.config.fork_from}；放回这份文件或改配置里的 fork_from 再 resume")
 
     def upload_fork_source(self, connection: Connection, local: Path, remote: str) -> None:
-        """把服务器上分出的来源检查点 local 传到运行时上的 remote，两端比 SHA-256。服务器上的来源没了、读不了时停下等作者：
-        换一台也传不上去。"""
+        """把服务器上分出的来源检查点 local 传到运行时上的 remote，两端比 SHA-256。抢到运行时之后来源没了、读不了时停下等
+        作者：换一台也传不上去。"""
         try:
             with local.open("rb") as file:
                 expected = hashlib.file_digest(file, "sha256").hexdigest()
         except OSError as error:
-            raise ControlError(f"分出的来源检查点在服务器上读不了：{local}（{error}）；放回这份文件或改配置里的 fork_from 再 resume") from error
+            raise ControlError(f"分出的来源检查点在服务器上读不了：{self.config.fork_from}（{error}）；放回这份文件或改配置里的 fork_from 再 resume") from error
         connection.run(f"mkdir -p {shlex.quote(remote.rsplit('/', 1)[0])}")
         connection.rsync("--partial", str(local), connection.remote(remote), timeout=3 * 3600)
         found = connection.run(f"sha256sum {shlex.quote(remote)}", timeout=600).split()[0]
