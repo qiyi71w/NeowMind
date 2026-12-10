@@ -253,8 +253,8 @@ def test_pack_names_already_pulled_from_the_staging_area_are_not_used_again(tmp_
 
 @pytest.mark.parametrize(
     "pulled",
-    [b'["segment-0001/records.tar.zst"', b'{"packs": []}', b"[1]", b'["\xff"]', b'["segment-0001/records"]', b'[".tar.zst"]'],
-    ids=["cut", "object", "not-names", "not-utf8", "not-a-pack", "no-path"],
+    [b'["segment-0001/records.tar.zst"', b'{"packs": []}', b"[1]", b'["\xff"]', b'["segment-0001/records"]', b'[".tar.zst"]', b'["/segment-0001/records.tar.zst"]', b'["segment-0001/../records.tar.zst"]'],
+    ids=["cut", "object", "not-names", "not-utf8", "not-a-pack", "no-path", "absolute", "up-level"],
 )
 def test_an_unreadable_list_of_pulled_pack_names_refuses_the_archive(tmp_path, pulled):
     out = tmp_path / "out"

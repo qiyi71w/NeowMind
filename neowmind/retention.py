@@ -1040,7 +1040,8 @@ def _pack_sequence(relative: str, name: str) -> int | None:
 
 def _pulled_packs(destination: Path) -> dict[str, list[str]]:
     """暂存区里已经拉走的包名（见 PULLED_PACKS），按它可能属于的路径分开；没有这个文件就是一个都没有。读不了、不是一列
-    包名（有一项不是 <路径>.tar.zst 或 <路径>.<n>.tar.zst）时抛 RetentionError：当成没有，就可能用拉走过的名字打新包。"""
+    包名（有一项不是存档目录里的相对路径 <路径>.tar.zst 或 <路径>.<n>.tar.zst）时抛 RetentionError：当成没有，就可能用
+    拉走过的名字打新包。"""
     path = destination / PULLED_PACKS
     try:
         names = json.loads(path.read_text(encoding="utf-8"))
@@ -1055,7 +1056,7 @@ def _pulled_packs(destination: Path) -> dict[str, list[str]]:
         stem = name.removesuffix(".tar.zst")
         # <路径>.<n>.tar.zst 也可能是名字带 .<n> 的路径的第一个包：两个路径下都算。
         owners = [candidate for candidate in {stem, stem.rpartition(".")[0]} if candidate and _pack_sequence(candidate, name) is not None]
-        if not owners:
+        if not owners or any(part in ("", ".", "..") for part in name.split("/")):
             raise RetentionError(f"暂存区里已经拉走的包名 {path} 里有一项不是包名：{name!r}")
         for candidate in owners:
             by_path.setdefault(candidate, []).append(name)
