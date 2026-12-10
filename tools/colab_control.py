@@ -692,6 +692,9 @@ RCLONE_FLAGS = (
     "--low-level-retries", "20",
 )  # fmt: skip
 
+# 控制端往 Drive 试写的空文件名的前缀（Drive.probe）。删不掉留在那里时，认领目录（_drive_owned）不把它当成那里已有的东西。
+DRIVE_PROBE_PREFIX = ".neowmind-probe-"
+
 
 class Drive:
     """rclone 写 Google Drive（也可以是 rclone 认的任何目标）。"""
@@ -762,7 +765,7 @@ class Drive:
 
     def probe(self) -> None:
         """往目标下试写一个空文件、再删掉；不成抛 RemoteError。"""
-        name = f".neowmind-probe-{secrets.token_hex(8)}"
+        name = f"{DRIVE_PROBE_PREFIX}{secrets.token_hex(8)}"
         done = self._run("touch", f"{self.target}/{name}", timeout=600)
         if done.returncode != 0:
             raise RemoteError(f"rclone touch 失败（{done.returncode}）：{done.stderr.strip()[-300:]}")
@@ -908,7 +911,7 @@ class Controller:
 
         那里只放这一遍。归属标记（drive-owned）和上传账本（transfers.json）记着认定过、传过的是哪个目标：归属标记记的是
         配置里的目标，账本记的也是它（或者账本还没传过东西）时直接认，不查 Drive。别的情形（没记过、记的是别的目标、旧格式
-        不记目标）都重做首段核对：那里要么没有东西，要么第一个训练段的开始时刻和这一遍的对得上，不然记下冲突
+        不记目标）都重做首段核对：那里要么没有东西（试写没删掉的空文件不算），要么第一个训练段的开始时刻和这一遍的对得上，不然记下冲突
         （drive_conflict），不写不删，同一个流名在别处起过的另一遍不会被覆盖。首段核对过了，再看上传账本记的已传文件
         算不算在这个目标上（见 _adopt_ledger）。查过之后这个进程里不再查。查不了（出错、超时、一时读不了记录）时这一次
         不写，下次再查；拉取和管运行时照常。"""
@@ -922,7 +925,7 @@ class Controller:
             self.drive_owner_checked = True
             return True
         try:
-            found = self.drive.entries()
+            found = [name for name in self.drive.entries() if not name.startswith(DRIVE_PROBE_PREFIX)]
             theirs = self.drive.read("segment-0001/segment.json") if found else None
         except RemoteError as error:
             self._report_drive_error(error)

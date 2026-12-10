@@ -298,7 +298,8 @@ while True:
 '''
 
 # rclone 前面套一层：带着 drive-down 标记时像授权过期那样失败；带着 drive-hang 时一直不回（测试把超时调短）；带着
-# drive-cat-fail-once 时下一次读文件失败一次；带着 drive-touch-fail 时试写失败（别的照常）。
+# drive-cat-fail-once 时下一次读文件失败一次；带着 drive-touch-fail 时试写失败（别的照常）；带着 drive-delete-fail-once
+# 时下一次删文件失败一次。
 FAKE_RCLONE = r'''#!/bin/sh
 if [ -e "$FAKE_COLAB_DIR/drive-down" ]; then
   echo "Failed to create file system: couldn't fetch token: invalid_grant" >&2
@@ -314,6 +315,11 @@ if [ "$1" = cat ] && [ -e "$FAKE_COLAB_DIR/drive-cat-fail-once" ]; then
 fi
 if [ "$1" = touch ] && [ -e "$FAKE_COLAB_DIR/drive-touch-fail" ]; then
   echo "Failed to touch: googleapi: Error 403: insufficientPermissions" >&2
+  exit 1
+fi
+if [ "$1" = deletefile ] && [ -e "$FAKE_COLAB_DIR/drive-delete-fail-once" ]; then
+  rm -f "$FAKE_COLAB_DIR/drive-delete-fail-once"
+  echo "Failed to delete file: googleapi: Error 503: backendError" >&2
   exit 1
 fi
 exec rclone "$@"
@@ -904,11 +910,15 @@ def test_a_session_lost_before_the_first_periodic_pull_still_counts_as_one_inter
     assert [json.loads(line)["segment"] for line in interruptions] == [1]
 
 
-def test_a_drive_archive_of_another_run_under_the_same_stream_name_is_not_overwritten(world):
+@pytest.mark.parametrize("leftover", [False, True])
+def test_a_drive_archive_of_another_run_under_the_same_stream_name_is_not_overwritten(world, leftover):
     config = world.config()
     theirs = world.drive / "runs" / config.stream / "segment-0001" / "segment.json"
     theirs.parent.mkdir(parents=True)
     theirs.write_text(json.dumps({"stream": config.stream, "segment": 1, "started_at": 12345.0}))
+    if leftover:
+        # 那里除了别的一遍的存档，还有一个试写没删掉的空文件：照样拦住。
+        (theirs.parent.parent / ".neowmind-probe-0123456789abcdef").touch()
 
     assert colab_control.Controller(config).run() == 0
 
@@ -1000,6 +1010,23 @@ def test_a_failed_drive_test_write_leaves_the_session_without_a_receipt_but_trai
     assert not (world.root / "runtimes" / name / "drive-check.json").exists()
     assert (world.root / "runtimes" / name / "receipt-variable").read_text().endswith("/drive-check.json")
     assert "segment-0001/segment.json" in drive_files(world, config)
+
+
+def test_a_test_file_left_on_drive_by_a_failed_delete_does_not_take_the_run_s_drive_directory_away(world):
+    # 这一遍还没往 Drive 传过东西，试写的文件写上了、只有这一次没删掉；控制端重启之后重新认领，不用手动清理。
+    (world.root / "drive-delete-fail-once").touch()
+    config = world.config()
+    config.run_directory.mkdir(parents=True)
+    colab_control.Controller(config).write_receipt(None, {"started_at": time.time()})
+    assert list((world.drive / "runs" / config.stream).glob(".neowmind-probe-*"))
+
+    assert colab_control.Controller(config).run() == 0
+
+    state = control_state(config)
+    assert state["completed"] and not state["halted"]
+    assert "segment-0001/segment.json" in drive_files(world, config)
+    (name,) = [session["name"] for session in state["sessions"]]
+    assert (world.root / "runtimes" / name / "drive-check.json").exists()
 
 
 def test_a_session_that_does_not_stop_stays_recorded_and_no_other_is_grabbed(world):
