@@ -226,10 +226,17 @@ def annotate(out: Path, *, purpose: str | None = None, void: str | None = None, 
 
 
 def read_state(out: Path) -> dict:
+    """训练目录（或存档里）的归档索引。旧版本归档从存档放回来的训练目录时，把里面的包当单个文件记进过 copied：包名从
+    copied、stale、removed 里去掉，包只按 packed 和 pack_names 记，不会当成过期的单个文件从存档里删掉。"""
     path = out / ARCHIVE_STATE
     state = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
     defaults = {"checkpoints": {}, "copied": {}, "packed": {}, "pack_names": {}, "stale": [], "removed": [], "backup_tail": None, "last_archive": None}
-    return {"format": ARCHIVE_FORMAT, **defaults, **state}
+    state = {"format": ARCHIVE_FORMAT, **defaults, **state}
+    packs = {name for names in state["pack_names"].values() for name in names} | {tar for entry in state["packed"].values() for tar in entry["tars"]}
+    state["copied"] = {relative: value for relative, value in state["copied"].items() if relative not in packs}
+    state["stale"] = [relative for relative in state["stale"] if relative not in packs]
+    state["removed"] = [relative for relative in state["removed"] if relative not in packs]
+    return state
 
 
 def write_state(out: Path, state: dict) -> None:

@@ -219,6 +219,29 @@ def test_the_staging_mark_is_read_from_the_environment():
     assert Storage.from_environment({STAGING_VARIABLE: "1"}).staging and not Storage.from_environment({}).staging
 
 
+def test_a_pack_an_older_version_recorded_as_a_copied_file_is_not_deleted_from_the_archive_after_again(tmp_path):
+    out, archive = tmp_path / "out", tmp_path / "archive"
+    destination = evaluation_archived_once(out, archive)
+    pack = "evaluations/point-1/records.tar.zst"
+    content = (destination / pack).read_bytes()
+    # 训练目录从存档放回来，旧版本归档时把里面的包当单个文件记进了 copied。
+    (out / pack).write_bytes(content)
+    index = json.loads((out / "archive.json").read_text())
+    status = (out / pack).stat()
+    index["copied"][pack] = [status.st_size, status.st_mtime_ns]
+    (out / "archive.json").write_text(json.dumps(index))
+
+    # 重评把结果目录移进历史目录，再归档回同一块盘。
+    history = out / "evaluations" / "point-1@20270101T000000Z"
+    move_results(out, out / "evaluations" / "point-1", history)
+    assert archive_run(out, Storage(archive=archive))["archived"]
+
+    # 历史索引按原来的名字找得到这个包，内容没变；它不算拷进存档的单个文件。
+    state = json.loads((destination / "archive.json").read_text())
+    assert state["packed"][f"evaluations/{history.name}/records"]["tars"] == [pack]
+    assert (destination / pack).read_bytes() == content and pack not in state["copied"] and pack not in state["removed"]
+
+
 def test_partial_records_of_crashed_hosts_are_packed_with_the_segment_and_the_evaluation_before_they_are_cleared(tmp_path):
     out, archive = tmp_path / "out", tmp_path / "archive"
     finished_run(out)
