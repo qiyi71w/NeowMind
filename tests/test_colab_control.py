@@ -23,7 +23,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import colab_control  # noqa: E402
 
 from neowmind.evaluation import RECHECKS, RUN_TRIAL, evaluation_groups, group_path, owed_groups, results_directory, run_id, run_name  # noqa: E402
-from neowmind.retention import Storage, archive_run  # noqa: E402
+from neowmind.checkpoint import write_checkpoint  # noqa: E402
+from neowmind.retention import Storage, append_interruptions, archive_run  # noqa: E402
 
 
 REMOTE_ROOT = "/nwm-fake-colab-root"
@@ -781,6 +782,79 @@ def test_partial_records_left_by_a_crashed_host_reach_the_server_mirror_with_the
         connection.close()
     assert sorted(path.name for path in (config.mirror / "segment-0001" / "crashes").iterdir()) == ["host-01-0001.record"]
     assert (config.mirror / "segment-0001" / "crashes" / "host-01-0001.record").read_text() == crash.read_text()
+
+
+def drive_pack_members(world, config, pattern):
+    """Drive 上这一遍里名字合 pattern 的包解开：包里的文件名 → 各个包里它的字节。"""
+    found: dict[str, list[bytes]] = {}
+    for path in sorted((world.drive / "runs" / config.stream).glob(pattern)):
+        with tarfile.open(path) as pack:
+            for member in pack.getmembers():
+                if member.isfile():
+                    found.setdefault(member.name, []).append(pack.extractfile(member).read())
+    return found
+
+
+def test_restoring_a_mirror_pulled_before_a_crash_pack_landed_keeps_that_pack_on_drive(world):
+    config = world.config()
+    controller = colab_control.Controller(config)
+    config.stage.mkdir(parents=True)
+    connection, runtime = open_runtime(world, config)
+    out = runtime / "out" / config.stream
+    storage = Storage(archive=runtime / "archive", staging=True)
+    # 第 1 段正常停下，留下续训检查点并归档；第 2 段从它接着训，宿主崩了一次，留下半截记录 A。
+    (out / "segment-0001").mkdir(parents=True)
+    (out / "checkpoints").mkdir()
+    (out / "segment-0001" / "segment.json").write_text(
+        json.dumps({"segment": 1, "stream": config.stream, "result": "stopped", "started_at": 1.0, "ended_at": 2.0, "simulation_steps": 100})
+    )
+    resume = "checkpoint-000001-resume.pt"
+    write_checkpoint(
+        out / "checkpoints", resume, {"identity": {"provenance": {"segment": 1, "written_at": 2.0}, "structure": {}}, "state": {"simulation_steps": 100, "training_seconds": 1.0}}
+    )
+    archive_run(out, storage)
+    second = {"segment": 2, "stream": config.stream, "result": None, "started_at": 3.0, "started_from": resume, "simulation_steps": 100}
+    (out / "segment-0002").mkdir()
+    (out / "segment-0002" / "segment.json").write_text(json.dumps(second))
+    crashes = out / "segment-0002" / "crashes"
+    crashes.mkdir()
+    (crashes / "host-01-0001.record").write_text("neowmind-run-record 1\nfailure 9 A\n")
+    b = b"neowmind-run-record 1\nstep 0 client 3 1\nfailure 9 B\n"
+    pull_archive = controller._pull_archive
+
+    def segment_ends_between_the_mirror_and_the_archive(connection):
+        # 镜像只拉到了 A；拉存档之前宿主又崩了一次留下 B，这一段收场归档，把 A、B 打进同一个包。
+        assert [path.name for path in (config.mirror / "segment-0002" / "crashes").iterdir()] == ["host-01-0001.record"]
+        (crashes / "host-01-0002.record").write_bytes(b)
+        (out / "segment-0002" / "segment.json").write_text(json.dumps({**second, "result": "stopped", "ended_at": 4.0}))
+        archive_run(out, storage)
+        pull_archive(connection)
+
+    controller._pull_archive = segment_ends_between_the_mirror_and_the_archive
+    try:
+        controller.pull(connection, config.run_directory / "sessions" / "1")
+    finally:
+        del controller._pull_archive
+        connection.close()
+    assert controller.upload()
+    landed = drive_pack_members(world, config, "segment-0002/crashes*.tar.zst")
+    assert set(landed) == {"crashes/host-01-0001.record", "crashes/host-01-0002.record"}
+    first_pack = (world.drive / "runs" / config.stream / "segment-0002" / "crashes.tar.zst").read_bytes()
+
+    # 会话没了，旧运行时不再拉。新运行时放回镜像（只有 A、打包之前的索引），续训之前记下第 2 段的中断、归档，再拉、再传。
+    fresh, fresh_runtime = open_runtime(world, config, "neowmind-test-2")
+    try:
+        controller.restore(fresh)
+        fresh_out = fresh_runtime / "out" / config.stream
+        append_interruptions(fresh_out, [{"segment": 2, "resumed_from": resume, "resumed_simulation_steps": 100, "lost_seconds": 1.0, "lost_simulation_steps": 0}])
+        archive_run(fresh_out, Storage(archive=fresh_runtime / "archive", staging=True))
+        controller.pull(fresh, config.run_directory / "sessions" / "2")
+    finally:
+        fresh.close()
+    assert controller.upload()
+
+    assert b in drive_pack_members(world, config, "segment-0002/crashes*.tar.zst")["crashes/host-01-0002.record"]
+    assert (world.drive / "runs" / config.stream / "segment-0002" / "crashes.tar.zst").read_bytes() == first_pack
 
 
 def test_files_the_mirror_dropped_stay_on_the_server_until_the_archive_holding_them_is_pulled(world):
