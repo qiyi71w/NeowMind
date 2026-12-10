@@ -17,6 +17,7 @@ from pathlib import Path
 import pytest
 
 from neowmind import files
+from neowmind import evaluation
 from neowmind.evaluation import RUN_EXPLORATION, RUN_FINAL
 from neowmind.retention import (
     RetentionError,
@@ -31,6 +32,7 @@ from neowmind.retention import (
     end_pool_reads,
     estimate_run,
     keep_host_build,
+    move_results,
     read_state,
     write_run_description,
 )
@@ -415,3 +417,43 @@ def test_the_estimate_counts_evaluation_decisions_at_the_configured_candidate_li
 def test_the_estimate_counts_the_extra_pools_read_at_the_evaluation_points_after_the_start(kind, start, target, total, largest):
     reads = end_pool_reads(kind, start, target)
     assert (sum(reads), max(reads, default=0)) == (total, largest)
+
+
+def test_two_moves_into_history_in_the_same_second_each_get_their_own_directory(tmp_path, monkeypatch):
+    # 同一秒里两次重评：第二次的历史目录另取一个名字，两份旧结果各自留着。
+    second = time.gmtime(1_800_000_000)
+    monkeypatch.setattr(evaluation.time, "gmtime", lambda: second)
+    results = tmp_path / "evaluations" / "checkpoint-000001-evaluation"
+    moved = []
+    for content in ("first", "second"):
+        (results / "groups").mkdir(parents=True)
+        (results / "groups" / "development-a10-g0000.json").write_text(content)
+        target = evaluation.history_directory(results)
+        move_results(tmp_path, results, target)
+        moved.append(target)
+
+    assert len(set(moved)) == 2 and sorted(moved) == moved
+    assert [(target / "groups" / "development-a10-g0000.json").read_text() for target in moved] == ["first", "second"]
+
+
+def test_a_retry_after_a_failed_move_into_history_finds_the_packs_under_the_history_that_exists(tmp_path, monkeypatch):
+    # 改名成历史目录出错一次：索引放回原样；重试另取的历史目录名下按索引找得到原来的包，名字和内容不变。
+    results = tmp_path / "evaluations" / "checkpoint-000001-evaluation"
+    (results / "groups").mkdir(parents=True)
+    canonical = "evaluations/checkpoint-000001-evaluation/records"
+    entry = {"files": 1, "bytes": 1, "listing": "listing", "tar": f"{canonical}.tar.zst", "tars": [f"{canonical}.tar.zst"]}
+    files.write_json(tmp_path / "archive.json", {"packed": {canonical: entry}, "pack_names": {canonical: entry["tars"]}})
+    rename = os.rename
+
+    def fail_once(source, target):
+        monkeypatch.setattr(os, "rename", rename)
+        raise OSError("注入：改名出错")
+
+    monkeypatch.setattr(os, "rename", fail_once)
+    failed, retried = (results.with_name(f"{results.name}@20270101T00000{second}Z") for second in (0, 1))
+    with pytest.raises(OSError, match="注入"):
+        move_results(tmp_path, results, failed)
+    move_results(tmp_path, results, retried)
+
+    assert retried.is_dir() and not failed.exists()
+    assert read_state(tmp_path)["packed"] == {f"evaluations/{retried.name}/records": entry}

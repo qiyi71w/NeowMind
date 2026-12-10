@@ -22,9 +22,10 @@ from pathlib import Path
 import pytest
 import torch
 
-from qualified import GROUP, HOSTS, INTERVAL, PROCESS, REPO_ROOT, Qualified, fake_game
+from qualified import GROUP, HOSTS, INTERVAL, PROCESS, REPO_ROOT, Qualified, build, fake_game
 from neowmind import qualify as qualify_module
 from neowmind import report
+from neowmind import retention
 from neowmind.checkpoint import read_checkpoint, write_checkpoint
 from neowmind.evaluation import ADMITTED_BY, DEVELOPMENT, RUN_FINAL, run_id, run_name
 from neowmind.evaluation_pools import load_pools
@@ -476,17 +477,43 @@ def test_groups_admitted_under_another_key_are_not_continued_by_an_ordinary_eval
     assert files(results(copied, FIRST)) == before and not history(copied, FIRST)
 
 
-def test_again_stopped_half_way_under_one_key_is_finished_by_again_under_the_next_key(qualified, copied, short_run_records):
-    checkpoint = copied / "checkpoints" / FIRST
+@pytest.fixture(scope="module")
+def five_per_group_records(qualified: Qualified, tmp_path_factory) -> Path:
+    """另一个记录目录：上面那条通过记录，加上同一份资格检查点上每组 5 局（5 台宿主）那把钥匙的通过记录。"""
+    directory = tmp_path_factory.mktemp("five-per-group")
+    shutil.copytree(qualified.records, directory / "records")
+    done = qualified.qualify(directory / "records", directory / "work", "--hosts", "5", "--group-size", "5")
+    assert done.returncode == 0, done.stderr
+    return directory / "records"
+
+
+def test_a_point_stopped_half_way_under_another_group_size_points_both_ordinary_evaluations_to_again(qualified, copied, five_per_group_records, tmp_path):
+    # 第一个评测点在每组 4 局下评到一半停下；每组 5 局那把钥匙有自己的通过记录。
+    owe_first_evaluation(copied)
+    checkpoint, directory = copied / "checkpoints" / FIRST, results(copied, FIRST)
+    stop_when(command("evaluate", qualified, *qualified.qualification(), "--checkpoint", str(checkpoint)), qualified.environment(), lambda: len(groups(directory)) >= 2, tmp_path / "half.log")
+    half = files(directory)
+    five = ("--hosts", "5", "--group-size", "5")
+
+    # 单独评测的普通补评和训练命令补的都拒绝，旧组不动，提示用 --again。
+    for done in (evaluate(qualified, checkpoint, *five, records=five_per_group_records), train(qualified, copied, 2 * INTERVAL, *five, records=five_per_group_records)):
+        assert done.returncode == 1 and "group_size 从 4 变成 5" in done.stderr and "evaluate --again" in done.stderr, done.stderr
+        assert files(directory) == half and not history(copied, FIRST)
+    # 照提示加 --again：每组 5 局评完这个点，评到一半的那份进历史目录。
+    done = evaluate(qualified, checkpoint, *five, "--again", records=five_per_group_records)
+    assert done.returncode == 0, done.stderr
+    assert len(groups(directory)) == 2 * 500 // 5 and [files(kept) for kept in history(copied, FIRST)] == [half]
+
+
+def test_again_stopped_half_way_under_one_key_is_finished_by_again_under_the_next_key(qualified, copied, short_run_records, tmp_path):
+    checkpoint, directory = copied / "checkpoints" / FIRST, results(copied, FIRST)
     original = published(qualified.records).name
     [shorter] = {path.name for path in short_run_records.glob("*/*.json")} - {original}
-    # 换到单局步数上限 9 的那把钥匙上重评，评了一半（进阶 0 的组和汇总都还没有）。
-    done = evaluate(qualified, checkpoint, "--again", "--step-limit", "9", records=short_run_records)
-    assert done.returncode == 0, done.stderr
-    directory = results(copied, FIRST)
-    (directory / "summary.json").unlink()
-    for path in (directory / "groups").glob("development-a00-*.json"):
-        path.unlink()
+    # 换到单局步数上限 9 的那把钥匙上重评：规范目录里已写出几组时发停下的命令，评测照常停下，没有完整的汇总。
+    arguments = [*command("evaluate", qualified, *qualified.qualification(short_run_records), "--checkpoint", str(checkpoint)), "--again", "--step-limit", "9"]
+    stop_when(arguments, qualified.environment(), lambda: bool(history(copied, FIRST)) and len(groups(directory)) >= 2, tmp_path / "again.log")
+    assert json.loads(max(directory.glob("session-*.json")).read_text())["result"] == "stopped"
+    assert not (directory / "summary.json").exists() and 2 <= len(groups(directory)) < 2 * 500 // GROUP
     half = files(directory)
 
     # 又换回原来的钥匙：同一把钥匙下的半截才能补评，这一半是另一把钥匙下的；--again 可以。
@@ -498,7 +525,7 @@ def test_again_stopped_half_way_under_one_key_is_finished_by_again_under_the_nex
     assert len(groups(directory)) == 2 * 500 // GROUP and admitted_by(directory) == {original}
     complete, halfway = history(copied, FIRST)
     assert len(groups(complete)) == 2 * 500 // GROUP and admitted_by(complete) == {original}
-    assert files(halfway) == half and admitted_by(halfway) == {shorter} and len(groups(halfway)) == 500 // GROUP
+    assert files(halfway) == half and admitted_by(halfway) == {shorter}
 
 
 @pytest.mark.parametrize("index", ["current", "without_pack_names"])
@@ -674,6 +701,34 @@ def test_a_run_restored_from_the_archive_and_archived_to_a_new_disk_has_every_in
     assert not tars & state["copied"].keys()
 
 
+def test_an_archive_failing_while_copying_the_history_keeps_a_copy_of_every_archived_group(qualified, copied, tmp_path, monkeypatch):
+    store = Storage(archive=tmp_path / "disk")
+    store.archive.mkdir()
+    assert archive_run(copied, store)["archived"]
+    destination = store.archive / RUN
+    archived = {path.name: path.read_bytes() for path in (destination / "evaluations" / STEM / "groups").glob("*.json")}
+    done = evaluate(qualified, copied / "checkpoints" / FIRST, "--again")
+    assert done.returncode == 0, done.stderr
+    [kept] = history(copied, FIRST)
+    # 下一次归档往另一块盘拷历史目录的第一个文件时出错。
+    copy = retention._copy_file
+
+    def fail_on_the_history(source, target, **options):
+        if kept.name in target.as_posix():
+            raise OSError("注入：往另一块盘拷历史目录时出错")
+        return copy(source, target, **options)
+
+    monkeypatch.setattr(retention, "_copy_file", fail_on_the_history)
+    with pytest.raises(OSError, match="注入"):
+        archive_run(copied, store)
+
+    # 上一次归档的每一组在另一块盘上仍有一份读得出的：在原处，或者已在历史目录下。
+    assert archived
+    for name, content in archived.items():
+        found = [path for path in (destination / "evaluations" / directory / "groups" / name for directory in (STEM, kept.name)) if path.is_file()]
+        assert any(path.read_bytes() == content for path in found), name
+
+
 def test_a_report_read_across_an_again_gives_no_mixed_reading(qualified, copied, short_run_records, monkeypatch):
     read = report.read_group
     switched = False
@@ -722,6 +777,32 @@ def final_points(qualified: Qualified, out: Path) -> list[str]:
             group = {"settings": settings, "runs": [run] * GROUP, "evaluation_steps": 12 * GROUP, "started_at": 0.0, "seconds": 0.0, ADMITTED_BY: record.name}
             (results(out, names[1]) / "groups" / f"sealed-a{ascension:02d}-g{index:04d}.json").write_text(json.dumps(group))
     return names
+
+
+def test_a_formal_evaluation_let_through_by_another_round_is_refused_for_the_round_before_the_key(qualified, copied, tmp_path, monkeypatch):
+    seven, _, _ = final_points(qualified, copied)
+    checkpoint, directory = copied / "checkpoints" / seven, results(copied, seven)
+    (directory / "groups" / "development-a00-g0124.json").unlink()
+    before = files(directory)
+    # 另一轮资格：另一份正常生成的资格检查点。两轮各在新的运行时镜像下做一次资格生成，这把新钥匙两轮都有通过记录。
+    (tmp_path / "another-round").mkdir()
+    other = build(tmp_path / "another-round")
+    assert digest(other.checkpoint) != digest(qualified.checkpoint)
+    monkeypatch.setenv(IMAGE_VARIABLE, "release-colab_another-image")
+    wrong, right = tmp_path / "wrong-round", tmp_path / "right-round"
+    shutil.copytree(other.records, wrong)
+    shutil.copytree(qualified.records, right)
+    assert other.qualify(wrong, tmp_path / "wrong-work").returncode == 0
+    assert qualified.qualify(right, tmp_path / "right-work").returncode == 0
+
+    # 另一轮的记录：先指出轮次不同（退出码 5），不是"别的钥匙已有组"，结果不动。
+    done = run(command("evaluate", qualified, *other.qualification(wrong), "--checkpoint", str(checkpoint)), qualified)
+    assert done.returncode == 5 and "资格检查点" in done.stderr and "不同" in done.stderr and "--again" not in done.stderr, done.stderr
+    assert files(directory) == before and not history(copied, seven)
+    # 这一轮在新钥匙下的记录：普通补评才因别的钥匙已有组拒绝，提示 --again。
+    done = evaluate(qualified, checkpoint, records=right)
+    assert done.returncode == 1 and "另一把钥匙下准入的" in done.stderr and "--again" in done.stderr, done.stderr
+    assert files(directory) == before and not history(copied, seven)
 
 
 def test_a_recheck_does_not_skip_a_point_whose_again_stopped_before_its_first_group(qualified, copied, tmp_path):

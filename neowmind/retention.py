@@ -959,6 +959,8 @@ def move_results(out: Path, source: Path, target: Path) -> None:
     从存档里删掉（它们随 target 另拷一份）：存档里的 source 目录和训练目录里的一样，不留旧结果。"""
     if target.exists():
         raise RetentionError(f"{target} 已经在了：不覆盖")
+    path = out / ARCHIVE_STATE
+    before = path.read_bytes() if path.exists() else None
     state = read_state(out)
     prefix = f"{source.relative_to(out).as_posix()}/"
     base = target.relative_to(out).as_posix()
@@ -969,9 +971,17 @@ def move_results(out: Path, source: Path, target: Path) -> None:
     for relative in [relative for relative in state["copied"] if relative.startswith(prefix)]:
         del state["copied"][relative]
         state["stale"].append(relative)
-    # 先记索引再改名：中途被杀，索引里多几项对不上目录的，不丢找包的路。
+    # 先记索引再改名：中途被杀，索引里多几项对不上目录的，不丢找包的路。改名出错时索引放回原样：重试另取的历史目录名下
+    # 按索引找得到包，不挂在没建成的那个名字下。
     write_state(out, state)
-    os.rename(source, target)
+    try:
+        os.rename(source, target)
+    except OSError:
+        if before is None:
+            path.unlink(missing_ok=True)
+        else:
+            write_state(out, json.loads(before))
+        raise
     sync_directory(target.parent)
 
 
@@ -1179,12 +1189,10 @@ def archive_run(out: Path, storage: Storage) -> dict:
     available = free_bytes([destination]) - ARCHIVE_MARGIN_BYTES
     if needed > available:
         raise RetentionError(f"另一块盘放不下：这次要拷 {needed / 2**30:.2f} GiB，只剩 {max(0, available) / 2**30:.2f} GiB（另留 1 GiB）")
-    # 改了名的评测结果（见 move_results）在存档里的旧拷贝：先删，新的那份照常拷。删掉、这次又没拷回来的记进 removed。
-    for relative in state["stale"]:
-        (destination / relative).unlink(missing_ok=True)
-    state["removed"] = sorted((set(state["removed"]) | set(state["stale"])) - set(files))
-    state["stale"] = []
-    for relative in files:
+    # 改了名的评测结果（见 move_results）在存档里的旧拷贝：新的那份（历史目录下的）先拷完，才删旧的、盖掉同名的。中途出错时
+    # 上一份已发布的索引指着的那几个文件还在原处，或者已经拷到了历史目录下。删掉、这次又没拷回来的记进 removed。
+    stale = set(state["stale"])
+    for relative in sorted(files, key=lambda relative: relative in stale):
         _copy_file(out / relative, destination / relative, verify=True)
         status = (out / relative).stat()
         state["copied"][relative] = [status.st_size, status.st_mtime_ns]
@@ -1192,6 +1200,10 @@ def archive_run(out: Path, storage: Storage) -> dict:
         _copy_file(out / relative, destination / relative, verify=True)
     for relative, members, size, listing in bulks:
         _pack(out, relative, members, size, listing, destination, state)
+    for relative in sorted(stale - set(files)):
+        (destination / relative).unlink(missing_ok=True)
+    state["removed"] = sorted((set(state["removed"]) | stale) - set(files))
+    state["stale"] = []
     _roll_resume_checkpoints(out, destination, state)
     written = {(destination / relative).parent for relative in [*files, *carried]} | {(destination / relative).parent for relative, *_ in bulks}
     _sync_directories(written | {destination})

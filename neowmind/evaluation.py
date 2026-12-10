@@ -39,8 +39,8 @@ DEFAULT_GROUP_SIZE = 10  # 每组局数 G 的临时值，定数试跑之后改�
 POOL_CODES = {DEVELOPMENT: 1, EXPLORATION: 2, SEALED: 3}
 
 EVALUATIONS = "evaluations"  # <输出目录>/evaluations/<评测检查点的文件名去掉 .pt>/
-# 重评（evaluate --again）把一份评测检查点原有的结果整个移到同级的 <检查点名>@<UTC 时刻>/；重评的复评先做在同级的
-# <检查点名>.again/ 里，放行了它就是新的结果目录。只有规范目录 <检查点名>/ 算这份检查点的评测结果。
+# 重评（evaluate --again）把一份评测检查点原有的结果整个移到同级的 <检查点名>@<UTC 时刻>/。常规评测的重评，复评先做在同级的
+# <检查点名>.again/ 里，放行了它就是新的结果目录；定数采样评测不复评，没有 .again/。只有规范目录 <检查点名>/ 算这份检查点的评测结果。
 HISTORY_SEPARATOR = "@"
 AGAIN_SUFFIX = ".again"
 GROUPS = "groups"
@@ -164,8 +164,13 @@ def results_directory(out: Path, checkpoint: str) -> Path:
 
 
 def history_directory(results: Path) -> Path:
-    """重评时放这个评测点原有结果的历史目录：同级的 <检查点名>@<现在的 UTC 时刻>/。"""
-    return results.with_name(f"{results.name}{HISTORY_SEPARATOR}{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}")
+    """重评时放这个评测点原有结果的历史目录：同级的 <检查点名>@<现在的 UTC 时刻>/。同一秒里已经有这个名字的（同一秒里第二次
+    重评），后面接着加 -2、-3……：每次一个新目录，按名字排仍是先后的次序。"""
+    name = f"{results.name}{HISTORY_SEPARATOR}{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}"
+    target, number = results.with_name(name), 2
+    while target.exists():
+        target, number = results.with_name(f"{name}-{number}"), number + 1
+    return target
 
 
 def again_directory(results: Path) -> Path:
@@ -206,11 +211,15 @@ def other_admissions(results: Path, record: str) -> list[str]:
 
 def owed_groups(results: Path, kind: str, steps: int, group_size: int) -> list[Group]:
     """这份评测检查点上还欠着的组：要评、还没有结果的。已评完的组用的每组局数和这次的不一样时，组的序号换了含义：按它们
-    自己的每组局数算，都评完了就不欠；还欠着就抛 EvaluationRefused，补评要用原来的每组局数。"""
+    自己的每组局数算，都评完了就不欠；还欠着就抛 EvaluationRefused：补评要用原来的每组局数，要在这次的每组局数（另一把
+    钥匙）下重取这个点的读数用 evaluate --again。"""
     recorded = recorded_group_size(results)
     if recorded is not None and recorded != group_size:
         if any(not group_path(results, group).is_file() for group in evaluation_groups(kind, steps, recorded)):
-            raise EvaluationRefused(f"评测的设置和这个评测点上已评完的组不一样：group_size 从 {recorded!r} 变成 {group_size!r}")
+            raise EvaluationRefused(
+                f"评测的设置和这个评测点上已评完的组不一样：group_size 从 {recorded!r} 变成 {group_size!r}。补评要用原来的每组局数；"
+                "要在这次的每组局数下重取这个点的读数，用 evaluate --again"
+            )
         return []
     return [group for group in evaluation_groups(kind, steps, group_size) if not group_path(results, group).is_file()]
 
