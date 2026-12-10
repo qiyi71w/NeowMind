@@ -13,6 +13,7 @@ import subprocess
 import sys
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -185,6 +186,8 @@ target = int(option("--target-steps"))
 runtime = Path(os.environ["NWM_ROOT"])
 archive = Path(os.environ["NEOWMIND_ARCHIVE_DIR"]) / "runs" / stream
 fail = (runtime.parent.parent / "fail-trainer").exists()
+# 起训练命令时给的凭证路径记下来，测试拿它和控制端写凭证的地方比。
+(runtime / "receipt-variable").write_text(os.environ.get("NEOWMIND_DRIVE_RECEIPT", ""))
 BULK = ("records", "ledgers", "logs")
 
 def read(path):
@@ -288,7 +291,7 @@ while True:
 '''
 
 # rclone 前面套一层：带着 drive-down 标记时像授权过期那样失败；带着 drive-hang 时一直不回（测试把超时调短）；带着
-# drive-cat-fail-once 时下一次读文件失败一次。
+# drive-cat-fail-once 时下一次读文件失败一次；带着 drive-touch-fail 时试写失败（别的照常）。
 FAKE_RCLONE = r'''#!/bin/sh
 if [ -e "$FAKE_COLAB_DIR/drive-down" ]; then
   echo "Failed to create file system: couldn't fetch token: invalid_grant" >&2
@@ -300,6 +303,10 @@ fi
 if [ "$1" = cat ] && [ -e "$FAKE_COLAB_DIR/drive-cat-fail-once" ]; then
   rm -f "$FAKE_COLAB_DIR/drive-cat-fail-once"
   echo "Failed to cat: googleapi: Error 503: backendError" >&2
+  exit 1
+fi
+if [ "$1" = touch ] && [ -e "$FAKE_COLAB_DIR/drive-touch-fail" ]; then
+  echo "Failed to touch: googleapi: Error 403: insufficientPermissions" >&2
   exit 1
 fi
 exec rclone "$@"
@@ -429,6 +436,26 @@ def test_a_run_changes_session_at_the_time_limit_and_ends_with_the_whole_archive
     # 服务器上只留宿主构建的包，其余传完就删了。
     staged = sorted(path.relative_to(config.stage).as_posix() for path in config.stage.rglob("*") if path.is_file())
     assert staged == ["host-builds/0123456789abcdef.tar.zst"]
+
+
+def test_each_session_gets_a_receipt_for_the_start_conditions_after_drive_took_a_test_file(world):
+    config = world.config(train_arguments=("--target-steps", "8000"), session_hours=2.0 / 3600)
+
+    assert colab_control.Controller(config).run() == 0
+
+    sessions = control_state(config)["sessions"]
+    assert len(sessions) >= 2
+    for session in sessions:
+        runtime = world.root / "runtimes" / session["name"]
+        receipt = json.loads((runtime / "drive-check.json").read_text())
+        assert (receipt["stream"], receipt["drive"], receipt["session_hours"]) == (config.stream, config.drive_run, config.session_hours)
+        # 存档目录和起训练命令时给的 NEOWMIND_ARCHIVE_DIR 是同一处；训练命令拿到的凭证路径就是写凭证的地方。
+        assert receipt["archive"] == f"{runtime}/archive"
+        assert (runtime / "receipt-variable").read_text() == f"{runtime}/drive-check.json"
+        # 会话开始的时刻是抢到运行时的那一刻（运行时的时钟，秒）。
+        assert abs(datetime.fromisoformat(receipt["session_started"]).timestamp() - session["started_at"]) < 2
+    # 试写的文件删掉了。
+    assert not list(world.drive.rglob(".neowmind-probe-*"))
 
 
 def test_a_lost_session_is_replaced_and_training_continues_from_the_last_pulled_checkpoint(world):
@@ -870,6 +897,25 @@ def test_drive_being_unreachable_at_the_start_holds_back_uploads_but_not_trainin
     state = control_state(config)
     assert state["completed"] and not state["halted"] and len(world.colab()["attempts"]) == 1
     assert "segment-0001/segment.json" in drive_files(world, config)
+    # 开训前 Drive 试写不了：这个会话不写凭证，训练命令照常起（正式训练会被启动条件第 8 条拒绝，试跑不查）。
+    (name,) = [session["name"] for session in state["sessions"]]
+    assert not (world.root / "runtimes" / name / "drive-check.json").exists()
+    assert (world.root / "runtimes" / name / "receipt-variable").read_text().endswith("/drive-check.json")
+
+
+def test_a_failed_drive_test_write_leaves_the_session_without_a_receipt_but_training_still_starts(world):
+    # Drive 上的 runs/<流名>/ 认得出是这一遍的，只是往里试写不成：不写凭证（正式训练会被第 8 条拒绝），训练命令照常起。
+    (world.root / "drive-touch-fail").touch()
+    config = world.config()
+
+    assert colab_control.Controller(config).run() == 0
+
+    state = control_state(config)
+    assert state["completed"] and not state["halted"]
+    (name,) = [session["name"] for session in state["sessions"]]
+    assert not (world.root / "runtimes" / name / "drive-check.json").exists()
+    assert (world.root / "runtimes" / name / "receipt-variable").read_text().endswith("/drive-check.json")
+    assert "segment-0001/segment.json" in drive_files(world, config)
 
 
 def test_a_session_that_does_not_stop_stays_recorded_and_no_other_is_grabbed(world):
@@ -1000,6 +1046,9 @@ def test_names_on_the_runtime_cannot_reach_files_outside_the_servers_stage(world
         {"repository": "https://user:token@github.com/qiyi71w/NeowMind"},
         {"host_package": "../secrets/kuma-push-url"},
         {"game_package": "/srv/control/secrets/kuma-push-url"},
+        # Drive 上的位置写进运行时上的凭证：rclone 的连接串能带授权参数，只收配好的 remote 名。
+        {"drive": ":drive,client_secret=s3cr3t:NeowMind"},
+        {"drive": "neowmind-drive,client_secret=s3cr3t:NeowMind"},
     ],
 )
 def test_a_config_that_would_send_credentials_or_other_server_files_to_the_runtime_is_refused(tmp_path, changes):

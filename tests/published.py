@@ -22,9 +22,9 @@ from fake_host import make_fake_host
 from neowmind.candidate import METHOD_CONTROL, CandidateSettings
 from neowmind.learner import LearnerSettings
 from neowmind.qualification import key_name, record_digest
-from neowmind.retention import ARCHIVE_VARIABLE, BACKUP_VARIABLE, LOCKSTEP_VARIABLE, WORKING_DISKS_VARIABLE
+from neowmind.retention import ARCHIVE_VARIABLE, BACKUP_VARIABLE
 from neowmind.sampler import SamplerSettings, fixing_list, method_settings
-from qualified import FAKE_LIMITS, GROUP, HOSTS, REPO_ROOT, Qualified
+from qualified import FAKE_LIMITS, GROUP, HOSTS, REPO_ROOT, STORAGE_VARIABLES, Qualified
 
 # 检出里要有的：训练程序的代码和种子文件，三份设计文档，忽略规则（跑起来留下的 __pycache__ 不算没提交的改动）。路径照
 # docs/training-design.md 的"正式训练的启动条件"写。
@@ -43,7 +43,6 @@ FORMAL = (
     "--hosts", str(HOSTS), "--group-size", str(GROUP), "--device", "cpu", "--no-fp16", "--no-compile",
     "--batch-decisions", "256", "--common-length", "10", "--min-free-gb", "0",
 )  # fmt: skip
-STORAGE_VARIABLES = (ARCHIVE_VARIABLE, BACKUP_VARIABLE, LOCKSTEP_VARIABLE, WORKING_DISKS_VARIABLE)
 
 
 def published_fixing_list() -> dict:

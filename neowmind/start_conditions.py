@@ -12,6 +12,7 @@ import hashlib
 import json
 import math
 import subprocess
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -24,11 +25,14 @@ from neowmind.qualification import QualificationError, admit, check_kept_round, 
 from neowmind.retention import (
     ARCHIVE_VARIABLE,
     BACKUP_VARIABLE,
+    DRIVE_RECEIPT_VARIABLE,
     BackupError,
+    DriveReceipt,
     RetentionError,
     Storage,
     estimate_run,
     probe_backup,
+    read_drive_receipt,
     space_shortfalls,
 )
 
@@ -40,7 +44,7 @@ CONDITIONS = {
     5: "有与当前环境钥匙对应、完好的双跑检查通过记录，重走核对通过",
     6: "配置里的定数清单各数和取法各数与已公开的、以及检查点里记下的一致",
     7: "按训练速率和网络大小估算的盘占用放得下",
-    8: "Google Drive 那份备份已配通",
+    8: "Google Drive 上那一份已配通",
 }
 # 只看本机记下的远端分支位置，不联网。
 REMOTE_MAIN = "refs/remotes/origin/main"
@@ -426,40 +430,60 @@ def end_pool_seeds(kind: str, start: int, target: int) -> int:
     return sum(count for point in points for pool, count in evaluation_pools(kind, point) if pool != DEVELOPMENT)
 
 
+def session_target(receipt: DriveReceipt, rate: float, start: int, target: int, now: float) -> int:
+    """Colab 运行时上这个会话剩下的时长里按训练速率能走到的累计模拟步，不超过目标。"""
+    return min(target, start + math.floor(receipt.remaining_hours(now) * 3600 * rate))
+
+
 def space(launch: Launch) -> str:
     """按公开的训练速率和配置里的网络档位估这一遍从这里走到目标要占多少盘（neowmind.retention 的估算），和训练目录、
-    另一块盘的余量比。"""
+    另一块盘的余量比；两处在同一块盘上时合起来比。
+
+    Colab 运行时上（设了服务器的凭证）存档目录只积这一个会话的：运行时每个会话销毁一次。存档按这个会话剩下的时长估，
+    已经归进存档的在余量里扣掉了，不再算。"""
     try:
         rate = read_published(launch.repository, launch.environment["commit"])["training_rate"]
     except Unmet as unmet:
         raise Unmet(f"估不了：{unmet.detail}") from unmet
     network = launch.fixing_list["network_size"]
+    start, target = launch.start_steps, launch.target_steps
+    hours = None
     try:
-        estimate = estimate_run(
-            rate=rate,
-            network_size=network,
-            target_steps=launch.target_steps,
-            start_steps=launch.start_steps,
-            end_pool_seeds=end_pool_seeds(launch.run_kind, launch.start_steps, launch.target_steps),
-        )
+        estimate = estimate_run(rate=rate, network_size=network, target_steps=target, start_steps=start, end_pool_seeds=end_pool_seeds(launch.run_kind, start, target))
+        if launch.storage.drive_receipt is not None:
+            try:
+                receipt = read_drive_receipt(launch.storage.drive_receipt)
+            except BackupError as error:
+                raise Unmet(f"算不出这个会话还剩多久：{error}") from error
+            now = time.time()
+            hours = receipt.remaining_hours(now)
+            reach = session_target(receipt, rate, start, target, now)
+            archive = 0
+            if reach > start:
+                archive = estimate_run(rate=rate, network_size=network, target_steps=reach, start_steps=start, end_pool_seeds=end_pool_seeds(launch.run_kind, start, reach))["archive_bytes"]
+            estimate = {**estimate, "archive_bytes": archive}
         short = space_shortfalls(estimate, launch.out, launch.storage)
     except (RetentionError, OSError) as error:
         raise Unmet(f"估不了：{error}") from error
     if short:
         raise Unmet("；".join(short))
     gib = {name: estimate[f"{name}_bytes"] / 2**30 for name in ("archive", "backup", "working")}
-    return (
-        f"按训练速率 {rate:g} 模拟步/秒、网络档位 {network} 估累计模拟步 {launch.start_steps} 到 {launch.target_steps}：存档 "
-        f"{gib['archive']:.1f} GiB、备份 {gib['backup']:.1f} GiB、训练目录 {gib['working']:.1f} GiB，放得下"
-    )
+    if hours is None:
+        needs = f"存档 {gib['archive']:.1f} GiB、备份 {gib['backup']:.1f} GiB、训练目录 {gib['working']:.1f} GiB"
+    else:
+        needs = f"这个会话还剩 {hours:.1f} 小时，存档 {gib['archive']:.1f} GiB、训练目录 {gib['working']:.1f} GiB"
+    return f"按训练速率 {rate:g} 模拟步/秒、网络档位 {network} 估累计模拟步 {start} 到 {target}：{needs}，放得下"
 
 
 # ---- 第 8 条 ----
 
 
 def backup_ready(storage: Storage, stream: str) -> str:
-    """设了另一块盘和备份目录（备份从另一块盘上的存档里挑出来放），备份目录是绝对路径、和存档不是同一处；往这一遍备份
-    真正写的 runs/<流名>/ 下试写一个文件、再删掉都成了。"""
+    """本机：设了另一块盘和备份目录（备份从另一块盘上的存档里挑出来放），备份目录是绝对路径、和存档不是同一处；往这一遍
+    备份真正写的 runs/<流名>/ 下试写一个文件、再删掉都成了。Colab 运行时上（设了服务器的凭证）：Drive 上那一份是服务器
+    从存档目录拉走转存的完整存档，看凭证是不是这一遍、这个存档目录的。"""
+    if storage.drive_receipt is not None:
+        return _relayed(storage, stream)
     missing = [name for name, value in ((ARCHIVE_VARIABLE, storage.archive), (BACKUP_VARIABLE, storage.backup)) if value is None]
     if missing:
         raise Unmet(f"没设 {'、'.join(missing)}：备份从另一块盘上的存档里挑出来放，两处都要设")
@@ -468,3 +492,19 @@ def backup_ready(storage: Storage, stream: str) -> str:
     except (BackupError, OSError) as error:
         raise Unmet(f"往备份目录试写没成：{error}") from error
     return f"设了另一块盘和备份目录；往备份目录的 runs/{stream}/ 下试写一个文件、再删掉都成了"
+
+
+def _relayed(storage: Storage, stream: str) -> str:
+    if storage.backup is not None:
+        raise Unmet(f"{DRIVE_RECEIPT_VARIABLE} 和 {BACKUP_VARIABLE} 只能设一个：Drive 上那一份要么由服务器转存存档，要么由这里放备份")
+    if storage.archive is None:
+        raise Unmet(f"没设 {ARCHIVE_VARIABLE}：Drive 上那一份是服务器从存档目录拉走转存的")
+    try:
+        receipt = read_drive_receipt(storage.drive_receipt)
+    except BackupError as error:
+        raise Unmet(str(error)) from error
+    if receipt.stream != stream:
+        raise Unmet(f"凭证是流名 {receipt.stream} 的，这一遍是 {stream}")
+    if receipt.archive != storage.archive:
+        raise Unmet(f"服务器从 {receipt.archive} 拉存档，训练程序却归档到 {storage.archive}")
+    return f"服务器在这个会话起训练命令之前认定 Drive 上的 {receipt.drive} 是这一遍的，往那里试写、删掉都成了；存档由服务器从存档目录拉走转存"

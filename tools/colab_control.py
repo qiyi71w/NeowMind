@@ -118,9 +118,28 @@ echo $? > "$NWM_ROOT/train.exit.tmp"
 mv "$NWM_ROOT/train.exit.tmp" "$NWM_ROOT/train.exit"
 EOF
 NWM_ROOT=$root NWM_LOG=$log NEOWMIND_GAME_DIR=$root/game NEOWMIND_ARCHIVE_DIR=$root/archive \
+  NEOWMIND_DRIVE_RECEIPT=$root/drive-check.json \
   setsid nohup bash "$root/run-train.sh" "$@" </dev/null >/dev/null 2>&1 &
 for _ in $(seq 300); do [ -s "$root/train.pid" ] && break; sleep 0.1; done
 cat "$root/train.pid"
+"""
+
+# 运行时上：写凭证（正式训练的启动条件第 8 条，docs/training-design.md）。服务器这个会话起训练命令之前认定了 Drive 上的
+# runs/<流名>/ 是这一遍的、往那里试写删掉都成了才写；会话开始的时刻按运行时的时钟算（现在减去会话已经开了的秒数）。
+# 放在训练目录和存档目录之外：不随镜像带进下一个会话。
+RECEIPT_SCRIPT = r"""
+set -euo pipefail
+python3 - "$@" <<'PY'
+import json, os, sys, time
+from datetime import datetime, timezone
+root, stream, drive, elapsed, hours = sys.argv[1:]
+started = datetime.fromtimestamp(time.time() - float(elapsed), timezone.utc).isoformat(timespec="seconds")
+receipt = {"stream": stream, "archive": f"{root}/archive", "drive": drive, "session_started": started, "session_hours": float(hours)}
+path = f"{root}/drive-check.json"
+with open(path + ".tmp", "w") as file:
+    json.dump(receipt, file)
+os.replace(path + ".tmp", path)
+PY
 """
 
 # 运行时上：第一行是训练命令的状态：exit <退出码>、running、vanished（进程没了也没留下退出码）、absent（没起过）。训练
@@ -321,6 +340,10 @@ class Config:
         for name in (config.host_package, config.game_package):
             if not name or name in (".", "..") or "/" in name or "\\" in name:
                 raise ControlError(f"程序包只能写 packages/ 里的文件名：{name!r}")
+        # Drive 上的位置会写进运行时上的凭证：rclone 的连接串（:后端,参数:路径、remote,参数:路径）能带授权参数，只收配好的 remote。
+        remote, separator, _ = config.drive.partition(":")
+        if separator and (not remote or "," in remote):
+            raise ControlError("drive 要写 rclone 配好的 remote（<remote>:<路径>），不能写带参数的连接串")
         return config
 
     @property
@@ -675,6 +698,14 @@ class Drive:
         done = self._run("deletefile", f"{self.target}/{relative}", timeout=600)
         if done.returncode != 0:
             raise RemoteError(f"rclone deletefile {relative} 失败：{done.stderr.strip()[-300:]}")
+
+    def probe(self) -> None:
+        """往目标下试写一个空文件、再删掉；不成抛 RemoteError。"""
+        name = f".neowmind-probe-{secrets.token_hex(8)}"
+        done = self._run("touch", f"{self.target}/{name}", timeout=600)
+        if done.returncode != 0:
+            raise RemoteError(f"rclone touch 失败（{done.returncode}）：{done.stderr.strip()[-300:]}")
+        self.delete(name)
 
 
 def _digest(path: Path) -> str:
@@ -1190,7 +1221,25 @@ class Controller:
         environment.update(self.setup_runtime(connection, directory))
         self.record_environment(session, environment)
         self.restore(connection)
+        self.write_receipt(connection, session)
         self.launch(connection, session)
+
+    def write_receipt(self, connection: Connection, session: dict) -> None:
+        """Drive 上那一份配通了才在运行时上写凭证：这一遍能往 Drive 的 runs/<流名>/ 写（_drive_owned），并且当场试写、
+        删掉都成了。没配通不写，训练命令照常起：正式训练由启动条件第 8 条拒绝启动，试跑不查。会话中途 Drive 断了不再管凭证，
+        拉来的先积在服务器上。"""
+        config = self.config
+        if not self._drive_owned():
+            self.notifier.alert("Drive 上那一份没配通（查不了，或者那里不是这一遍的），这个会话不写凭证：正式训练会被启动条件第 8 条拒绝启动")
+            return
+        try:
+            self.drive.probe()
+        except RemoteError as error:
+            self._report_drive_error(error)
+            self.notifier.alert(f"往 Drive 试写没成，这个会话不写凭证：正式训练会被启动条件第 8 条拒绝启动（{error}）")
+            return
+        elapsed = max(0.0, time.time() - session["started_at"])
+        connection.script(RECEIPT_SCRIPT, config.remote_root, config.stream, config.drive_run, f"{elapsed:.0f}", repr(config.session_hours))
 
     def upload_packages(self, connection: Connection) -> None:
         for name in (self.config.host_package, self.config.game_package):

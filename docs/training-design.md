@@ -645,8 +645,8 @@ uv run python -m neowmind.train --host <宿主的可执行文件> --out <目录>
 | 4. 启动用的 commit 通过置换测试 | `--permutation-pass` 给的通过记录（宿主的 `check-permutation` 写的）：做置换测试的宿主构建在启动用的 commit 上、工作区没有改动，主程序集哈希和当前的一样 |
 | 5. 有与当前环境钥匙对应、完好的双跑检查通过记录，重走核对通过 | 准入，见"准入和复评"：记录目录里有当前钥匙的通过记录且完好（重走核对没过的记录不算完好），这一遍记下过的那一轮资格和它的一样。准入要读的东西读不出（比如开发池的种子文件不在）也算不满足。钥匙里有工作区有没有改动：工作区改了之后，干净时取的资格就对不上了 |
 | 6. 配置里的定数清单各数和取法各数与已公开的、以及检查点里记下的一致 | 命令行上定了的定数清单各数（含网络档位和帧的两个上限，不给帧的上限时按宿主的默认值）和这个组别的取法各数，与启动用的 commit 里 `docs/fixing-list.json` 的一样；接着训时定数清单各数（含帧的两个上限）和取法各数也与检查点里记下的一样（见"身份项"）。一边有、一边没有的键也算不一样。宿主握手时报的帧的两个上限另由采样端再比一次 |
-| 7. 按训练速率和网络大小估算的盘占用放得下 | 按 `docs/fixing-list.json` 里的训练速率和配置里的网络档位，估从这个训练段起点的累计模拟步走到命令给的目标要占多少（见"留存余量和盘占用的估算"；另读的池按这一段经过的评测点算），训练目录和另一块盘都放得下 |
-| 8. Google Drive 那份备份已配通 | 设了 `NEOWMIND_ARCHIVE_DIR` 和 `NEOWMIND_BACKUP_DIR`（备份从另一块盘上的存档里挑出来放，两处都要有）；备份目录是 WSL 里的绝对路径或者带盘符的 Windows 路径；往这一遍备份要写的 `runs/<流名>/` 和写检查点的 `runs/<流名>/checkpoints/`（轮换时删旧检查点的地方）下各试写一个小文件、确认写下了、再删掉都成了，走的是和备份同一条路；写进 `checkpoints/` 的那个不能在存档里任何一条流的 `runs/*/checkpoints/` 下出现（出现就是两处其实是同一个目录，不管经链接、挂载还是目录联接，轮换备份会删掉存档里的检查点），存档那一侧查不了也不算过 |
+| 7. 按训练速率和网络大小估算的盘占用放得下 | 按 `docs/fixing-list.json` 里的训练速率和配置里的网络档位，估从这个训练段起点的累计模拟步走到命令给的目标要占多少（见"留存余量和盘占用的估算"；另读的池按这一段经过的评测点算），训练目录和另一块盘都放得下。存档的目录和训练目录（或 `NEOWMIND_WORKING_DISKS` 列的某一处）在同一块盘上时，那块盘要放下两样合起来的（另留 1 GiB）。设了 `NEOWMIND_DRIVE_RECEIPT`（Colab 运行时上）时，存档只按这个会话剩下的时长估：运行时每个会话销毁一次，存档的目录只积这一个会话的，已经归进去的在余量里扣掉了；凭证读不出时算不出会话还剩多久，也不满足 |
+| 8. Google Drive 上那一份已配通 | 本机（设了 `NEOWMIND_BACKUP_DIR`）：设了 `NEOWMIND_ARCHIVE_DIR` 和 `NEOWMIND_BACKUP_DIR`（备份从另一块盘上的存档里挑出来放，两处都要有）；备份目录是 WSL 里的绝对路径或者带盘符的 Windows 路径；往这一遍备份要写的 `runs/<流名>/` 和写检查点的 `runs/<流名>/checkpoints/`（轮换时删旧检查点的地方）下各试写一个小文件、确认写下了、再删掉都成了，走的是和备份同一条路；写进 `checkpoints/` 的那个不能在存档里任何一条流的 `runs/*/checkpoints/` 下出现（出现就是两处其实是同一个目录，不管经链接、挂载还是目录联接，轮换备份会删掉存档里的检查点），存档那一侧查不了也不算过。Colab 运行时上（设了 `NEOWMIND_DRIVE_RECEIPT`）：Drive 上那一份是服务器从存档的目录拉走、转存的完整存档，看服务器写的凭证（见 [`colab-runs.md`](colab-runs.md)）：有这个文件，流名是这一遍的，存档的目录和 `NEOWMIND_ARCHIVE_DIR` 是同一处；凭证在整个会话里都算数。`NEOWMIND_DRIVE_RECEIPT` 和 `NEOWMIND_BACKUP_DIR` 只能设一个 |
 
 `docs/fixing-list.json` 是公开的定数清单：定数试跑之后写下，和三份设计文档一起推送到 `main`。
 
@@ -846,14 +846,15 @@ uv run python -m neowmind.evaluate --host <宿主的可执行文件> --checkpoin
 
 | 环境变量 | 是什么 |
 |---|---|
-| `NEOWMIND_ARCHIVE_DIR` | 另一块盘上放完整存档的目录，要是 WSL 里看得到的路径 |
+| `NEOWMIND_ARCHIVE_DIR` | 放完整存档的目录。本机是另一块盘上、WSL 里看得到的路径；Colab 运行时上是 `/content/archive`，和训练目录在同一块盘上 |
 | `NEOWMIND_BACKUP_DIR` | 放备份的目录。是 Windows 路径（`X:\...`，例如 Google Drive 桌面版那个盘下的一个目录）时经 Windows 一侧的 `robocopy.exe` 写，由 Google Drive 桌面版同步上去，WSL 里不存任何凭据；也可以是 WSL 里挂上的路径 |
 | `NEOWMIND_LOCKSTEP_DIR` | 对拍记录和比对结果的目录 |
 | `NEOWMIND_WORKING_DISKS` | 另外几处限制训练目录可用空间的路径，用 `:` 隔开，例如 WSL 的虚拟磁盘文件所在的那个 Windows 盘 |
+| `NEOWMIND_DRIVE_RECEIPT` | 只在 Colab 运行时上设：服务器写的凭证文件，说明 Drive 上那一份由服务器转存（启动条件第 7、8 条看它）。和 `NEOWMIND_BACKUP_DIR` 只能设一个 |
 
 没设 `NEOWMIND_ARCHIVE_DIR` 时不归档，训练目录里什么都不清，只重写说明和曲线数字；没设备份目录时不放备份。
 
-正式训练在 Colab 的运行时上跑时，存档的目录设在运行时上，由一台常开的服务器拉走、转存到 Google Drive：Drive 上放的就是完整存档，不另放备份。见 [`colab-runs.md`](colab-runs.md)。
+正式训练在 Colab 的运行时上跑时，存档的目录设在运行时上，和训练目录在同一块盘上，由一台常开的服务器拉走、转存到 Google Drive：Drive 上放的就是完整存档，不另放备份。见 [`colab-runs.md`](colab-runs.md)。
 
 ### 归档
 
@@ -885,7 +886,7 @@ uv run python -m neowmind.evaluate --host <宿主的可执行文件> --checkpoin
 
 训练目录所在的盘和 `NEOWMIND_WORKING_DISKS` 列的几处里，剩得最少的那个不到留存余量（`--min-free-gb`，默认 10 GiB）时拒绝启动；训练当中到了（主控每 10 秒看一次）就照常停下，训练段的记录里写明 `stop_reason`，由作者决定减什么。
 
-`uv run python -m neowmind.retention estimate --rate <模拟步/秒> --network <档位> --target-steps <目标>` 估这一遍要占多少盘：`archive_bytes` 是另一块盘上的完整存档，`backup_bytes` 是备份，`working_bytes` 是训练目录里同时要有的（一个训练段最长跑 `--segment-hours` 小时，默认 8）。设了的几处余量不够时列在 `shortfalls` 里，退出码 1。备份目录的真实配额从这里看不到，不比。正式训练的启动条件第 7 条用的是同一个估算（训练段最长 8 小时）。估算用的数：
+`uv run python -m neowmind.retention estimate --rate <模拟步/秒> --network <档位> --target-steps <目标>` 估这一遍要占多少盘：`archive_bytes` 是另一块盘上的完整存档，`backup_bytes` 是备份，`working_bytes` 是训练目录里同时要有的（一个训练段最长跑 `--segment-hours` 小时，默认 8）。设了的几处余量不够时列在 `shortfalls` 里，退出码 1；存档的目录和训练目录在同一块盘上时按两样合起来比。备份目录的真实配额从这里看不到，不比。正式训练的启动条件第 7 条用的是同一个估算（训练段最长 8 小时；在 Colab 运行时上存档按这个会话剩下的时长估）。估算用的数：
 
 | 量 | 取值 | 来源 |
 |---|---|---|

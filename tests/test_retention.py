@@ -13,11 +13,13 @@ import tarfile
 import tempfile
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from neowmind import files
 from neowmind.retention import (
+    ARCHIVE_MARGIN_BYTES,
     RetentionError,
     Storage,
     annotate,
@@ -29,6 +31,7 @@ from neowmind.retention import (
     curve_rows,
     keep_host_build,
     read_state,
+    space_shortfalls,
     write_run_description,
 )
 from neowmind.sampler import RESULT_AMBIGUOUS
@@ -354,3 +357,17 @@ def test_the_same_host_build_is_kept_once(tmp_path):
     assert first == again and (first["commit"], first["dirty"]) == ("abc", False)
     assert changed["digest"] != first["digest"]
     assert sorted(os.listdir(out / "host-builds")) == sorted({first["directory"].split("/")[1], changed["directory"].split("/")[1]})
+
+
+def test_an_archive_on_the_same_disk_as_the_training_directory_must_fit_together_with_it(tmp_path, monkeypatch):
+    # 训练目录和存档目录都在 tmp_path 这一块盘上（像 Colab 运行时的 /content）：各要 6 GiB，盘上剩 10 GiB 加留着的 1 GiB。
+    # 各比各的都放得下，合起来放不下。
+    free = 10 * 2**30 + ARCHIVE_MARGIN_BYTES
+    monkeypatch.setattr("neowmind.retention.shutil.disk_usage", lambda path: SimpleNamespace(free=free))
+    estimate = {"working_bytes": 6 * 2**30, "archive_bytes": 6 * 2**30}
+    storage = Storage(archive=tmp_path / "archive")
+
+    short = space_shortfalls(estimate, tmp_path / "out", storage)
+
+    assert len(short) == 1 and "同一块盘上，合起来要 12.0 GiB" in short[0] and "只剩 10.0 GiB" in short[0]
+    assert space_shortfalls({**estimate, "archive_bytes": 4 * 2**30}, tmp_path / "out", storage) == []

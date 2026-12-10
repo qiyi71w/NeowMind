@@ -73,6 +73,7 @@ ARCHIVE_VARIABLE = "NEOWMIND_ARCHIVE_DIR"
 BACKUP_VARIABLE = "NEOWMIND_BACKUP_DIR"
 LOCKSTEP_VARIABLE = "NEOWMIND_LOCKSTEP_DIR"
 WORKING_DISKS_VARIABLE = "NEOWMIND_WORKING_DISKS"
+DRIVE_RECEIPT_VARIABLE = "NEOWMIND_DRIVE_RECEIPT"
 
 
 class RetentionError(Exception):
@@ -92,12 +93,15 @@ class Storage:
     robocopy 写，由 Google Drive 桌面版同步上去，WSL 里不存任何凭据；也可以是 WSL 里挂上的路径。
     lockstep：对拍记录和比对结果的目录。
     working_disks：另外几处限制训练目录可用空间的盘，例如 WSL 的虚拟磁盘文件所在的那个 Windows 盘。
+    drive_receipt：Colab 运行时上服务器写的凭证（见 DriveReceipt）。设了它，Drive 上那一份就是服务器从 archive 拉走、
+    转存的完整存档，训练程序这里不放备份；和 backup 只能设一个。
     """
 
     archive: Path | None = None
     backup: str | None = None
     lockstep: Path | None = None
     working_disks: tuple[Path, ...] = ()
+    drive_receipt: Path | None = None
 
     @classmethod
     def from_environment(cls, environ: Mapping[str, str] = os.environ) -> Storage:
@@ -106,7 +110,45 @@ class Storage:
             return Path(value) if value else None
 
         disks = tuple(Path(part) for part in environ.get(WORKING_DISKS_VARIABLE, "").split(os.pathsep) if part)
-        return cls(path(ARCHIVE_VARIABLE), environ.get(BACKUP_VARIABLE) or None, path(LOCKSTEP_VARIABLE), disks)
+        return cls(path(ARCHIVE_VARIABLE), environ.get(BACKUP_VARIABLE) or None, path(LOCKSTEP_VARIABLE), disks, path(DRIVE_RECEIPT_VARIABLE))
+
+
+@dataclass(frozen=True)
+class DriveReceipt:
+    """Colab 运行时上服务器写的凭证（tools/colab_control.py，docs/colab-runs.md）：这个会话起训练命令之前，服务器认定了
+    Drive 上的 runs/<流名>/ 是这一遍的，并且往那里试写、删掉都成了。运行时每个会话销毁一次，凭证又不在训练目录的镜像里，
+    在就说明是这个会话写的，整个会话里都算数。"""
+
+    stream: str
+    archive: Path  # 服务器从运行时上哪个存档目录拉走转存
+    drive: str  # rclone 目标下这一遍的 runs/<流名>
+    session_started: float  # 会话开始的时刻（运行时的时钟，Unix 秒）
+    session_hours: float  # 会话开到多久，服务器按正常停下的方式换一台
+
+    def remaining_hours(self, now: float) -> float:
+        return max(0.0, self.session_started + self.session_hours * 3600 - now) / 3600
+
+
+def read_drive_receipt(path: Path) -> DriveReceipt:
+    """读服务器写的凭证；没有或者认不出时抛 BackupError。"""
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError as error:
+        raise BackupError(f"没有凭证 {path}：服务器这个会话起训练命令之前没有试写通 Drive") from error
+    except (OSError, ValueError) as error:
+        raise BackupError(f"凭证 {path} 读不出：{error}") from error
+    if not isinstance(raw, dict) or not all(isinstance(raw.get(name), str) and raw[name] for name in ("stream", "archive", "drive", "session_started")):
+        raise BackupError(f"凭证 {path} 缺项：要有 stream、archive、drive、session_started")
+    hours = raw.get("session_hours")
+    if isinstance(hours, bool) or not isinstance(hours, (int, float)) or not math.isfinite(hours) or hours <= 0:
+        raise BackupError(f"凭证 {path} 的 session_hours 要是正数：{hours!r}")
+    try:
+        started = datetime.fromisoformat(raw["session_started"])
+    except ValueError as error:
+        raise BackupError(f"凭证 {path} 的 session_started 认不出：{raw['session_started']}") from error
+    if started.tzinfo is None:
+        raise BackupError(f"凭证 {path} 的 session_started 要带时区：{raw['session_started']}")
+    return DriveReceipt(raw["stream"], Path(raw["archive"]), raw["drive"], started.timestamp(), float(hours))
 
 
 # ---- 训练目录 ----
@@ -628,14 +670,31 @@ def estimate_run(
 
 
 def space_shortfalls(estimate: dict, out: Path, storage: Storage) -> list[str]:
-    """估算放不下的地方，一处一句；放得下是空的。Google Drive 的配额从这里看不到，不比。"""
+    """估算放不下的地方，一处一句；放得下是空的。Google Drive 的配额从这里看不到，不比。
+
+    存档的目录和训练目录（或者另外几处限制它的盘）在同一块盘上（st_dev 相同，例如 Colab 运行时的 /content）时，那块盘
+    要放下两样合起来的，同一份余量不算两遍。"""
     short = []
-    working = working_free_bytes(out, storage)
-    if estimate["working_bytes"] > working:
-        short.append(f"训练目录要 {estimate['working_bytes'] / 2**30:.1f} GiB，只剩 {working / 2**30:.1f} GiB")
+    working_paths = [out, *storage.working_disks]
+    shared = False
+    if storage.archive is not None:
+        archive_device = os.stat(_existing(storage.archive)).st_dev
+        apart = [path for path in working_paths if os.stat(_existing(path)).st_dev != archive_device]
+        shared = len(apart) < len(working_paths)
+        working_paths = apart
+    if working_paths:
+        working = free_bytes(working_paths)
+        if estimate["working_bytes"] > working:
+            short.append(f"训练目录要 {estimate['working_bytes'] / 2**30:.1f} GiB，只剩 {working / 2**30:.1f} GiB")
     if storage.archive is not None:
         archive = free_bytes([storage.archive]) - ARCHIVE_MARGIN_BYTES
-        if estimate["archive_bytes"] > archive:
+        needed = estimate["archive_bytes"] + (estimate["working_bytes"] if shared else 0)
+        if needed > archive and shared:
+            short.append(
+                f"存档和训练目录在同一块盘上，合起来要 {needed / 2**30:.1f} GiB（存档 {estimate['archive_bytes'] / 2**30:.1f}、"
+                f"训练目录 {estimate['working_bytes'] / 2**30:.1f}），只剩 {max(0, archive) / 2**30:.1f} GiB（另留 1 GiB）"
+            )
+        elif needed > archive:
             short.append(f"另一块盘要 {estimate['archive_bytes'] / 2**30:.1f} GiB，只剩 {max(0, archive) / 2**30:.1f} GiB（另留 1 GiB）")
     return short
 

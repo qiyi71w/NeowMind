@@ -12,7 +12,9 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from collections.abc import Callable
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -20,12 +22,23 @@ import pytest
 from neowmind.checkpoint import list_checkpoints, read_checkpoint, write_checkpoint
 from neowmind.evaluation import RUN_EXPLORATION, RUN_FINAL
 from neowmind.qualification import record_digest
-from neowmind.retention import ARCHIVE_VARIABLE, BACKUP_VARIABLE, WORKING_DISKS_VARIABLE
-from neowmind.start_conditions import end_pool_seeds
+from neowmind.retention import ARCHIVE_VARIABLE, BACKUP_VARIABLE, DRIVE_RECEIPT_VARIABLE, WORKING_DISKS_VARIABLE, DriveReceipt
+from neowmind.start_conditions import end_pool_seeds, session_target
 from published import FORMAL, Published, bind, commit, git
 from qualified import FAKE_LIMITS, Qualified
 
 TARGET = 1_500
+
+
+def on_the_runtime(published: Published, *, stream: str = "formal-stream", archive: Path | None = None, hours_ago: float = 0.0, receipt: bool = True) -> dict[str, str]:
+    """像 Colab 运行时上那样起：不设备份目录，设服务器写的凭证（会话开了 hours_ago 小时，开满 23 小时换一台）。"""
+    path = published.checkout.parent / "drive-check.json"
+    if receipt:
+        started = datetime.fromtimestamp(time.time() - hours_ago * 3600, timezone.utc).isoformat(timespec="seconds")
+        path.write_text(json.dumps({"stream": stream, "archive": str(archive or published.archive), "drive": "drive:NeowMind/runs/formal-stream", "session_started": started, "session_hours": 23.0}))
+    environment = {**published.environment(), DRIVE_RECEIPT_VARIABLE: str(path)}
+    del environment[BACKUP_VARIABLE]
+    return environment
 
 
 def unmet(stderr: str) -> set[int]:
@@ -212,6 +225,24 @@ def archive_disk_too_small(published: Published, qualified: Qualified):
     return published, [], {**published.environment(), ARCHIVE_VARIABLE: "/proc/neowmind-archive"}
 
 
+def runtime_without_receipt(published: Published, qualified: Qualified):
+    # 服务器这个会话没试写通 Drive，没写凭证：Drive 那一份没配通，也算不出这个会话还剩多久。
+    return published, [], on_the_runtime(published, receipt=False)
+
+
+def runtime_receipt_of_another_stream(published: Published, qualified: Qualified):
+    return published, [], on_the_runtime(published, stream="another-stream")
+
+
+def runtime_receipt_for_another_archive(published: Published, qualified: Qualified):
+    # 服务器从别的目录拉存档：训练程序归档的东西不会被转存。
+    return published, [], on_the_runtime(published, archive=published.checkout.parent / "elsewhere")
+
+
+def runtime_receipt_beside_a_backup_directory(published: Published, qualified: Qualified):
+    return published, [], {**on_the_runtime(published), BACKUP_VARIABLE: str(published.backup)}
+
+
 @pytest.mark.parametrize(
     ("case", "conditions", "code", "reason"),
     [
@@ -244,6 +275,10 @@ def archive_disk_too_small(published: Published, qualified: Qualified):
         (backup_checkpoints_into_another_stream, {8}, 1, "另一块盘上的存档"),
         (backup_run_directory_read_only, {8}, 1, "往备份目录试写没成"),
         (another_archived_stream_unreadable, {8}, 1, "往备份目录试写没成"),
+        (runtime_without_receipt, {7, 8}, 1, "没有凭证"),
+        (runtime_receipt_of_another_stream, {8}, 1, "凭证是流名 another-stream 的"),
+        (runtime_receipt_for_another_archive, {8}, 1, "拉存档，训练程序却归档到"),
+        (runtime_receipt_beside_a_backup_directory, {8}, 1, "只能设一个"),
     ],
 )
 def test_formal_training_is_refused_naming_the_condition_that_does_not_hold(published, qualified, tmp_path, case, conditions, code, reason):
@@ -279,6 +314,20 @@ def test_formal_training_starts_when_all_eight_conditions_hold_and_records_what_
     assert description["segments"][0]["start_conditions"] == checked
     # 往备份目录试写的那个文件删掉了。
     assert not list(published.backup.rglob(".neowmind-probe-*"))
+
+
+def test_formal_training_on_the_runtime_starts_with_the_servers_receipt_late_in_the_session(published, tmp_path):
+    # 会话已经开了 20 小时（凭证早就写下了）：后面的训练段照样过第 8 条；第 7 条按这个会话剩下的 3 小时估存档。
+    out = tmp_path / "out"
+
+    done = published.train(out, TARGET, environment=on_the_runtime(published, hours_ago=20.0))
+
+    assert done.returncode == 0, done.stderr
+    checked = json.loads((out / "segment-0001" / "segment.json").read_text())["start_conditions"]
+    assert "这个会话还剩 3.0 小时" in checked[6]["detail"]
+    assert "drive:NeowMind/runs/formal-stream" in checked[7]["detail"]
+    # 不放备份：备份目录没有被碰过。
+    assert not published.backup.exists()
 
 
 @pytest.mark.parametrize(
@@ -390,3 +439,14 @@ def test_a_trial_starts_as_usual_when_none_of_the_conditions_hold(published, tmp
 )
 def test_the_estimate_counts_the_extra_pools_read_at_the_evaluation_points_after_the_start(kind, start, target, seeds):
     assert end_pool_seeds(kind, start, target) == seeds
+
+
+def test_the_archive_on_the_runtime_is_estimated_for_what_is_left_of_the_session():
+    # 会话开满 23 小时换一台：刚开时按 23 小时估，开了 22 小时只按剩下的 1 小时估，到点之后不再估；不超过目标。
+    receipt = DriveReceipt("formal-stream", Path("/content/archive"), "drive:runs/formal-stream", session_started=1_000_000.0, session_hours=23.0)
+    rate, start = 5_000.0, 100_000_000
+
+    assert session_target(receipt, rate, start, 10**10, 1_000_000.0) == start + 23 * 3600 * 5_000
+    assert session_target(receipt, rate, start, 10**10, 1_000_000.0 + 22 * 3600) == start + 3600 * 5_000
+    assert session_target(receipt, rate, start, 10**10, 1_000_000.0 + 24 * 3600) == start
+    assert session_target(receipt, rate, start, start + 1_000, 1_000_000.0) == start + 1_000
