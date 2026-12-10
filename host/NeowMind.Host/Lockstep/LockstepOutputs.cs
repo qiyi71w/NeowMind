@@ -21,16 +21,28 @@ internal sealed class LockstepOutputs : IDisposable
     public static LockstepOutputs Open(string recordDir, LockstepRecord record, string? captureOut, string? framesOut)
     {
         (string Path, FileIdentity Id)[] inputs = record.Files.Select(static path => (path, FileIdentity.OfExisting(path))).ToArray();
+        // 两个输出的路径先都认清，再打开任何一个：认不出的路径（例如空串）不会留下已经建好的另一个输出。
+        var wanted = new List<(string Flag, string Output, string FullPath)>();
+        foreach ((string flag, string? output) in (ReadOnlySpan<(string, string?)>)[("--capture-out", captureOut), ("--frames-out", framesOut)])
+        {
+            if (output == null)
+            {
+                continue;
+            }
+            try
+            {
+                wanted.Add((flag, output, Path.GetFullPath(output)));
+            }
+            catch (ArgumentException e)
+            {
+                throw new HostFailure(ExitCode.Usage, $"{flag} 不是一个能用的路径：{e.Message}");
+            }
+        }
         var opened = new List<(string Flag, string FullPath, bool Created, FileStream Stream, FileIdentity Id)>();
         try
         {
-            foreach ((string flag, string? output) in (ReadOnlySpan<(string, string?)>)[("--capture-out", captureOut), ("--frames-out", framesOut)])
+            foreach ((string flag, string output, string full) in wanted)
             {
-                if (output == null)
-                {
-                    continue;
-                }
-                string full = Path.GetFullPath(output);
                 bool existed = File.Exists(full);
                 FileStream stream;
                 try

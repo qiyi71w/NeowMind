@@ -83,6 +83,23 @@ public class LockstepOutputTests
     }
 
     [Fact]
+    public void 另一个输出是空路径时_以用法错误拒绝_不留下已经建好的输出_记录不变()
+    {
+        using TemporaryDirectory work = new();
+        string record = WriteRecord(work.Path);
+        string events = Path.Combine(record, "events.jsonl.gz");
+        byte[] original = SHA256.HashData(File.ReadAllBytes(events));
+        string capture = Path.Combine(work.Path, "host.jsonl");
+
+        HostRun run = HostRun.Execute(["lockstep", "--record", record, "--until-seq", $"{UntilSeq}", "--capture-out", capture, "--frames-out", ""]);
+
+        Assert.True(run.ExitCode == 2, $"退出码 {run.ExitCode}\n{run.Error}");
+        Assert.Contains("--frames-out", run.Error);
+        Assert.False(File.Exists(capture));
+        Assert.Equal(original, SHA256.HashData(File.ReadAllBytes(events)));
+    }
+
+    [Fact]
     public void 两个输出各自独立时照常重走_比对输入有开头和结尾_帧哈希写出来_记录不变()
     {
         using TemporaryDirectory work = new();
