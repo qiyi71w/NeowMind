@@ -109,14 +109,20 @@ internal static class ScenarioChecks
     // ---------- 整局 ----------
 
     // 打得过一切的玩家（每场战斗敌人的生命压到 1）从一场精英战开始，随机打完整局：三幕、换幕、每幕的 Boss，打赢最后一个 Boss 是通关。
-    // 进阶 10 最后一幕有两个 Boss：打赢第一个只报那一个 Boss，这一局接着走到第二个，打赢它才通关。
-    private static JsonObject WholeRun(Scenario scenario, int ascension)
+    // finishRun 时照对拍重走的打法，打赢最终 Boss 之后接着走到游戏宣布通关。
+    private static SubRun PlayWholeRun(Scenario scenario, int ascension, bool finishRun = false)
     {
-        SubRun run = scenario.Play($"a{ascension}", static (s, _) =>
+        return scenario.Play($"a{ascension}", static (s, _) =>
         {
             Mighty(s);
             Enter(s, RoomType.Elite);
-        }, [], stepLimit: 30000, weakEnemies: true, ascension: ascension);
+        }, [], stepLimit: 30000, weakEnemies: true, ascension: ascension, finishRun: finishRun);
+    }
+
+    // 进阶 10 最后一幕有两个 Boss：打赢第一个只报那一个 Boss，这一局接着走到第二个，打赢它才通关。
+    private static JsonObject WholeRun(Scenario scenario, int ascension)
+    {
+        SubRun run = PlayWholeRun(scenario, ascension);
         Outcome outcome = run.Outcome!;
         JsonArray bosses = [];
         foreach ((int step, Fact fact) in ReportedFacts(run))
@@ -154,14 +160,10 @@ internal static class ScenarioChecks
     }
 
     // 对拍重走的打法：打赢最终 Boss 之后照原版接着走那场战斗的终结奖励和最后那个事件，到游戏宣布通关才结束。
-    // 布置同 whole-run，只打开这一个开关（只有 lockstep 命令打开它）。
+    // 只打开这一个开关（只有 lockstep 命令打开它），布置同 whole-run。
     private static JsonObject WholeRunEnding(Scenario scenario)
     {
-        SubRun run = scenario.Play("a0", static (s, _) =>
-        {
-            Mighty(s);
-            Enter(s, RoomType.Elite);
-        }, [], stepLimit: 30000, weakEnemies: true, finishRun: true);
+        SubRun run = PlayWholeRun(scenario, ascension: 0, finishRun: true);
         Outcome outcome = run.Outcome!;
         // 最终 Boss 的事实不再随结局报出，而在打赢之后的下一帧里。
         int finalBoss = ReportedFacts(run).Last(static reported => reported.Fact.Kind == FactKind.DefeatedBoss).Step;
