@@ -721,23 +721,42 @@ def test_sampler_reports_the_longest_attention_count_it_actually_ran():
         assert outputs.attention_count_max == int(net.encoder.plan(batch).attention_count.max())
 
 
+def dangling_long_frame(pointer: int) -> Frame:
+    """过注意力 13 条（超过常用档 10）的帧：第一个候选动作的指针是 pointer，第二个候选动作指向第一个补齐位，悬空。"""
+    frame = Frame(occasion=2, in_combat=False)
+    frame.entity(inputs.PLAYER, HERO)
+    for index in range(8):
+        frame.entity(inputs.POTION, TRINKET, values={0: index})
+    frame.candidate(9, pointer)
+    frame.candidate(9, 9)
+    return frame
+
+
 def test_a_long_frame_with_a_dangling_pointer_leaves_the_other_frames_of_its_forward_alone():
     net = network()
     sampler = SamplingForward(net, entity_limit=ENTITY_LIMIT, candidate_limit=CANDIDATE_LIMIT, common_length=10, fp16=False)
     good = long_frame(2)  # 过注意力 7 条
-    bad = Frame(occasion=2, in_combat=False)  # 过注意力 13 条，超过常用档
-    bad.entity(inputs.PLAYER, HERO)
-    for index in range(8):
-        bad.entity(inputs.POTION, TRINKET, values={0: index})
-    bad.candidate(9, 8)  # 有效指针：第 9 条记录，槽在常用档之外
-    bad.candidate(9, 9)  # 指向第一个补齐位：悬空
-    alone, alone_values, _, _, _ = sampler(batch_of(good, full=True))
+    bad = dangling_long_frame(8)  # 有效指针：第 9 条记录，槽在常用档之外
+    alone = sampler(batch_of(good, full=True))
 
     scores, values, length, dangling, longest = sampler(batch_of(good, bad, full=True))
 
     # 悬空的帧不让这次前向走保底档，也不计入实际最多的条数；它落在补齐长度之外的指针槽按没有指针算，不越界。
     assert (length, dangling, longest) == (10, [False, True], 7)
-    assert torch.allclose(scores[0], alone[0], atol=1e-5) and torch.allclose(values[0], alone_values[0], atol=1e-5)
+    assert torch.allclose(scores[0], alone.scores[0], atol=1e-5) and torch.allclose(values[0], alone.values[0], atol=1e-5)
+
+
+def test_a_pointer_slot_beyond_the_padded_length_counts_as_no_pointer():
+    net = network()
+
+    def score_inputs(pointer: int) -> torch.Tensor:
+        batch = batch_of(long_frame(2), dangling_long_frame(pointer), full=True)
+        with torch.no_grad():
+            outputs = net.outputs(batch, net.encoder.plan(batch), 10, net.static_table(), torch.zeros(2, net.width))
+        return outputs.score_inputs[1]
+
+    # 同一坏帧、同样的槽布局（另一处悬空指针也留着），只把越界的那个指针换成没有指针：打分头的输入相同。
+    assert torch.allclose(score_inputs(8), score_inputs(-1), atol=1e-6)
 
 
 # ---------------------------------------------------------------------------
