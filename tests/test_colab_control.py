@@ -3122,3 +3122,369 @@ def test_a_stream_one_controller_manages_is_left_alone_by_another(world):
 
     request_stop(config)
     queue.join(10)
+
+
+# ---- 审查复现 ----
+
+
+def stop_runtimes(world):
+    """测试收场：还开着的假运行时都当成被停掉，上面的假训练程序随之退出。"""
+    for runtime in (world.root / "runtimes").iterdir():
+        (runtime / ".stopped").touch()
+
+
+def mirror_of(config, stream):
+    return config.home / "runs" / stream / "out"
+
+
+def lose_authorization_once_training_was_pulled(world, config, stream):
+    """这条流的第一个训练段拉到服务器之后，Colab 授权出错、主连接断了：控制端停下等作者，会话和远端训练都还在。"""
+
+    def lose():
+        world.set_colab(sessions_auth=True)
+        for socket in (config.home / "ssh").glob("*.sock"):
+            socket.unlink()
+
+    return soon(lambda: (mirror_of(config, stream) / "segment-0001" / "segment.json").exists(), lose)
+
+
+def crash_in_idle(monkeypatch):
+    """控制端一闲下来（队列空了或者停住了）就没了，会话留在状态里、运行时还开着；返回之后 _idle 换回原样。"""
+    original = colab_control.Controller._idle
+
+    class Crash(Exception):
+        pass
+
+    def crash(self, connection, session):
+        raise Crash
+
+    monkeypatch.setattr(colab_control.Controller, "_idle", crash)
+    return Crash, lambda: monkeypatch.setattr(colab_control.Controller, "_idle", original)
+
+
+def test_the_current_task_cannot_be_cancelled_while_its_training_may_still_run_on_a_held_session(world):
+    """I1(a)：授权出错停下时会话和远端训练都还在，当前任务没确认停训，cancel 要拒绝，队列和 current 不动。"""
+    config = queue_config(world)
+    submit_task(config, "a", "stream-a", target=100000)
+    lose_authorization_once_training_was_pulled(world, config, "stream-a")
+    try:
+        assert bounded(world, colab_control.Controller(config).run) == 0
+        state = controller_state(config)
+        assert "授权" in state["halted"]["reason"] and state["session"]["name"] in world.colab()["sessions"]
+
+        answer = colab_control.main(["cancel", "a", "--config", str(write_config(config))])
+
+        assert answer == 1
+        assert queued(config) == ["a"] and controller_state(config)["current"]["name"] == "a"
+    finally:
+        stop_runtimes(world)
+
+
+def test_an_unconfirmed_stop_after_the_last_task_finished_is_settled_for_that_task_not_the_next(world):
+    """I1(b)：最后一件走完、停会话没确认时它的 ending 还没结算，cancel 要拒绝；resume 之后 ending 只结算给它，后投的
+    另一条流上不会出现它的 finishing/completed。"""
+    world.set_colab(stop_fail=True)
+    config = queue_config(world)
+    path = str(write_config(config))
+    submit_task(config, "a", "stream-a")
+    assert bounded(world, colab_control.Controller(config).run) == 0
+    state = controller_state(config)
+    assert state["session"]["ending"]["outcome"] == "complete" and "没停掉" in state["halted"]["reason"]
+
+    answer = colab_control.main(["cancel", "a", "--config", path])
+    submit_task(config, "b", "stream-b")
+    world.set_colab(stop_fail=False)
+    # 后投的这件真起起来就出错，流上不会因为自己的收场记成走完。
+    (world.root / "fail-trainer").touch()
+    assert colab_control.main(["resume", "--config", path]) == 0
+    assert bounded(world, colab_control.Controller(config).run) == 0
+
+    assert answer == 1
+    assert stream_state(config, "stream-a")["completed"]["target_steps"] == 1000
+    b = config.home / "runs" / "stream-b" / "control.json"
+    if b.exists():
+        assert not json.loads(b.read_text()).get("finishing") and not json.loads(b.read_text()).get("completed")
+
+
+def test_a_stream_whose_session_another_halted_controller_still_holds_is_not_taken_over(world):
+    """I2：控制端 A 因授权出错停下、进程已结束，会话和远端训练还在；另一个控制端 B 管同一条流时要认出这是 A 的现场，
+    报归属冲突，不抢卡、不动这条流的镜像和账本。"""
+    first = queue_config(world)
+    submit_task(first, "a", "shared", target=100000)
+    lose_authorization_once_training_was_pulled(world, first, "shared")
+    try:
+        assert bounded(world, colab_control.Controller(first).run) == 0
+        assert controller_state(first)["session"] is not None
+        attempts = len(world.colab()["attempts"])
+        mirror = mirror_of(first, "shared")
+        files = sorted(path.relative_to(mirror).as_posix() for path in mirror.rglob("*"))
+        ledger_path = first.home / "runs" / "shared" / "transfers.json"
+        ledger = ledger_path.read_text() if ledger_path.exists() else None
+        second = queue_config(world, name="other")
+        submit_task(second, "b", "shared", target=200000)
+
+        assert bounded(world, colab_control.Controller(second).run) == 0
+
+        assert len(world.colab()["attempts"]) == attempts
+        assert "shared" in controller_state(second)["halted"]["reason"]
+        assert sorted(path.relative_to(mirror).as_posix() for path in mirror.rglob("*")) == files
+        assert (ledger_path.read_text() if ledger_path.exists() else None) == ledger
+    finally:
+        stop_runtimes(world)
+
+
+def test_the_next_task_on_the_same_stream_does_not_wait_for_a_stuck_final_index_check(world, monkeypatch):
+    """I3：同一条流接连两件（后一件调大目标），前一件在后台的最终索引核对卡住时，后一件照样起训练（"下一件不等它"）。"""
+    gate = threading.Event()
+    read = colab_control.Drive.read
+
+    def stuck_on_the_final_index(self, relative):
+        if relative == "archive.json":
+            gate.wait(60)
+        return read(self, relative)
+
+    monkeypatch.setattr(colab_control.Drive, "read", stuck_on_the_final_index)
+    # 兜底：测试不会一直挂着；控制端要是在等这次核对，后一件要到这时才起。
+    fallback = threading.Timer(20, gate.set)
+    fallback.daemon = True
+    fallback.start()
+    config = queue_config(world)
+    submit_task(config, "first", "shared", target=1000)
+    submit_task(config, "longer", "shared", target=2000)
+    started_while_stuck = []
+
+    def note():
+        started_while_stuck.append(not gate.is_set())
+        gate.set()
+
+    soon(lambda: len(stream_records(config, "shared")) >= 2, note)
+
+    assert bounded(world, colab_control.Controller(config).run) == 0
+
+    assert started_while_stuck == [True]
+
+
+def test_a_resume_after_a_restart_on_a_held_session_launches_the_failed_task_again(world, monkeypatch):
+    """I4：hold 下任务出错停住队列，控制端进程随后没了（会话留着）；修好原因、起新控制端认回会话、resume 一次，要在原会话
+    上用新记号真起一次训练并走完，不能拿上一次留下的退出码又停住。"""
+    failing = world.root / "fail-trainer"
+    failing.touch()
+    config = queue_config(world, policy="hold")
+    path = str(write_config(config))
+    submit_task(config, "flaky", "stream-a")
+    Crash, restore_idle = crash_in_idle(monkeypatch)
+    with pytest.raises(Crash):
+        bounded(world, colab_control.Controller(config).run)
+    restore_idle()
+    state = controller_state(config)
+    assert state["held"] and state["session"]["name"] in world.colab()["sessions"]
+    old_token = state["current"]["launch"]
+    failing.unlink()
+    answers, resumed = [], []
+
+    def resume_while_running():
+        resumed.append(time.time())
+        answers.append(colab_control.main(["resume", "--config", path]))
+
+    def settled():
+        # resume 之后：走完了，或者又停住了（停住的时刻晚于 resume）。
+        state = controller_state(config)
+        return resumed and (state["tasks"] or (state["held"] and state["held"]["at"] > resumed[0]))
+
+    soon(lambda: controller_state(config)["idle_since"], resume_while_running)
+    soon(settled, lambda: request_stop(config))
+
+    assert bounded(world, colab_control.Controller(config).run) == 0
+
+    state = controller_state(config)
+    assert answers == [0]
+    assert [(record["name"], record["outcome"]) for record in state["tasks"]] == [("flaky", "complete")]
+    assert state["tasks"][0]["launch"] != old_token
+    assert [record["result"] for record in stream_records(config, "stream-a")] == ["error", "target_reached"]
+    assert len(world.colab()["attempts"]) == 1
+
+
+def test_a_recorded_session_found_gone_at_restart_counts_as_a_loss_for_the_current_tasks_stream(world):
+    """I5：重启时记着的会话已经没了，按当前任务那条流记一次丢失；连着第 3 次、最新检查点没变就停下等作者，不再抢卡。"""
+    config = queue_config(world)
+    submit_task(config, "a", "s")
+    (entry,) = (config.control_directory / "queue").glob("*.json")
+    checkpoint = mirror_of(config, "s") / "checkpoints" / "checkpoint-000003-resume.pt"
+    checkpoint.parent.mkdir(parents=True)
+    checkpoint.write_text(json.dumps({"steps": 300}))
+    current = {"id": entry.stem, "name": "a", "stream": "s", "launch": f"{entry.stem}.0000abcd", "task": json.loads(entry.read_text())}
+    state = {
+        "session": {"name": "neowmind-g0ne00-1-1", "started_at": time.time() - 60, "phase": "training", "balance_start": None},
+        "current": current,
+        "losses": {"count": 2, "checkpoint": checkpoint.name, "stream": "s"},
+    }
+    (config.control_directory / "control.json").write_text(json.dumps(state))
+
+    assert bounded(world, colab_control.Controller(config).run) == 0
+
+    assert world.colab()["attempts"] == []
+    assert "连续丢了 3 个会话" in controller_state(config)["halted"]["reason"]
+
+
+def test_a_stop_requested_before_starting_on_an_idle_held_session_launches_nothing(world, monkeypatch):
+    """I6：会话层记着一个空闲的 hold 会话、队列里有一件、stop 标记已经在：起控制端时先看 stop，停会话，那件留在队列里，
+    一次训练都不起。"""
+    config = queue_config(world, policy="hold")
+    submit_task(config, "a", "stream-a")
+    Crash, restore_idle = crash_in_idle(monkeypatch)
+    with pytest.raises(Crash):
+        bounded(world, colab_control.Controller(config).run)
+    restore_idle()
+    assert controller_state(config)["session"]["name"] in world.colab()["sessions"]
+    submit_task(config, "b", "stream-b")
+    request_stop(config)
+    launches = []
+    script = colab_control.Connection.script
+
+    def recording(self, body, *arguments, timeout=600):
+        if body == colab_control.LAUNCH_SCRIPT:
+            launches.append(arguments)
+        return script(self, body, *arguments, timeout=timeout)
+
+    monkeypatch.setattr(colab_control.Connection, "script", recording)
+
+    assert bounded(world, colab_control.Controller(config).run) == 0
+
+    assert launches == []
+    assert world.colab()["sessions"] == [] and queued(config) == ["b"]
+    assert "作者要求停下" in controller_state(config)["halted"]["reason"]
+
+
+def test_logs_of_a_training_started_before_the_update_are_still_pulled_after_adoption(world, monkeypatch):
+    """I7(a)：更新之前起的训练，日志在运行时根目录的 train-*.log、没有 train.task；新控制端认回之后照样把它拉回服务器。"""
+    config = world.config(train_arguments=("--target-steps", "3000"))
+    crash_after_launch(monkeypatch, config)
+    state = control_state(config)
+    old = {key: state[key] for key in ("halted", "completed", "session", "sessions", "losses", "grabbing")}
+    for key in ("prepared", "tasks"):
+        old["session"].pop(key, None)
+    (config.run_directory / "control.json").write_text(json.dumps(old))
+    (name,) = world.colab()["sessions"]
+    runtime = world.root / "runtimes" / name
+    (runtime / "train.task").unlink()
+    (runtime / "train-001.log").write_text("pulled before\nwritten after the last pull\n")
+
+    assert bounded(world, colab_control.Controller(config).run) == 0
+
+    pulled = config.run_directory / "sessions" / name / "train-001.log"
+    assert pulled.is_file() and "written after the last pull" in pulled.read_text()
+
+
+def test_pulling_training_logs_does_not_overwrite_the_servers_own_session_logs(world):
+    """I7(b)：运行时上的日志目录里有个同名的 packages.log（运行时上的文件别人也动得了），拉日志不能盖掉服务器会话目录里
+    控制端自己写的那份。"""
+    config = world.config()
+    controller = colab_control.Controller(config)
+    directory = config.run_directory / "sessions" / "neowmind-test-1"
+    directory.mkdir(parents=True)
+    (directory / "packages.log").write_text("written by the server")
+    connection, runtime = open_runtime(world, config)
+    try:
+        logs = runtime / "logs" / config.stream
+        logs.mkdir(parents=True)
+        (logs / "packages.log").write_text("planted on the runtime")
+        controller.pull(connection, directory)
+    finally:
+        connection.close()
+
+    assert (directory / "packages.log").read_text() == "written by the server"
+
+
+@pytest.mark.parametrize("stream", ["s[1]", "s]1", "[s"])
+def test_a_stream_name_rsync_would_take_for_a_wildcard_is_refused_in_configs_and_task_descriptions(world, stream):
+    """I9：rsync 在远端源路径里把方括号当通配符（同一会话上有 s[1] 和 s1 时，拉 s[1] 会拉到 s1 的、按 --delete 删掉自己的）。
+    这样的流名在单流配置和任务描述里都不收。"""
+    legacy = write_config(world.config(stream=stream))
+    with pytest.raises(colab_control.ControlError, match="流名"):
+        colab_control.Config.load(legacy)
+
+    config = queue_config(world)
+    path = config.home / "task.json"
+    path.write_text(json.dumps({"name": "t", "stream": stream, "commit": "0" * 40, "train_arguments": ["--target-steps", "10"]}))
+    assert colab_control.main(["submit", str(path), "--config", str(write_config(config))]) == 1
+    assert queued(config) == []
+
+
+def test_a_restore_interrupted_after_the_training_directory_was_made_keeps_the_mirror(world, monkeypatch):
+    """I10：放回镜像时运行时上的训练目录已经建了、镜像还没传完，控制端没了；重启认回时不能把这个空目录当成更新的拉回来，
+    服务器镜像里的原记录逐字节留着，之后照常接着训。"""
+    config = world.config()
+    record = config.mirror / "segment-0001" / "segment.json"
+    record.parent.mkdir(parents=True)
+    record.write_text(json.dumps({"segment": 1, "stream": config.stream, "result": "stopped", "started_at": 1.0, "ended_at": 2.0, "simulation_steps": 0}))
+    original = record.read_bytes()
+    rsync = colab_control.Connection.rsync
+
+    class Crash(Exception):
+        pass
+
+    def crash_on_the_mirror(self, *arguments, **options):
+        if arguments and arguments[0] == f"{config.mirror}/":
+            raise Crash
+        return rsync(self, *arguments, **options)
+
+    monkeypatch.setattr(colab_control.Connection, "rsync", crash_on_the_mirror)
+    with pytest.raises(Crash):
+        bounded(world, colab_control.Controller(config).run)
+    monkeypatch.setattr(colab_control.Connection, "rsync", rsync)
+    (name,) = world.colab()["sessions"]
+    assert (world.root / "runtimes" / name / "out" / config.stream).is_dir()
+
+    assert bounded(world, colab_control.Controller(config).run) == 0
+
+    assert record.read_bytes() == original
+    assert control_state(config)["completed"] and len(world.colab()["attempts"]) == 1
+
+
+def test_a_current_task_whose_queue_file_cannot_be_read_for_a_moment_is_not_taken_for_cancelled(world):
+    """I11：当前任务的队列文件一时读不了（目录照样可写）：不删它、不记 cancelled、不起后一件；读得了之后认出同一件。"""
+    config = queue_config(world)
+    submit_task(config, "a", "stream-a")
+    submit_task(config, "b", "stream-b")
+    first, _ = sorted((config.control_directory / "queue").glob("*.json"))
+    controller = colab_control.Controller(config)
+    controller.state.data["current"] = {"id": first.stem, "name": "a", "stream": "stream-a", "launch": None, "task": json.loads(first.read_text())}
+    controller.state.save()
+    picked = []
+    first.chmod(0)
+    try:
+        try:
+            picked.append(controller._current_task())
+        except colab_control.ControlError:
+            pass
+    finally:
+        # 当前代码会把读不了的那份当成撤掉、删掉它。
+        if first.exists():
+            first.chmod(0o644)
+    try:
+        assert first.exists()
+        state = controller_state(config)
+        assert state["tasks"] == [] and state["current"]["id"] == first.stem
+        assert not (config.home / "runs" / "stream-b").exists()
+        again = controller._current_task()
+        assert again is not None and again.task["name"] == "a"
+    finally:
+        for worker in [*picked, controller.worker]:
+            if worker is not None:
+                worker.release_claim()
+
+
+def test_status_after_a_release_halt_shows_no_running_task_but_still_the_failed_and_queued_ones(world):
+    """I8：release 下任务出错、会话停了、控制端停下等作者：status 的 session 和 running 都是 null，出错的当前任务和
+    排着的任务照样看得到。"""
+    (world.root / "fail-trainer").touch()
+    config = queue_config(world)
+    submit_task(config, "broken", "stream-a")
+    submit_task(config, "after", "stream-b")
+    assert bounded(world, colab_control.Controller(config).run) == 0
+
+    report = colab_control.status(config)
+
+    assert report["session"] is None and report["running"] is None
+    assert report["state"]["current"]["name"] == "broken" and "退出码 1" in report["state"]["halted"]["reason"]
+    assert "after" in report["queued"]
