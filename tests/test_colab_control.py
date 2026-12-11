@@ -6,6 +6,7 @@ rclone 写的一个本地目录。
 """
 
 import fcntl
+import io
 import json
 import os
 import shutil
@@ -327,6 +328,20 @@ exec rclone "$@"
 '''
 
 
+def pack(path, files, *, gzip):
+    """程序包：files 是 {包里的名字: (内容, 权限)}。宿主包是 .tar.gz，游戏包是 .tar；控制端传上去之后在运行时上解开。"""
+    with tarfile.open(path, "w:gz" if gzip else "w") as archive:
+        for name, (body, mode) in files.items():
+            data = body.encode()
+            info = tarfile.TarInfo(name)
+            info.size, info.mode = len(data), mode
+            archive.addfile(info, io.BytesIO(data))
+
+
+# 假的宿主：核对宿主能载入游戏时只要它打出两行。
+FAKE_HOST = "#!/bin/sh\necho intervention-a\necho intervention-b\n"
+
+
 @pytest.fixture
 def world(tmp_path, monkeypatch):
     """假的 Colab、服务器上的目录和配置。真的 rclone 和 rsync 要装着。"""
@@ -344,13 +359,15 @@ def world(tmp_path, monkeypatch):
     monkeypatch.setenv("FAKE_REMOTE_ROOT", REMOTE_ROOT)
     home = tmp_path / "home"
     (home / "packages").mkdir(parents=True)
-    (home / "packages" / "neowmind-host.tar.gz").write_bytes(b"host package")
-    (home / "packages" / "sts2-v0.111.1.tar").write_bytes(b"game package" * 1000)
+    pack(home / "packages" / "neowmind-host.tar.gz", {"neowmind-host": (FAKE_HOST, 0o755)}, gzip=True)
+    pack(home / "packages" / "sts2-v0.111.1.tar", {"release_info.json": ("{}" + " " * 12000, 0o644)}, gzip=False)
     (home / "key").write_text("key")
     trainer = tools / "trainer"
 
     def setup_runtime(self, connection, directory):
-        connection.run(f"mkdir -p {REMOTE_ROOT}/src/.venv/bin && cp {trainer} {REMOTE_ROOT}/src/.venv/bin/python")
+        # 这件任务的 commit 的代码目录：每个 commit 一个。
+        code = self.config.remote_code
+        connection.run(f"mkdir -p {code}/.venv/bin && cp {trainer} {code}/.venv/bin/python")
         return {"torch": "2.15.0", "triton": "3.6.0"}
 
     monkeypatch.setattr(colab_control.Controller, "setup_runtime", setup_runtime)
@@ -1577,7 +1594,7 @@ def install_trainer(monkeypatch, path):
     """运行时上的训练程序换成 path（world 夹具装的是 FAKE_TRAINER）。"""
 
     def setup_runtime(self, connection, directory):
-        connection.run(f"mkdir -p {REMOTE_ROOT}/src/.venv/bin && cp {path} {REMOTE_ROOT}/src/.venv/bin/python")
+        connection.run(f"mkdir -p {self.config.remote_code}/.venv/bin && cp {path} {self.config.remote_code}/.venv/bin/python")
         return {"torch": "2.15.0", "triton": "3.6.0"}
 
     monkeypatch.setattr(colab_control.Controller, "setup_runtime", setup_runtime)
@@ -2560,3 +2577,548 @@ def test_switching_back_to_a_target_after_the_empty_ledger_was_bound_elsewhere_c
     assert back.upload() is False and back.drive_conflict is not None
 
     assert {path.relative_to(theirs).as_posix(): path.read_text() for path in theirs.rglob("*") if path.is_file()} == before
+
+
+# ---- 任务队列：一个控制端在同一个会话上按顺序做几件任务 ----
+
+
+def queue_config(world, **changes):
+    """控制端配置：不写流名、commit 和参数，它们写在任务描述里。"""
+    return world.config(**{"stream": "", "commit": "", "train_arguments": (), "name": "queue-test", **changes})
+
+
+def submit_task(config, name, stream, target=1000, **extra):
+    path = config.home / "tasks" / f"{name}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"name": name, "stream": stream, "commit": "0" * 40, "train_arguments": ["--target-steps", str(target)], **extra}))
+    return colab_control.submit(config, path)
+
+
+def controller_state(config):
+    return json.loads((config.control_directory / "control.json").read_text())
+
+
+def stream_state(config, stream):
+    return json.loads((config.home / "runs" / stream / "control.json").read_text())
+
+
+def stream_records(config, stream):
+    out = config.home / "runs" / stream / "out"
+    return [json.loads((path / "segment.json").read_text()) for path in sorted(out.glob("segment-*"))]
+
+
+def queued(config):
+    return [json.loads(path.read_text())["name"] for path in sorted((config.control_directory / "queue").glob("*.json"))]
+
+
+def request_stop(config):
+    (config.control_directory / "stop-requested").touch()
+
+
+def kill(world, name):
+    os.system(f"{world.colab_binary} stop -s {name}")
+
+
+def holds(condition):
+    """状态文件还没有、正在换、读到的项还没有时都算不成立。"""
+    try:
+        return bool(condition())
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+def wait_until(condition, timeout=60.0):
+    deadline = time.monotonic() + timeout
+    while not holds(condition):
+        if time.monotonic() > deadline:
+            raise AssertionError("等不到")
+        time.sleep(0.02)
+
+
+def soon(condition, then, *, timeout=60.0):
+    """后台等 condition 成立后做 then（到时限也做，让控制端收场）。"""
+
+    def body():
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline and not holds(condition):
+            time.sleep(0.02)
+        then()
+
+    thread = threading.Thread(target=body, daemon=True)
+    thread.start()
+    return thread
+
+
+def crash_before(monkeypatch, config, method):
+    """控制端在 method 那一步之前没了；之后的 run() 是重启后的那一个。"""
+    original = getattr(colab_control.Controller, method)
+
+    class Crash(Exception):
+        pass
+
+    def crash(self, *arguments, **options):
+        raise Crash
+
+    monkeypatch.setattr(colab_control.Controller, method, crash)
+    with pytest.raises(Crash):
+        colab_control.Controller(config).run()
+    monkeypatch.setattr(colab_control.Controller, method, original)
+
+
+def test_tasks_run_one_after_another_on_one_session_and_release_ends_when_the_queue_is_empty(world):
+    config = queue_config(world)
+    submit_task(config, "first", "stream-a")
+    submit_task(config, "second", "stream-b")
+
+    assert bounded(world, colab_control.Controller(config).run) == 0
+
+    state = controller_state(config)
+    # 一个会话做完两件：中间没停会话、没再抢卡；队列空了停会话。
+    assert len(world.colab()["attempts"]) == 1 and world.colab()["sessions"] == []
+    (session,) = state["sessions"]
+    assert session["outcome"] == "complete" and session["tasks"] == ["first", "second"]
+    assert [(record["name"], record["outcome"]) for record in state["tasks"]] == [("first", "complete"), ("second", "complete")]
+    assert queued(config) == [] and state["current"] is None
+    first, second = stream_records(config, "stream-a"), stream_records(config, "stream-b")
+    assert [record["result"] for record in first + second] == ["target_reached", "target_reached"]
+    # 同一时刻只有一件在跑：第二件在第一件收场之后才起。
+    assert second[0]["started_at"] >= first[-1]["ended_at"]
+    for stream in ("stream-a", "stream-b"):
+        # 每条流照规矩收场：传到 Drive、最终索引核对过；上传账本里没有剩下没传的。
+        assert stream_state(config, stream)["completed"]["target_steps"] == 1000
+        files = drive_files(world, world.config(stream=stream))
+        assert {"segment-0001/segment.json", "segment-0001/records.tar.zst", "archive.json"} <= set(files)
+        ledger = json.loads((config.home / "runs" / stream / "transfers.json").read_text())
+        assert ledger["pulled"] == {} and "segment-0001/records.tar.zst" in ledger["uploaded"]
+
+
+def test_under_release_a_failed_task_stops_the_session_and_halts_with_the_rest_still_queued(world):
+    (world.root / "fail-trainer").touch()
+    config = queue_config(world)
+    submit_task(config, "broken", "stream-a")
+    submit_task(config, "after", "stream-b")
+
+    assert bounded(world, colab_control.Controller(config).run) == 0
+
+    state = controller_state(config)
+    assert "退出码 1" in state["halted"]["reason"] and world.colab()["sessions"] == []
+    assert [entry["outcome"] for entry in state["sessions"]] == ["halt"]
+    # 出错的那件仍是当前任务；后面的没起，都留在队列里。
+    assert state["current"]["name"] == "broken" and queued(config) == ["broken", "after"]
+    assert not (config.home / "runs" / "stream-b").exists()
+
+
+def test_hold_keeps_the_runtime_when_the_queue_empties_takes_new_tasks_reminds_while_idle_and_releases_at_the_limit(world):
+    config = queue_config(world, policy="hold", idle_alert_minutes=0.6 / 60, idle_release_minutes=4 / 60)
+    submit_task(config, "first", "stream-a")
+    controller = colab_control.Controller(config)
+    # 第一件做完、卡空着时投第二件：同一个会话接着做。
+    soon(lambda: controller_state(config)["idle_since"] and not controller_state(config)["sessions"], lambda: submit_task(config, "second", "stream-b"))
+
+    def stop_a_while_after_the_release():
+        time.sleep(1)
+        request_stop(config)
+
+    # 第二件也做完，空到上限放了卡；之后没有任务就不抢卡，过一会儿让控制端停下。
+    soon(lambda: len(controller_state(config)["tasks"]) == 2 and controller_state(config)["sessions"], stop_a_while_after_the_release)
+
+    assert bounded(world, controller.run) == 0
+
+    state = controller_state(config)
+    assert len(world.colab()["attempts"]) == 1 and world.colab()["sessions"] == []
+    (session,) = state["sessions"]
+    assert session["tasks"] == ["first", "second"] and session["outcome"] == "idle"
+    alerts = controller.notifier.alerts
+    assert any("队列空了" in alert for alert in alerts)
+    assert any("计费中" in alert for alert in alerts)
+    assert any("放卡" in alert for alert in alerts)
+    assert all(stream_state(config, stream)["completed"] for stream in ("stream-a", "stream-b"))
+    assert "作者要求停下" in state["halted"]["reason"]
+
+
+def test_under_hold_a_failed_task_stops_only_the_queue_and_keeps_the_runtime_on_the_idle_clock(world):
+    (world.root / "fail-trainer").touch()
+    config = queue_config(world, policy="hold")
+    submit_task(config, "broken", "stream-a")
+    submit_task(config, "after", "stream-b")
+    controller = colab_control.Controller(config)
+    seen = []
+
+    def look_then_stop():
+        seen.append((controller_state(config), list(world.colab()["sessions"])))
+        request_stop(config)
+
+    soon(lambda: controller_state(config)["held"] and controller_state(config)["idle_since"], look_then_stop)
+
+    assert bounded(world, controller.run) == 0
+
+    ((held, sessions),) = seen
+    assert "退出码 1" in held["held"]["reason"] and held["current"]["name"] == "broken"
+    # 卡留着、按空闲计时；后面排着的没接着做。
+    assert held["session"]["name"] in sessions and held["session"]["phase"] == "idle"
+    assert not (config.home / "runs" / "stream-b").exists()
+    assert any("队列停住了" in alert for alert in controller.notifier.alerts)
+    state = controller_state(config)
+    assert "作者要求停下" in state["halted"]["reason"] and world.colab()["sessions"] == []
+    assert queued(config) == ["broken", "after"]
+
+
+def test_under_hold_a_resume_while_the_queue_is_stopped_is_picked_up_by_the_running_controller(world):
+    failing = world.root / "fail-trainer"
+    failing.touch()
+    config = queue_config(world, policy="hold")
+    submit_task(config, "flaky", "stream-a")
+    path = str(write_config(config))
+    answers = []
+
+    def fix_and_resume():
+        failing.unlink()
+        answers.append(colab_control.main(["resume", "--config", path]))
+
+    soon(lambda: controller_state(config)["held"], fix_and_resume)
+    soon(lambda: [record["outcome"] for record in controller_state(config)["tasks"]] == ["complete"], lambda: request_stop(config))
+
+    assert bounded(world, colab_control.Controller(config).run) == 0
+
+    assert answers == [0]
+    state = controller_state(config)
+    assert [(record["name"], record["outcome"]) for record in state["tasks"]] == [("flaky", "complete")]
+    # 没重启控制端、没换会话：同一个会话上再做一次就做成了。
+    assert len(world.colab()["attempts"]) == 1
+    assert [record["result"] for record in stream_records(config, "stream-a")] == ["error", "target_reached"]
+    assert not (config.control_directory / "resume-requested").exists()
+
+
+def test_a_finished_stream_whose_final_index_does_not_check_out_does_not_hold_up_the_next_task(world, monkeypatch):
+    class LosesTheIndexOfStreamA(colab_control.Drive):
+        def upload(self, source, relatives):
+            if self.target.endswith("/runs/stream-a"):
+                relatives = [relative for relative in relatives if relative != "archive.json"]
+            super().upload(source, relatives)
+
+    monkeypatch.setattr(colab_control, "Drive", LosesTheIndexOfStreamA)
+    config = queue_config(world)
+    submit_task(config, "first", "stream-a")
+    submit_task(config, "second", "stream-b")
+    controller = colab_control.Controller(config)
+
+    assert bounded(world, controller.run) == 0
+
+    assert len(world.colab()["attempts"]) == 1 and controller_state(config)["halted"] is None
+    first, second = stream_state(config, "stream-a"), stream_state(config, "stream-b")
+    assert first["completed"] is None and first["finishing"]["target_steps"] == 1000
+    assert second["completed"]["target_steps"] == 1000
+    assert [record["result"] for record in stream_records(config, "stream-b")] == ["target_reached"]
+    assert any("finishing" in alert and "stream-a" in alert for alert in controller.notifier.alerts)
+
+
+def test_adopting_a_session_whose_runtime_already_has_the_streams_training_directory_pulls_it_instead_of_restoring(world, monkeypatch):
+    config = world.config()
+    notes = config.mirror / "notes.json"
+    notes.parent.mkdir(parents=True)
+    notes.write_text("from the mirror")
+    # 控制端放回镜像之后、起训练之前没了；随后运行时上这条流的训练目录里有了比镜像新的东西。
+    crash_before(monkeypatch, config, "launch")
+    (name,) = world.colab()["sessions"]
+    on_runtime = world.root / "runtimes" / name / "out" / config.stream / "notes.json"
+    assert on_runtime.read_text() == "from the mirror"
+    on_runtime.write_text("newer, written on the runtime")
+
+    assert bounded(world, colab_control.Controller(config).run) == 0
+
+    assert notes.read_text() == "newer, written on the runtime"
+    assert on_runtime.read_text() == "newer, written on the runtime"
+    assert control_state(config)["completed"] and len(world.colab()["attempts"]) == 1
+
+
+def test_adopting_a_session_whose_training_directory_cannot_be_pulled_halts_without_restoring(world, monkeypatch):
+    config = world.config()
+    crash_before(monkeypatch, config, "launch")
+    (name,) = world.colab()["sessions"]
+    out = world.root / "runtimes" / name / "out" / config.stream
+    # 服务器上的镜像这时有了比运行时上新的检查点：拉不得，也不拿镜像去盖运行时上的。
+    newer = config.mirror / "checkpoints" / "checkpoint-000009-resume.pt"
+    newer.parent.mkdir(parents=True)
+    newer.write_text(json.dumps({"steps": 900}))
+
+    assert bounded(world, colab_control.Controller(config).run) == 0
+
+    assert "没有放回镜像" in control_state(config)["halted"]["reason"] and world.colab()["sessions"] == []
+    assert out.is_dir() and not (out / "checkpoints" / newer.name).exists() and not list(out.glob("segment-*"))
+
+
+def test_adopting_a_session_without_the_streams_training_directory_restores_the_mirror(world, monkeypatch):
+    config = world.config(train_arguments=("--target-steps", "2000"))
+    checkpoint = config.mirror / "checkpoints" / "checkpoint-000003-resume.pt"
+    checkpoint.parent.mkdir(parents=True)
+    checkpoint.write_text(json.dumps({"steps": 300}))
+    # 控制端在放回镜像之前没了：运行时上还没有这条流的训练目录。
+    crash_before(monkeypatch, config, "restore")
+    (name,) = world.colab()["sessions"]
+    assert not (world.root / "runtimes" / name / "out").exists()
+
+    assert bounded(world, colab_control.Controller(config).run) == 0
+
+    assert control_state(config)["completed"] and len(world.colab()["attempts"]) == 1
+    assert segment_records(config)[0]["started_from"] == checkpoint.name
+
+
+def test_a_lost_session_is_replaced_only_while_there_is_work_and_training_goes_on_from_the_last_checkpoint(world):
+    config = queue_config(world, policy="hold")
+    submit_task(config, "long", "stream-a", target=4000)
+    pulled = config.home / "runs" / "stream-a" / "out" / "checkpoints"
+    controller = colab_control.Controller(config)
+
+    def lose_sessions():
+        # 拉到两份检查点之后会话丢了：队列里有活，换一台从最新的检查点接着训。
+        wait_until(lambda: world.colab()["sessions"] and len(list(pulled.iterdir())) >= 2)
+        kill(world, world.colab()["sessions"][0])
+        # 做完了、卡空着的时候又丢了会话：队列里没有活，不另抢。
+        wait_until(lambda: controller_state(config)["tasks"] and controller_state(config)["idle_since"])
+        kill(world, controller_state(config)["session"]["name"])
+        wait_until(lambda: len(controller_state(config)["sessions"]) == 2)
+        time.sleep(1)
+        request_stop(config)
+
+    threading.Thread(target=lose_sessions, daemon=True).start()
+
+    assert bounded(world, controller.run) == 0
+
+    state = controller_state(config)
+    assert [entry["outcome"] for entry in state["sessions"]] == ["lost", "lost"] and len(world.colab()["attempts"]) == 2
+    records = stream_records(config, "stream-a")
+    assert records[-1]["result"] == "target_reached" and records[-1]["started_from"] is not None
+    assert any("不另抢" in alert for alert in controller.notifier.alerts)
+
+
+def test_sessions_lost_in_a_row_are_counted_for_the_stream_of_the_current_task(world):
+    config = queue_config(world)
+    # 之前接连丢的两个会话做的是另一条流的任务。
+    config.control_directory.mkdir(parents=True)
+    (config.control_directory / "control.json").write_text(json.dumps({"losses": {"count": 2, "checkpoint": None, "stream": "stream-a"}}))
+    submit_task(config, "other", "stream-b")
+    killed = []
+
+    def kill_the_first_session():
+        killed.append(controller_state(config)["session"]["name"])
+        kill(world, killed[0])
+
+    soon(lambda: controller_state(config)["session"], kill_the_first_session)
+
+    assert bounded(world, colab_control.Controller(config).run) == 0
+
+    state = controller_state(config)
+    assert killed and state["halted"] is None
+    assert [entry["outcome"] for entry in state["sessions"]] == ["lost", "complete"]
+    assert stream_state(config, "stream-b")["completed"]
+
+
+def test_tasks_with_their_own_commits_and_host_packages_keep_their_directories_and_each_package_goes_up_once(world, monkeypatch):
+    config = queue_config(world)
+    pack(config.home / "packages" / "other-host.tar.gz", {"neowmind-host": (FAKE_HOST + "echo other\n", 0o755)}, gzip=True)
+    sent, prepared = [], []
+    rsync, setup = colab_control.Connection.rsync, colab_control.Controller.setup_runtime
+
+    def recording_rsync(self, *arguments, **options):
+        # 只数服务器上的源文件：目标（root@colab-runtime:/content/<包名>）也以包名结尾。
+        sent.extend(Path(argument).name for argument in arguments if argument.endswith((".tar.gz", ".tar")) and not argument.startswith(colab_control.SSH_HOST))
+        return rsync(self, *arguments, **options)
+
+    def recording_setup(self, connection, directory):
+        prepared.append(self.config.commit)
+        return setup(self, connection, directory)
+
+    monkeypatch.setattr(colab_control.Connection, "rsync", recording_rsync)
+    monkeypatch.setattr(colab_control.Controller, "setup_runtime", recording_setup)
+    one, two = "1" * 40, "2" * 40
+    submit_task(config, "first", "stream-a", commit=one)
+    submit_task(config, "second", "stream-b", commit=two, host_package="other-host.tar.gz")
+    submit_task(config, "third", "stream-c", commit=one)
+
+    assert bounded(world, colab_control.Controller(config).run) == 0
+
+    (name,) = [entry["name"] for entry in controller_state(config)["sessions"]]
+    runtime = world.root / "runtimes" / name
+    # 每个 commit 一个代码目录、一个会话里只装一次；准备后面的不清掉前面的。
+    assert prepared == [one, two]
+    assert sorted(path.name for path in (runtime / "code").iterdir()) == [one, two]
+    # 每份宿主包解到自己的目录、一个会话里只传一次；游戏包每个会话传一次。
+    hosts = list((runtime / "hosts").iterdir())
+    assert len(hosts) == 2 and all((host / "neowmind-host").is_file() for host in hosts)
+    assert sorted(sent) == ["neowmind-host.tar.gz", "other-host.tar.gz", "sts2-v0.111.1.tar"]
+    assert all(stream_state(config, stream)["completed"] for stream in ("stream-a", "stream-b", "stream-c"))
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"commit": "0123abc"},
+        {"stream": "a/b"},
+        {"name": ".."},
+        {"train_arguments": ["--run-kind", "trial"]},
+        {"train_arguments": ["--target-steps", "10", "--out", "/tmp/x"]},
+        {"train_arguments": ["--target-steps", "10", "--fork-from=a.pt"]},
+        {"host_package": "../secrets/kuma-push-url"},
+        {"gpu": "A100"},
+    ],
+)
+def test_submit_refuses_a_task_description_that_breaks_the_rules_and_queues_nothing(world, change):
+    config = queue_config(world)
+    path = config.home / "task.json"
+    path.write_text(json.dumps({"name": "t", "stream": "s", "commit": "0" * 40, "train_arguments": ["--target-steps", "10"], **change}))
+
+    assert colab_control.main(["submit", str(path), "--config", str(write_config(config))]) == 1
+
+    assert queued(config) == []
+
+
+def test_submit_finds_fork_from_next_to_the_task_description_and_refuses_a_name_already_used(world):
+    config = queue_config(world)
+    path = config.home / "tasks" / "trial.json"
+    path.parent.mkdir()
+    path.write_text(json.dumps({
+        "name": "trial",
+        "stream": "trial-1",
+        "commit": "0" * 40,
+        "train_arguments": ["--target-steps", "10"],
+        "fork_from": "../runs/screen/out/checkpoints/checkpoint-000042-evaluation.pt",
+    }))  # fmt: skip
+    config_path = str(write_config(config))
+
+    assert colab_control.main(["submit", str(path), "--config", config_path]) == 0
+    assert colab_control.main(["submit", str(path), "--config", config_path]) == 1
+
+    assert queued(config) == ["trial"]
+    (entry,) = [json.loads(item.read_text()) for item in (config.control_directory / "queue").glob("*.json")]
+    expected = config.home / "runs" / "screen" / "out" / "checkpoints" / "checkpoint-000042-evaluation.pt"
+    assert Path(entry["fork_from"]).resolve() == expected.resolve()
+    # 单流配置没有队列。
+    assert colab_control.main(["submit", str(path), "--config", str(write_config(world.config()))]) == 1
+
+
+def test_cancel_takes_back_only_a_task_that_has_not_started(world):
+    config = queue_config(world)
+    submit_task(config, "running", "stream-a", target=100000)
+    submit_task(config, "waiting", "stream-b")
+    path = str(write_config(config))
+    answers = []
+
+    def cancel_both_then_stop():
+        answers.append(colab_control.main(["cancel", "running", "--config", path]))
+        answers.append(colab_control.main(["cancel", "waiting", "--config", path]))
+        request_stop(config)
+
+    soon(lambda: controller_state(config)["session"]["phase"] == "training", cancel_both_then_stop)
+
+    assert bounded(world, colab_control.Controller(config).run) == 0
+
+    assert answers == [1, 0]
+    state = controller_state(config)
+    # 正在做的那件按正常停下的方式停了，仍在队列里；撤掉的那件没起。
+    assert "作者要求停下" in state["halted"]["reason"] and queued(config) == ["running"]
+    assert stream_records(config, "stream-a")[-1]["result"] == "stopped"
+    assert not (config.home / "runs" / "stream-b").exists()
+
+
+def test_status_shows_the_policy_the_session_the_running_and_queued_tasks_and_how_long_it_has_been_idle(world):
+    config = queue_config(world, policy="hold")
+    submit_task(config, "first", "stream-a", target=4000)
+    submit_task(config, "second", "stream-b")
+    reports = []
+    soon(
+        lambda: controller_state(config)["session"]["phase"] == "training" and controller_state(config)["current"]["name"] == "first",
+        lambda: reports.append(colab_control.status(config)),
+    )
+
+    def look_then_stop():
+        reports.append(colab_control.status(config))
+        request_stop(config)
+
+    soon(lambda: controller_state(config)["idle_since"] and len(controller_state(config)["tasks"]) == 2, look_then_stop)
+
+    assert bounded(world, colab_control.Controller(config).run) == 0
+
+    running, idle = reports
+    assert running["policy"] == "hold" and running["running"] == "first" and running["queued"] == ["second"]
+    assert running["session"]["name"] == idle["session"]["name"] and running["idle_minutes"] is None
+    assert running["stream"] == "stream-a" and {"newest_checkpoint", "pending_uploads", "uploaded"} <= set(running)
+    assert idle["running"] is None and idle["queued"] == [] and idle["idle_minutes"] is not None
+
+
+def test_a_restart_before_the_next_task_launched_does_not_credit_it_with_the_previous_tasks_exit_code(world, monkeypatch):
+    config = queue_config(world)
+    submit_task(config, "first", "stream-a")
+    submit_task(config, "second", "stream-b")
+    launch = colab_control.Controller.launch
+
+    class Crash(Exception):
+        pass
+
+    def crash_before_the_second(self, connection, session):
+        if self.config.stream == "stream-b":
+            raise Crash
+        return launch(self, connection, session)
+
+    # 第一件走完了，第二件准备好、起训练之前控制端没了：运行时上留着第一件的退出码 0。
+    monkeypatch.setattr(colab_control.Controller, "launch", crash_before_the_second)
+    with pytest.raises(Crash):
+        bounded(world, colab_control.Controller(config).run)
+    monkeypatch.setattr(colab_control.Controller, "launch", launch)
+
+    assert bounded(world, colab_control.Controller(config).run) == 0
+
+    state = controller_state(config)
+    assert len(world.colab()["attempts"]) == 1
+    assert [(record["name"], record["outcome"]) for record in state["tasks"]] == [("first", "complete"), ("second", "complete")]
+    assert [record["result"] for record in stream_records(config, "stream-b")] == ["target_reached"]
+    assert stream_state(config, "stream-b")["completed"]["target_steps"] == 1000
+
+
+def test_an_old_format_state_with_a_running_session_is_taken_over_by_the_updated_controller(world, monkeypatch):
+    config = world.config(train_arguments=("--target-steps", "3000"))
+    crash_after_launch(monkeypatch, config)
+    # 换成更新之前的样子：状态里只有旧的那几项，运行时上的训练不带任务的记号。
+    state = control_state(config)
+    old = {key: state[key] for key in ("halted", "completed", "session", "sessions", "losses", "grabbing")}
+    for key in ("prepared", "tasks"):
+        old["session"].pop(key, None)
+    (config.run_directory / "control.json").write_text(json.dumps(old))
+    (name,) = world.colab()["sessions"]
+    (world.root / "runtimes" / name / "train.task").unlink()
+    assert colab_control.status(config)["running"] == config.stream
+
+    assert bounded(world, colab_control.Controller(config).run) == 0
+
+    assert len(world.colab()["attempts"]) == 1
+    assert [entry["outcome"] for entry in control_state(config)["sessions"]] == ["complete"]
+    assert [record["result"] for record in segment_records(config)] == ["target_reached"]
+
+
+def test_a_stream_one_controller_manages_is_left_alone_by_another(world):
+    world.set_colab(fail_first=10_000)
+    single = world.config()
+    running = threading.Thread(target=colab_control.Controller(single).run, daemon=True)
+    running.start()
+    wait_until(lambda: world.colab()["attempts"])
+    config = queue_config(world)
+    submit_task(config, "same-stream", single.stream)
+
+    # 单流配置的控制端正管着这条流：这件任务做不了，控制端停下等作者，一台都不抢。
+    assert colab_control.Controller(config).run() == 0
+
+    assert f"另一个控制端正管着 {single.stream}" in controller_state(config)["halted"]["reason"]
+    assert len({name.rsplit("-", 2)[0] for name in world.colab()["attempts"]}) == 1
+    request_stop(single)
+    running.join(10)
+
+    # 反过来：控制端配置的控制端管着这条流时，单流配置的控制端起不来。
+    colab_control.resume(single)
+    colab_control.resume(config)
+    queue = threading.Thread(target=colab_control.Controller(config).run, daemon=True)
+    queue.start()
+    wait_until(lambda: len({name.rsplit("-", 2)[0] for name in world.colab()["attempts"]}) == 2)
+
+    assert colab_control.Controller(single).run() == 1
+
+    request_stop(config)
+    queue.join(10)

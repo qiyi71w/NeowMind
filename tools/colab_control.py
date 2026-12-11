@@ -1,17 +1,22 @@
 #!/usr/bin/env python3
-"""从一台常开的服务器管 Colab 上的一遍训练。
+"""从一台常开的服务器管 Colab 上的训练：一个控制端管一个任务队列，同一个会话上按顺序一件件做训练类任务。
 
 抢运行时，传宿主包和游戏包，按 commit 取代码，起训练或从检查点接着训；训练中定时把训练目录和训练程序自己归档出的
-存档拉到服务器，存档再用 rclone 传到 Google Drive；会话开到配置的时长时按正常停下的方式换一台。Colab 上不放任何凭据：
-Colab 的令牌、Drive 的授权和通知地址都只在服务器上。只用标准库。做法和配置见 docs/colab-runs.md。
+存档拉到服务器，存档再用 rclone 传到 Google Drive；会话开到配置的时长时按正常停下的方式换一台。一件任务做完，同一个
+会话上接着做下一件；队列空了按策略放卡（release）或留着卡等下一件（hold）。Colab 上不放任何凭据：Colab 的令牌、
+Drive 的授权和通知地址都只在服务器上。只用标准库。做法和配置见 docs/colab-runs.md。
 
     python3 tools/colab_control.py run --config <配置文件>
     python3 tools/colab_control.py status|stop|resume --config <配置文件>
+    python3 tools/colab_control.py submit <任务描述> --config <控制端配置>
+    python3 tools/colab_control.py cancel <任务名> --config <控制端配置>
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
+import dataclasses
 import fcntl
 import hashlib
 import json
@@ -80,25 +85,20 @@ fi
 echo "image=$(tr '\0' '\n' < /proc/1/environ 2>/dev/null | sed -n 's/^COLAB_RELEASE_TAG=//p')"
 """
 
-# 运行时上：按 commit 从公开仓库取代码（训练段记录里的 commit 才是真的），解开宿主包和游戏包，装 uv 和依赖，
-# 核对 torch 能用显卡、宿主能载入游戏。
+# 运行时上：按 commit 从公开仓库取代码（训练段记录里的 commit 才是真的）到这个 commit 自己的目录，装 uv 和依赖，核对
+# torch 能用显卡。每个 commit 一个目录、各装各的依赖；只重做这一个目录，别的任务准备好的不动。
 SETUP_SCRIPT = r"""
 set -euo pipefail
-root=$1 repository=$2 commit=$3 host_package=$4 game_package=$5
-cd "$root"
-rm -rf src host game
-git init -q src
-git -C src fetch -q --depth 1 "$repository" "$commit"
-git -C src checkout -q --detach FETCH_HEAD
-test "$(git -C src rev-parse HEAD)" = "$commit"
-mkdir -p host game
-tar -xzf "$host_package" -C host
-tar -xf "$game_package" -C game
-rm -f "$host_package" "$game_package"
-chmod +x host/neowmind-host
+repository=$1 commit=$2 code=$3
+rm -rf "$code"
+mkdir -p "$(dirname "$code")"
+git init -q "$code"
+git -C "$code" fetch -q --depth 1 "$repository" "$commit"
+git -C "$code" checkout -q --detach FETCH_HEAD
+test "$(git -C "$code" rev-parse HEAD)" = "$commit"
 command -v uv >/dev/null || curl -LsSf https://astral.sh/uv/install.sh | sh >/dev/null
 export PATH=$HOME/.local/bin:$PATH
-cd src
+cd "$code"
 uv sync --no-dev --frozen -q
 .venv/bin/python - <<'PY'
 import importlib.metadata
@@ -110,27 +110,50 @@ except importlib.metadata.PackageNotFoundError:
     print("triton=")
 print("cuda_available=" + str(torch.cuda.is_available()))
 PY
-NEOWMIND_GAME_DIR="$root/game" "$root/host/neowmind-host" list-interventions | tail -2
 echo SETUP_OK
 """
 
-# 运行时上：后台起训练命令，脱离这条 SSH；记下外层脚本和训练程序的进程号，训练程序退出时把退出码写进 train.exit。存档
-# 目录是暂存区（NEOWMIND_ARCHIVE_STAGING=1）：包由服务器拉走，换会话后新运行时上没有，归档不核对它们都在。
+# 运行时上：解开传上来、比过 SHA-256 的程序包。游戏包解到 <根目录>/game；宿主包解到它自己的目录（按包的 SHA-256 分），
+# 再核对宿主能载入游戏（游戏包先解）。只重做这一个目录，别的任务准备好的不动。
+PACKAGE_SCRIPT = r"""
+set -euo pipefail
+root=$1 package=$2 target=$3 kind=$4
+rm -rf "$target"
+mkdir -p "$target"
+if [ "$kind" = host ]; then
+  tar -xzf "$package" -C "$target"
+  rm -f "$package"
+  chmod +x "$target/neowmind-host"
+  NEOWMIND_GAME_DIR="$root/game" "$target/neowmind-host" list-interventions | tail -2
+else
+  tar -xf "$package" -C "$target"
+  rm -f "$package"
+fi
+echo PACKAGE_OK
+"""
+
+# 运行时上：后台起训练命令，脱离这条 SSH；记下外层脚本和训练程序的进程号，训练程序退出时把退出码写进 train.exit。
+# train.task 记着这一次起的是哪件任务的哪一次（控制端给的记号）：认回会话时只认当前任务这一次起的，上一件留下的退出码
+# 不算到它头上。存档目录是暂存区（NEOWMIND_ARCHIVE_STAGING=1）：包由服务器拉走，换会话后新运行时上没有，归档不核对
+# 它们都在。
 LAUNCH_SCRIPT = r"""
 set -euo pipefail
-root=$1 log=$2
-shift 2
+root=$1 code=$2 log=$3 task=$4
+shift 4
 rm -f "$root/train.exit" "$root/train.pid" "$root/train.runner"
+printf '%s' "$task" > "$root/train.task.tmp"
+mv "$root/train.task.tmp" "$root/train.task"
+mkdir -p "$(dirname "$log")"
 cat > "$root/run-train.sh" <<'EOF'
 echo $$ > "$NWM_ROOT/train.runner"
-cd "$NWM_ROOT/src"
+cd "$NWM_CODE"
 .venv/bin/python -m neowmind.train "$@" > "$NWM_LOG" 2>&1 &
 echo $! > "$NWM_ROOT/train.pid"
 wait $!
 echo $? > "$NWM_ROOT/train.exit.tmp"
 mv "$NWM_ROOT/train.exit.tmp" "$NWM_ROOT/train.exit"
 EOF
-NWM_ROOT=$root NWM_LOG=$log NEOWMIND_GAME_DIR=$root/game NEOWMIND_ARCHIVE_DIR=$root/archive NEOWMIND_ARCHIVE_STAGING=1 \
+NWM_ROOT=$root NWM_CODE=$code NWM_LOG=$log NEOWMIND_GAME_DIR=$root/game NEOWMIND_ARCHIVE_DIR=$root/archive NEOWMIND_ARCHIVE_STAGING=1 \
   NEOWMIND_DRIVE_RECEIPT=$root/drive-check.json \
   setsid nohup bash "$root/run-train.sh" "$@" </dev/null >/dev/null 2>&1 &
 for _ in $(seq 300); do [ -s "$root/train.pid" ] && break; sleep 0.1; done
@@ -155,12 +178,18 @@ os.replace(path + ".tmp", path)
 PY
 """
 
-# 运行时上：第一行是训练命令的状态：exit <退出码>、running、vanished（进程没了也没留下退出码）、absent（没起过）。训练
-# 程序刚退出、外层脚本还没写下退出码的那一刻也算 running。第二行是已经写下记录的最新训练段（没有就空着）。
+# 运行时上：第一行是当前任务训练命令的状态：exit <退出码>、running、vanished（进程没了也没留下退出码）、absent（这件
+# 任务的这一次没起过）。train.task 记的不是给的记号时，那些文件是别的任务（或者这件任务之前那一次）留下的，算 absent；
+# 没有 train.task 的是更新之前的控制端起的，只在记号是空的（状态里还没记过记号）时认。训练程序刚退出、外层脚本还没写下
+# 退出码的那一刻也算 running。第二行是已经写下记录的最新训练段（没有就空着）。
 POLL_SCRIPT = r"""
-root=$1 out=$2
+root=$1 out=$2 task=$3
 alive() { [ -s "$1" ] && kill -0 "$(cat "$1")" 2>/dev/null; }
-if [ -f "$root/train.exit" ]; then echo "exit $(cat "$root/train.exit")"
+if [ -f "$root/train.task" ]; then [ "$(cat "$root/train.task")" = "$task" ] && mine=1 || mine=
+else [ -z "$task" ] && mine=1 || mine=
+fi
+if [ -z "$mine" ]; then echo absent
+elif [ -f "$root/train.exit" ]; then echo "exit $(cat "$root/train.exit")"
 elif alive "$root/train.pid" || alive "$root/train.runner"; then echo running
 # 外层脚本可能刚在上面两次查看之间写下退出码、退出了：再看一次退出码，才算不见了。
 elif [ -f "$root/train.exit" ]; then echo "exit $(cat "$root/train.exit")"
@@ -185,12 +214,13 @@ while IFS= read -r -d '' directory; do
 done
 """
 
-# 运行时上：补做训练程序收场时没做成的归档。运行时上的存档目录是暂存区（包由服务器拉走），和起训练时一样标明，归档不核对
-# 归档索引列着的包都在那里。
+# 运行时上：补做训练程序收场时没做成的归档，用这件任务的 commit 的代码目录（更新之前的控制端准备的会话里代码在
+# <根目录>/src）。运行时上的存档目录是暂存区（包由服务器拉走），和起训练时一样标明，归档不核对归档索引列着的包都在那里。
 ARCHIVE_SCRIPT = r"""
 set -euo pipefail
-root=$1 out=$2
-cd "$root/src"
+root=$1 out=$2 code=$3
+[ -x "$code/.venv/bin/python" ] || code=$root/src
+cd "$code"
 NEOWMIND_ARCHIVE_DIR="$root/archive" NEOWMIND_ARCHIVE_STAGING=1 .venv/bin/python -m neowmind.retention archive --out "$out" >/dev/null
 """
 
@@ -211,10 +241,21 @@ class AuthError(ControlError):
     """Colab 授权出错：不再列会话、不再发请求、不停会话（停了也确认不了），停下等作者。"""
 
 
-def check_stream_name(stream: str) -> str:
-    if not stream or stream in (".", "..") or STREAM_FORBIDDEN & set(stream):
-        raise ControlError(f"流名要能当一层目录的名字：{stream!r}")
-    return stream
+class TaskHalt(ControlError):
+    """当前这件任务做不下去（不是整个控制端的事）：策略为 hold 时只停住队列，release 时停下等作者。"""
+
+
+def check_name(value: object, what: str = "流名") -> str:
+    """流名、任务名、控制端的名字都要能当一层目录的名字。"""
+    if not isinstance(value, str) or not value or value in (".", "..") or STREAM_FORBIDDEN & set(value):
+        raise ControlError(f"{what}要能当一层目录的名字：{value!r}")
+    return value
+
+
+def _arguments(value: object) -> tuple[str, ...]:
+    if not isinstance(value, (list, tuple)) or not all(isinstance(argument, str) for argument in value):
+        raise ControlError("train_arguments 要写成字符串的列表")
+    return tuple(value)
 
 
 def safe_relative(name: str) -> bool:
@@ -318,18 +359,33 @@ def judge_exit(code: int, record: dict | None, requested: str | None, reached: i
     return "complete", f"{where} 以 {result} 收场，检查点走到 {reached}，训练命令走完了"
 
 
+# 任务描述里能写的项；不写 host_package 用控制端配置里的。
+TASK_FIELDS = ("name", "stream", "commit", "train_arguments", "fork_from", "host_package")
+POLICIES = ("release", "hold")
+
+
 @dataclass(frozen=True)
 class Config:
-    """一遍训练在服务器上的配置。路径是相对配置文件所在目录的。"""
+    """服务器上的配置，路径是相对配置文件所在目录的。有两种：
 
-    stream: str
-    commit: str
-    train_arguments: tuple[str, ...]
-    home: Path  # 服务器上控制端的目录：packages/、runs/<流名>/、ssh/
-    drive: str  # rclone 的目标，例如 neowmind-drive:NeowMind；这一遍放在它下面的 runs/<流名>/
+    - 控制端配置（写了 name）：管一个任务队列。账号、抢卡、会话、连接、Drive、通知、程序包、仓库、运行时根目录和策略写在
+      这里；每件任务的流名、commit、训练命令的参数、fork_from（和可选的宿主包）写在任务描述里，用 submit 投进队列。
+    - 单流配置（写了 stream、没写 name）：更新之前的写法，当成只有一件训练任务、策略为 release 的队列。
+
+    控制端给每件任务用的是控制端配置换上任务描述那几项之后的一份（for_task），和单流配置一样有流名。"""
+
+    home: Path  # 服务器上控制端的目录：packages/、runs/<流名>/、controllers/<名字>/、ssh/
+    drive: str  # rclone 的目标，例如 neowmind-drive:NeowMind；每条流放在它下面的 runs/<流名>/
     identity: Path  # 给 colab ssh 的私钥
-    push_url_file: Path | None = None  # 放 Uptime Kuma push 地址的文件；没有就不推
+    stream: str = ""
+    commit: str = ""
+    train_arguments: tuple[str, ...] = ()
     fork_from: Path | None = None  # 分出的试跑的来源：服务器上另一条运行的一份检查点；控制端传到运行时上、给 --fork-from
+    name: str | None = None  # 控制端的名字：会话层的状态和队列在 <home>/controllers/<名字>/ 下；单流配置不写
+    policy: str = "release"  # 队列空了：release 放卡、控制端结束；hold 留着卡等下一件
+    idle_alert_minutes: float = 20.0  # hold 时卡空着，每隔这么久通知一次
+    idle_release_minutes: float = 60.0  # hold 时卡空了这么久就放掉
+    push_url_file: Path | None = None  # 放 Uptime Kuma push 地址的文件；没有就不推
     host_package: str = "neowmind-host.tar.gz"
     game_package: str = "sts2-v0.111.1.tar"
     gpu: str = "G4"
@@ -354,6 +410,8 @@ class Config:
     @classmethod
     def load(cls, path: Path) -> Config:
         raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ControlError("配置要写成一个 JSON 对象")
         base = path.resolve().parent
         known = set(cls.__dataclass_fields__)
         unknown = set(raw) - known
@@ -362,30 +420,74 @@ class Config:
         for name in ("home", "identity", "push_url_file", "fork_from"):
             if raw.get(name) is not None:
                 raw[name] = base / Path(raw[name]).expanduser()
-        raw["train_arguments"] = tuple(raw.get("train_arguments", ()))
+        raw["train_arguments"] = _arguments(raw.get("train_arguments", ()))
         config = cls(**raw)
-        check_stream_name(config.stream)
-        if not COMMIT.fullmatch(config.commit):
-            raise ControlError(f"commit 要写完整的 40 位 SHA：{config.commit}")
-        given = {argument.split("=", 1)[0] for argument in config.train_arguments}
+        config.check()
+        return config
+
+    @property
+    def legacy(self) -> bool:
+        """单流配置：没写控制端的名字。"""
+        return self.name is None
+
+    def check(self) -> None:
+        """控制端配置或单流配置合不合格；不合格抛 ControlError。"""
+        # 仓库地址会原样送到运行时上，运行时别人也看得见：地址里不能带凭据。
+        repository = urllib.parse.urlsplit(self.repository)
+        if repository.scheme != "https" or repository.username is not None or repository.password is not None or repository.query:
+            raise ControlError(f"repository 要写不带凭据的 https 地址：{repository.scheme}://{repository.hostname}{repository.path}")
+        # Drive 上的位置会写进运行时上的凭证：rclone 的连接串（:后端,参数:路径、remote,参数:路径）能带授权参数，只收配好的 remote。
+        remote, separator, _ = self.drive.partition(":")
+        if separator and (not remote or "," in remote):
+            raise ControlError("drive 要写 rclone 配好的 remote（<remote>:<路径>），不能写带参数的连接串")
+        if self.policy not in POLICIES:
+            raise ControlError(f"policy 只能是 {' 或 '.join(POLICIES)}：{self.policy!r}")
+        if not (self.idle_alert_minutes > 0 and self.idle_release_minutes > 0):
+            raise ControlError("idle_alert_minutes、idle_release_minutes 要大于 0")
+        if self.legacy:
+            if self.policy != "release":
+                raise ControlError("单流配置的策略只能是 release：要留着卡，写一份控制端配置（name），把这一遍作为任务投进去")
+            self.check_task()
+            return
+        check_name(self.name, "控制端的名字")
+        given = [field for field in ("stream", "commit", "train_arguments", "fork_from") if getattr(self, field)]
+        if given:
+            raise ControlError(f"控制端配置里不写 {', '.join(given)}：它们写在任务描述里，用 submit 投进队列")
+        self._check_packages()
+
+    def check_task(self) -> None:
+        """一件任务（单流配置，或者换上任务描述之后的那一份）合不合格；不合格抛 ControlError。"""
+        check_name(self.stream)
+        if not isinstance(self.commit, str) or not COMMIT.fullmatch(self.commit):
+            raise ControlError(f"commit 要写完整的 40 位 SHA：{self.commit}")
+        given = {argument.split("=", 1)[0] for argument in self.train_arguments}
         if "--fork-from" in given:
             raise ControlError("--fork-from 由控制端给，train_arguments 里不能写：分出的来源写在配置的 fork_from 里")
         reserved = {"--host", "--out", "--stream"} & given
         if reserved:
             raise ControlError(f"{', '.join(sorted(reserved))} 由控制端给，train_arguments 里不能写")
-        if config.target_steps <= 0:
+        if self.target_steps <= 0:
             raise ControlError("--target-steps 要大于 0")
-        # 仓库地址和程序包会原样送到运行时上，运行时别人也看得见：地址里不能带凭据，程序包只能是 packages/ 里的文件名。
-        repository = urllib.parse.urlsplit(config.repository)
-        if repository.scheme != "https" or repository.username is not None or repository.password is not None or repository.query:
-            raise ControlError(f"repository 要写不带凭据的 https 地址：{repository.scheme}://{repository.hostname}{repository.path}")
-        for name in (config.host_package, config.game_package):
-            if not name or name in (".", "..") or "/" in name or "\\" in name:
+        self._check_packages()
+
+    def _check_packages(self) -> None:
+        # 程序包会原样送到运行时上：只能是 packages/ 里的文件名，不能指到服务器上别的文件。
+        for name in (self.host_package, self.game_package):
+            if not isinstance(name, str) or not name or name in (".", "..") or "/" in name or "\\" in name:
                 raise ControlError(f"程序包只能写 packages/ 里的文件名：{name!r}")
-        # Drive 上的位置会写进运行时上的凭证：rclone 的连接串（:后端,参数:路径、remote,参数:路径）能带授权参数，只收配好的 remote。
-        remote, separator, _ = config.drive.partition(":")
-        if separator and (not remote or "," in remote):
-            raise ControlError("drive 要写 rclone 配好的 remote（<remote>:<路径>），不能写带参数的连接串")
+
+    def for_task(self, task: dict) -> Config:
+        """控制端配置换上一件任务的流名、commit、参数、fork_from 和宿主包（任务描述没写宿主包时用控制端配置里的）；
+        照单流配置的规则校验，不合格抛 ControlError。"""
+        config = dataclasses.replace(
+            self,
+            stream=task["stream"],
+            commit=task["commit"],
+            train_arguments=_arguments(task["train_arguments"]),
+            fork_from=Path(task["fork_from"]) if task.get("fork_from") is not None else None,
+            host_package=task.get("host_package") or self.host_package,
+        )
+        config.check_task()
         return config
 
     @property
@@ -433,22 +535,130 @@ class Config:
     def drive_run(self) -> str:
         return f"{self.drive.rstrip('/')}/runs/{self.stream}"
 
+    @property
+    def control_directory(self) -> Path:
+        """会话层的状态（control.json、锁、停下和 resume 的标记、队列、会话的 SSH 日志）放在这里：控制端配置是
+        <home>/controllers/<名字>/；单流配置就是这条流的目录，和更新之前一样。"""
+        return self.home / "controllers" / self.name if self.name else self.run_directory
+
+    @property
+    def remote_code(self) -> str:
+        """运行时上这件任务的 commit 的代码目录：每个 commit 一个，各装各的依赖。"""
+        return f"{self.remote_root}/code/{self.commit}"
+
+    @property
+    def remote_logs(self) -> str:
+        """运行时上这条流的训练命令日志的目录。"""
+        return f"{self.remote_root}/logs/{self.stream}"
+
+
+def load_task(path: Path, controller: Config) -> dict:
+    """读一份任务描述，照单流配置的规则校验（流名、40 位 commit、--target-steps、控制端给的参数不能写、fork_from 写在
+    任务描述里），返回投进队列的那一份：fork_from 换成绝对路径（相对任务描述所在的目录）。不合格抛 ControlError。"""
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ControlError("任务描述要写成一个 JSON 对象")
+    unknown = set(raw) - set(TASK_FIELDS)
+    if unknown:
+        raise ControlError(f"任务描述里有不认识的项：{', '.join(sorted(unknown))}（只认 {', '.join(TASK_FIELDS)}）")
+    missing = [field for field in ("name", "stream", "commit", "train_arguments") if field not in raw]
+    if missing:
+        raise ControlError(f"任务描述里要写 {', '.join(missing)}")
+    fork = raw.get("fork_from")
+    if fork is not None and not isinstance(fork, str):
+        raise ControlError(f"fork_from 要写成路径：{fork!r}")
+    task = {
+        "name": check_name(raw["name"], "任务名"),
+        "stream": raw["stream"],
+        "commit": raw["commit"],
+        "train_arguments": list(_arguments(raw["train_arguments"])),
+        "fork_from": str(path.resolve().parent / Path(fork).expanduser()) if fork is not None else None,
+        "host_package": raw.get("host_package"),
+    }
+    controller.for_task(task)
+    return task
+
+
+def _session_layer() -> dict:
+    return {
+        "halted": None,
+        "session": None,
+        "grabbing": None,
+        "sessions": [],
+        "losses": {"count": 0, "checkpoint": None},
+        "current": None,
+        "held": None,
+        "idle_since": None,
+        "tasks": [],
+    }
+
+
+def _stream_layer() -> dict:
+    return {"completed": None, "finishing": None}
+
 
 class State:
-    """控制端的状态，整份替换着写：停下等作者、走完了、当前会话、各会话的记录、连续丢失的次数。"""
+    """控制端的一份状态，整份替换着写；文件里没有的项按默认补上，别的项原样留着。
 
-    def __init__(self, path: Path) -> None:
+    - 会话层（控制端目录下的 control.json）：停下等作者、抢卡的前缀、当前会话、各会话的记录、连续丢失的次数（连同按的
+      是哪条流）、当前任务（连同这一次起训练给的记号）、队列停住的原因、空闲的起点、做过的任务。
+    - 流层（runs/<流名>/control.json）：走完了、走完了等最终索引核对。
+
+    单流配置两层在同一份文件里（runs/<流名>/control.json），和更新之前一样。"""
+
+    def __init__(self, path: Path, defaults: dict) -> None:
         self.path = path
+        self.data = defaults
         if path.exists():
-            self.data = json.loads(path.read_text(encoding="utf-8"))
-        else:
-            self.data = {"halted": None, "completed": None, "session": None, "sessions": [], "losses": {"count": 0, "checkpoint": None}}
+            self.data.update(json.loads(path.read_text(encoding="utf-8")))
 
     def save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         partial = self.path.with_name(self.path.name + ".tmp")
         partial.write_text(json.dumps(self.data, ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(partial, self.path)
+
+
+def session_state(config: Config) -> State:
+    """会话层的状态；单流配置连同流层在同一份文件里。"""
+    defaults = {**_session_layer(), **_stream_layer()} if config.legacy else _session_layer()
+    return State(config.control_directory / "control.json", defaults)
+
+
+class Queue:
+    """一个控制端的任务队列：控制端目录下 queue/ 里每件任务一份 JSON，文件名是投的时刻（纳秒）加任务名，按文件名排就是
+    投的顺序。正在做的那件做完才删。投、撤和控制端取下一件都锁着 queue.lock，写入先写临时文件再换名。"""
+
+    def __init__(self, directory: Path) -> None:
+        self.directory = directory / "queue"
+        self.lock_path = directory / "queue.lock"
+
+    @contextlib.contextmanager
+    def locked(self):
+        self.directory.mkdir(parents=True, exist_ok=True)
+        with open(self.lock_path, "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            yield
+
+    def entries(self) -> dict[str, dict]:
+        """排着的任务（含正在做的那件）：记号（文件名去掉 .json）→ 任务，按投的顺序。"""
+        found = {}
+        for path in sorted(self.directory.glob("*.json")) if self.directory.is_dir() else []:
+            try:
+                found[path.stem] = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as error:
+                log(f"队列里的 {path.name} 读不了，跳过：{error}")
+        return found
+
+    def add(self, task: dict) -> str:
+        identifier = f"{time.time_ns():020d}-{task['name']}"
+        partial = self.directory / f".{identifier}.tmp"
+        partial.write_text(json.dumps(task, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(partial, self.directory / f"{identifier}.json")
+        return identifier
+
+    def remove(self, identifier: str) -> None:
+        (self.directory / f"{identifier}.json").unlink(missing_ok=True)
 
 
 class Notifier:
@@ -796,14 +1006,43 @@ def _rate(size: int, seconds: float) -> str:
 
 
 class Controller:
-    def __init__(self, config: Config) -> None:
+    """控制端。一个实例有两层身份：
+
+    - 会话层（run() 的那个实例）：抢卡、认回会话、当前会话、丢会话的计数、策略、空闲计时、任务队列；状态在控制端目录下的
+      control.json（session_state）。
+    - 流层：一条流的镜像、上传账本、drive-owned、Drive 上的 runs/<流名>/、走完和最终索引核对；状态在
+      runs/<流名>/control.json。当前任务那条流由一个流层的实例（worker）管：单流配置就是控制端自己；控制端配置每件任务
+      另起一个（parent 指回控制端，共用通知、colab CLI 和会话层的状态）。走完的流由它的 worker 在后台核对最终索引
+      （finishers），不挡下一件。"""
+
+    def __init__(self, config: Config, *, parent: Controller | None = None, task: dict | None = None) -> None:
         self.config = config
-        self.state = State(config.run_directory / "control.json")
-        url = config.push_url_file.read_text(encoding="utf-8").strip() if config.push_url_file else None
-        self.notifier = Notifier(url, config.heartbeat_seconds)
-        self.colab = Colab(config.colab)
+        self.parent = parent
+        if parent is None:
+            self.state = session_state(config)
+            url = config.push_url_file.read_text(encoding="utf-8").strip() if config.push_url_file else None
+            self.notifier = Notifier(url, config.heartbeat_seconds)
+            self.colab = Colab(config.colab)
+            self.queue = None if config.legacy else Queue(config.control_directory)
+            # 走完的流在后台核对最终索引、撤掉的任务那条流在后台传完：流名 → 线程。同一条流再轮到时先等它做完。
+            self.finishers: dict[str, threading.Thread] = {}
+            self.idle_alerts = 0
+        else:
+            self.state = parent.state
+            self.notifier = parent.notifier
+            self.colab = parent.colab
+            self.queue = parent.queue
+        self.stop_flag = config.control_directory / "stop-requested"
+        self.resume_flag = config.control_directory / "resume-requested"
+        # 当前任务那条流的流层实例；控制端配置的那个实例没有任务时是 None。
+        self.worker: Controller | None = None
+        if not config.stream:
+            return
+        # ---- 流层 ----
+        self.task = task if task is not None else self._legacy_task()
+        self.stream_state = self.state if parent is None else State(config.run_directory / "control.json", _stream_layer())
+        self.stream_lock = None
         self.drive = Drive(config.rclone, config.drive_run)
-        self.stop_flag = config.run_directory / "stop-requested"
         # 认定过 Drive 上的 runs/<流名>/ 是这一遍的就记下：第一次上传传到一半失败、重启之后也照样认得。
         self.drive_owned_flag = config.run_directory / "drive-owned"
         self.transfers_path = config.run_directory / "transfers.json"
@@ -818,65 +1057,351 @@ class Controller:
         self.pulling: set[str] = set()
         self.upload_now = threading.Event()
         self.uploader_stopped = threading.Event()
+        self.uploader: threading.Thread | None = None
+        if parent is None:
+            self.worker = self
+
+    def _legacy_task(self) -> dict:
+        """单流配置的那一件任务，记在会话层状态的 current 里（连同起训练给的记号）。"""
+        current = self.state.data.get("current")
+        if not current:
+            stream = self.config.stream
+            current = self.state.data["current"] = {"id": stream, "name": stream, "stream": stream, "launch": None}
+        return current
 
     # ---- 主循环 ----
 
     def run(self) -> int:
-        """一台服务器上同一遍只许一个控制端：锁住这一遍的目录，锁不住就不起。"""
-        self.config.run_directory.mkdir(parents=True, exist_ok=True)
-        with open(self.config.run_directory / "control.lock", "w") as lock:
+        """一台服务器上同一个控制端只许起一个：锁住控制端的目录（单流配置就是这一遍的目录，和别的控制端锁这条流用的是同一个
+        文件），锁不住就不起。"""
+        directory = self.config.control_directory
+        directory.mkdir(parents=True, exist_ok=True)
+        with open(directory / "control.lock", "w") as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
-                log(f"另一个控制端正管着 {self.config.stream}，这个不起")
+                log(f"另一个控制端正管着 {self.config.stream if self.config.legacy else self.config.name}，这个不起")
                 return 1
             # 锁住之后再读状态：之前读到的可能是另一个控制端还在改的。
-            self.state = State(self.state.path)
+            self.state = session_state(self.config)
+            if self.config.legacy:
+                self.stream_state = self.state
+                self.task = self._legacy_task()
             return self._run_locked()
 
     def _run_locked(self) -> int:
         state = self.state.data
+        self._take_resume()
         if state["halted"]:
             message = f"停着等作者：{state['halted']['reason']}（处理完执行 resume）"
             log(message)
             self.notifier.halt(message)
             return 0
-        if state.get("finishing"):
-            # 上一次走完了、却停在最终索引的核对上：作者处理完 resume 之后只重新核对，不再起训练（训练程序会拒绝已到目标
-            # 的启动）。
-            self.config.stage.mkdir(parents=True, exist_ok=True)
-            problem = self._finish_upload()
-            if problem:
-                return self._halt(problem, upload=False)
-            if self._complete(state["finishing"]["detail"], state["finishing"]["target_steps"]):
+        if self.config.legacy:
+            verdict, detail = self._begin(self)
+            if verdict == "halt":
+                return self._halt(detail, upload=False)
+            if verdict == "finished":
+                self.notifier.halt(f"这一遍走完了：{detail}")
                 return 0
-        if state["completed"]:
-            finished = self._finished_target(state["completed"])
-            if self.config.target_steps <= finished:
-                log(f"这一遍已经走完：{state['completed']['detail']}")
+            if verdict == "done":
                 return 0
-            log(f"目标从 {finished} 调高到 {self.config.target_steps}：清掉走完的标记，从镜像接着训，Drive 上的存档接着往后加")
-            state["completed"] = None
-            self.state.save()
-        self.config.mirror.mkdir(parents=True, exist_ok=True)
-        self.config.stage.mkdir(parents=True, exist_ok=True)
-        # 要抢卡时先查 Drive：那里是别的一遍时一台都不抢。有会话要认回时先认回，Drive 卡着也不耽误重连，交给传 Drive 的线程去查。
-        if state["session"] is None:
-            self._drive_owned()
-            if self.drive_conflict:
-                return self._halt(self.drive_conflict, upload=False)
+            # 要抢卡时先查 Drive：那里是别的一遍时一台都不抢。有会话要认回时先认回，Drive 卡着也不耽误重连，交给传 Drive 的线程去查。
+            if state["session"] is None:
+                self._drive_owned()
+                if self.drive_conflict:
+                    return self._halt(self.drive_conflict, upload=False)
         self.notifier.start()
-        uploader = threading.Thread(target=self._upload_in_background, daemon=True)
-        uploader.start()
+        if self.worker is not None:
+            self.worker.start_uploads()
+        else:
+            self._resume_finishing()
         try:
             return self._loop()
         except Exception as error:
             self.notifier.alert(f"控制端出错：{type(error).__name__}: {error}")
             raise
         finally:
+            # 单流配置走完之后当前任务没了，它自己（流层）的上传线程照样要停。
+            if self.config.legacy:
+                self.stop_uploads()
+            elif self.worker is not None:
+                self.worker.stop_uploads()
+                self.worker.release_claim()
+
+    def _begin(self, worker: Controller) -> tuple[str, str]:
+        """一件任务开始之前看它那条流：ready 可以做；finished 最终索引这时才核对过，这件就算走完了；done 早就走完了（目标没变
+        或者调小了）；halt 做不下去，连同原因。控制端配置的任务先锁住那条流（锁不住说明另一个控制端正管着它），等这条流
+        在后台的收尾做完，再读它的状态。
+
+        走完了却停在最终索引的核对上（finishing）时，照更新之前的规矩只重新核对、不再起训练（训练程序会拒绝已到目标的
+        启动）；之后同一个流名只把目标调大时清掉走完的标记，从镜像接着训。"""
+        config = worker.config
+        if worker is not self:
+            finisher = self.finishers.pop(config.stream, None)
+            if finisher is not None and finisher.is_alive():
+                log(f"等 {config.stream} 在后台的收尾做完")
+                finisher.join()
+            if not worker.claim():
+                return "halt", f"另一个控制端正管着 {config.stream}，这里不碰它：等那边做完、或者把它停下再 resume"
+            left = [key for key in ("session", "grabbing", "halted") if worker.stream_state.data.get(key)]
+            if left:
+                return "halt", f"{config.stream} 的 control.json 里还记着单流配置的控制端的 {', '.join(left)}：先用那份单流配置处理完，再 resume"
+        state = worker.stream_state.data
+        finishing = state.get("finishing")
+        if finishing:
+            config.stage.mkdir(parents=True, exist_ok=True)
+            problem = worker._finish_upload()
+            if problem:
+                return "halt", problem
+            if worker._complete(finishing["detail"], finishing["target_steps"]):
+                return "finished", finishing["detail"]
+        if state["completed"]:
+            finished = worker._finished_target(state["completed"])
+            if config.target_steps <= finished:
+                log(f"{'这一遍' if worker is self else config.stream}已经走完：{state['completed']['detail']}")
+                return "done", state["completed"]["detail"]
+            log(f"{config.stream} 的目标从 {finished} 调高到 {config.target_steps}：清掉走完的标记，从镜像接着训，Drive 上的存档接着往后加")
+            state["completed"] = None
+            worker.stream_state.save()
+        config.mirror.mkdir(parents=True, exist_ok=True)
+        config.stage.mkdir(parents=True, exist_ok=True)
+        return "ready", ""
+
+    def claim(self) -> bool:
+        """锁住这条流的目录（单流配置的控制端锁的是同一个文件）：一条流同一时刻只归一个控制端。锁住之后再读这条流的状态。"""
+        self.config.run_directory.mkdir(parents=True, exist_ok=True)
+        lock = open(self.config.run_directory / "control.lock", "w")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            lock.close()
+            return False
+        self.stream_lock = lock
+        self.stream_state = State(self.config.run_directory / "control.json", _stream_layer())
+        return True
+
+    def release_claim(self) -> None:
+        if self.stream_lock is not None:
+            self.stream_lock.close()
+            self.stream_lock = None
+
+    def start_uploads(self) -> None:
+        if self.uploader is None:
+            self.uploader_stopped.clear()
+            self.uploader = threading.Thread(target=self._upload_in_background, daemon=True)
+            self.uploader.start()
+
+    def stop_uploads(self) -> None:
+        if self.uploader is not None:
             self.uploader_stopped.set()
             self.upload_now.set()
-            uploader.join()
+            self.uploader.join()
+            self.uploader = None
+
+    def _current_task(self) -> Controller | None:
+        """这一轮要做的任务（它那条流的 worker）；队列空了或者停住了是 None。单流配置就是那一件，走完了是 None。
+
+        控制端配置按投的顺序取：当前那件在队列里被撤掉了（只有停住时撤得掉）就换下一件；新取的一件先过 _begin，早就走完
+        的记成做完、接着取下一件；做不下去抛 TaskHalt，这时它仍是当前任务。"""
+        if self.config.legacy:
+            return self.worker
+        state = self.state.data
+        while True:
+            with self.queue.locked():
+                entries = self.queue.entries()
+                current = state.get("current")
+                if current is not None and current["id"] not in entries:
+                    # 只有停住时撤得掉：撤掉之后队列照样停着，等作者 resume（改过的那件投在后面）。
+                    log(f"任务 {current['name']} 撤掉了")
+                    if self.worker is not None:
+                        self._wind_down(self.worker)
+                    self.worker = None
+                    self._record_task("cancelled", "作者撤掉了")
+                    current = None
+                if state.get("held"):
+                    return None
+                if current is None:
+                    if not entries:
+                        return None
+                    identifier, task = next(iter(entries.items()))
+                    current = {"id": identifier, "name": task.get("name"), "stream": task.get("stream"), "launch": None, "task": task}
+                    state["current"] = current
+                    self.state.save()
+            if self.worker is not None and self.worker.task["id"] == current["id"]:
+                self.worker.task = current
+                return self.worker
+            try:
+                config = self.config.for_task(current["task"])
+            except (ControlError, KeyError, TypeError) as error:
+                raise TaskHalt(f"任务 {current['name']} 的描述不合格：{error}") from error
+            worker = Controller(config, parent=self, task=current)
+            verdict, detail = self._begin(worker)
+            if verdict == "halt":
+                worker.release_claim()
+                raise TaskHalt(f"任务 {current['name']}（{config.stream}）：{detail}")
+            if verdict != "ready":
+                worker.release_claim()
+                log(f"任务 {current['name']} 不用再做：{config.stream} 已经走完")
+                self._task_done("complete", detail)
+                continue
+            self.worker = worker
+            return worker
+
+    def _record_task(self, outcome: str, detail: str) -> None:
+        """当前任务记进做过的任务（连同它的描述：重启之后还要按它管那条流的收尾），不再是当前任务。在队列锁里调。"""
+        state = self.state.data
+        current = state["current"]
+        state["tasks"].append({**current, "outcome": outcome, "detail": detail, "at": time.time()})
+        state["current"] = None
+        self.state.save()
+        self.queue.remove(current["id"])
+
+    def _task_done(self, outcome: str, detail: str) -> None:
+        """当前任务做完了：记下、从队列里删掉（先记再删：任务名在任何时候都查得到）。单流配置只是不再有当前任务。它那条流
+        的 worker 由调用的地方收尾。"""
+        self.worker = None
+        if self.config.legacy:
+            return
+        with self.queue.locked():
+            self._record_task(outcome, detail)
+
+    def _wind_down(self, worker: Controller) -> None:
+        """不再做的任务（撤掉了，或者重启前做过的）那条流：拉来还没传的在后台传完，再放开这条流。"""
+        stream = worker.config.stream
+
+        def wind_down() -> None:
+            try:
+                while not worker.upload() and not worker.drive_conflict:
+                    time.sleep(worker.config.sync_minutes * 60)
+            except Exception as error:  # 后台线程不能悄悄死掉
+                self.notifier.alert(f"{stream} 在后台传 Drive 时出错：{type(error).__name__}: {error}")
+            finally:
+                worker.stop_uploads()
+                worker.release_claim()
+
+        thread = threading.Thread(target=wind_down, daemon=True)
+        thread.start()
+        self.finishers[stream] = thread
+
+    def _hand_off(self, worker: Controller, detail: str) -> None:
+        """走完了的一件（会话还接着用）：先记下那条流"走完了、等最终索引核对"，这件任务算做完；都传到 Drive、核对最终索引
+        交给它的 worker 在后台做，不等它就做下一件。"""
+        target = worker.config.target_steps
+        worker.stream_state.data["finishing"] = {"detail": detail, "target_steps": target}
+        worker.stream_state.save()
+        log(f"任务 {worker.task['name']} 走完了：{detail}；{worker.config.stream} 的最终索引在后台核对")
+        self._task_done("complete", detail)
+        self._finish_in_background(worker, detail, target)
+
+    def _finish_in_background(self, worker: Controller, detail: str, target: int) -> None:
+        """后台：都传到 Drive、核对最终索引，过了记成走完；没过只通知，那条流记着 finishing（控制端重启后再核对，同一条流
+        再轮到时照现有规矩处理）。"""
+        stream = worker.config.stream
+
+        def finish() -> None:
+            try:
+                problem = worker._finish_upload()
+                if problem:
+                    self.notifier.alert(f"{stream} 走完了，最终索引核对没过，这条流记着 finishing（不挡队列）：{problem}")
+                elif worker._complete(detail, target):
+                    log(f"{stream} 走完了，Drive 上的最终索引核对过了：{detail}")
+            except Exception as error:  # 后台线程不能悄悄死掉
+                self.notifier.alert(f"{stream} 在后台核对最终索引时出错，这条流记着 finishing：{type(error).__name__}: {error}")
+            finally:
+                worker.stop_uploads()
+                worker.release_claim()
+
+        worker.start_uploads()
+        thread = threading.Thread(target=finish, daemon=True)
+        thread.start()
+        self.finishers[stream] = thread
+
+    def _resume_finishing(self) -> None:
+        """控制端重启之后：做过的任务那些流里，还记着 finishing 的在后台重新核对最终索引，拉来还没传完的在后台传完；都
+        不挡队列。当前任务那条流不在这里管：轮到它时 _begin 照现有规矩处理。"""
+        state = self.state.data
+        seen = {state["current"]["stream"]} if state.get("current") else set()
+        for record in reversed(state["tasks"]):
+            stream = record.get("stream")
+            if stream in seen:
+                continue
+            seen.add(stream)
+            try:
+                worker = Controller(self.config.for_task(record["task"]), parent=self, task=record)
+            except (ControlError, KeyError, TypeError):
+                continue
+            if not (worker.stream_state.data.get("finishing") or worker._transfers()["pulled"]):
+                continue
+            if not worker.claim():
+                log(f"另一个控制端正管着 {stream}，它的收尾这里不做")
+                continue
+            finishing = worker.stream_state.data.get("finishing")
+            if finishing:
+                log(f"{stream} 还记着 finishing：在后台重新核对最终索引")
+                self._finish_in_background(worker, finishing["detail"], finishing["target_steps"])
+            else:
+                self._wind_down(worker)
+
+    def _take_resume(self) -> None:
+        """作者在控制端运行时执行了 resume（留下 resume-requested）：队列停住的接着排。停住之前查出的 Drive 问题作者可能已经
+        处理了，当前任务那条流重新查。"""
+        if not self.resume_flag.exists():
+            return
+        self.resume_flag.unlink(missing_ok=True)
+        held = self.state.data.get("held")
+        if not held:
+            return
+        log(f"作者 resume 了，队列接着排（停住的原因：{held['reason']}）")
+        self.state.data["held"] = None
+        self.state.save()
+        if self.worker is not None and self.worker is not self:
+            self.worker.drive_owner_checked = False
+            self.worker.drive_conflict = None
+
+    def _pause(self, reason: str) -> None:
+        """hold：当前任务做不下去，只停住队列；卡留着、按空闲计时，后面排着的不接着做，等作者 resume（或者撤掉它、投一件
+        改过的）。当前任务仍是当前任务，resume 之后再做一次。"""
+        state = self.state.data
+        name = state["current"]["name"] if state.get("current") else ""
+        state["held"] = {"at": time.time(), "reason": reason, "task": name}
+        self.state.save()
+        self.notifier.alert(f"队列停住了：{reason}（处理完执行 resume 接着排，或者 cancel {name} 再投一件改过的）")
+
+    def _task_failed(self, reason: str, *, upload: bool = True) -> int | None:
+        """当前任务做不下去：hold 只停住队列，控制端接着等；release 停下等作者。"""
+        if self.config.policy == "hold":
+            self._pause(reason)
+            return None
+        return self._halt(reason, upload=upload)
+
+    def _has_work(self) -> bool:
+        """有要做的任务：单流配置那一件还没走完；控制端配置队列里有（含当前那件）、队列没停住。"""
+        if self.config.legacy:
+            return self.worker is not None
+        if self.state.data.get("held"):
+            return False
+        with self.queue.locked():
+            return bool(self.queue.entries())
+
+    def _more_work(self) -> bool:
+        """当前任务之外还有排着的、队列没停住。"""
+        if self.config.legacy or self.state.data.get("held"):
+            return False
+        current = (self.state.data.get("current") or {}).get("id")
+        with self.queue.locked():
+            return any(identifier != current for identifier in self.queue.entries())
+
+    def _finish_queue(self, message: str) -> int:
+        """release：队列空了，控制端以退出码 0 结束；还在后台收尾的流先等它们做完。"""
+        for stream, thread in list(self.finishers.items()):
+            if thread.is_alive():
+                log(f"等 {stream} 在后台的收尾做完")
+                thread.join()
+        self.finishers.clear()
+        log(message)
+        self.notifier.halt(message)
+        return 0
 
     def _finished_target(self, record: dict) -> int:
         """走完时（完成记录）或者收场时（会话的 ending）的目标。旧格式不记目标：按镜像里检查点已经走到的步数算；一份
@@ -886,17 +1411,16 @@ class Controller:
         return reached_steps(self.config.mirror) or self.config.target_steps
 
     def _complete(self, detail: str, target: int) -> bool:
-        """最终索引核对过了：记下走完（连同走完时的目标）。配置里的目标比 target 大时不记走完，返回 False，接着训。"""
-        state = self.state.data
+        """最终索引核对过了：记下走完（连同走完时的目标）。这件任务的目标比 target 大时不记走完，返回 False，接着训。"""
+        state = self.stream_state.data
         state["finishing"] = None
         if self.config.target_steps > target:
             log(f"走完的是目标 {target}，配置里的目标已经调高到 {self.config.target_steps}：从镜像接着训")
             state["completed"] = None
-            self.state.save()
+            self.stream_state.save()
             return False
         state["completed"] = {"at": time.time(), "detail": detail, "target_steps": target}
-        self.state.save()
-        self.notifier.halt(f"这一遍走完了：{detail}")
+        self.stream_state.save()
         return True
 
     def _drive_owned(self) -> bool:
@@ -1083,57 +1607,135 @@ class Controller:
                 return result
 
     def _turn(self) -> int | None:
-        """抢或认回一个会话，管到它结束、确认停掉；这一遍到此为止时返回退出码，接着换一台时返回 None。"""
-        self.upload_now.set()
-        if self.drive_conflict:
-            return self._halt(self.drive_conflict, upload=False)
-        session = self.state.data["session"]
+        """抢或认回一个会话，在上面按顺序做任务，管到会话结束、确认停掉；hold 时没有要做的就不抢，等任务或 resume。控制端到此
+        为止时返回退出码，接着来下一轮时返回 None。"""
+        self._take_resume()
+        if self.config.legacy:
+            self.upload_now.set()
+            if self.drive_conflict:
+                return self._halt(self.drive_conflict, upload=False)
+        state = self.state.data
+        session = state["session"]
         adopted = session is not None
         if session is None:
             # 作者要求停下时有会话的先认回来，在会话里按正常停下的方式停训练、拉完再停会话；没有会话才直接停下。
             if self.stop_requested():
                 return self._halt("作者要求停下")
-            name = self.grab()
+            try:
+                worker = self._current_task()
+            except TaskHalt as error:
+                return self._task_failed(str(error), upload=False)
+            if worker is None:
+                # 队列里没有要做的（或者停住了）：hold 不抢卡，等投任务或者 resume；release 到此为止。
+                if self.config.policy == "hold":
+                    self._wait()
+                    return None
+                return self._finish_queue("队列空了，控制端停下")
+            if not self.config.legacy:
+                # 要抢卡时先查 Drive：当前任务那条流在那里是别的一遍时一台都不抢。
+                worker.upload_now.set()
+                if not worker.drive_owner_checked and worker.drive_conflict is None:
+                    worker._drive_owned()
+                if worker.drive_conflict:
+                    return self._task_failed(worker.drive_conflict, upload=False)
+                worker.start_uploads()
+            try:
+                name = self.grab()
+            except TaskHalt as error:
+                # 分出的来源在服务器上不在或读不了：一台都不抢。
+                return self._task_failed(str(error))
             if name is None:
                 return self._halt("作者要求停下")
             session = {"name": name, "started_at": time.time(), "phase": "preparing", "balance_start": self.colab.balance()}
-            self.state.data["session"] = session
-            self.state.data["grabbing"] = None
+            state["session"] = session
+            state["grabbing"] = None
             self.state.save()
         if session.get("ending") is None:
             outcome, detail = self.drive_session(session, adopted)
             # 收场时的目标跟着 ending 记下：停会话没确认、作者之后改了目标再恢复，走完的仍是那时的目标。
-            session["ending"] = {"outcome": outcome, "detail": detail, "target_steps": self.config.target_steps}
+            target = self.worker.config.target_steps if self.worker is not None else None
+            session["ending"] = {"outcome": outcome, "detail": detail, "target_steps": target}
             self.state.save()
         ending = session["ending"]
         outcome, detail = ending["outcome"], ending["detail"]
         if not self._release(session["name"]):
             return self._halt(f"会话 {session['name']} 没停掉，还在计费：去 Colab 停掉它再 resume")
         self._record_end(session, outcome, detail)
+        self._end_idle()
         if outcome == "complete":
-            # 先记下"走完了、等最终索引核对"：核对停下之后作者 resume，只重新核对（见 _run_locked）。
-            target = self._finished_target(ending)
-            self.state.data["finishing"] = {"detail": detail, "target_steps": target}
-            self.state.save()
-            problem = self._finish_upload()
-            if problem:
-                return self._halt(problem, upload=False)
-            return 0 if self._complete(detail, target) else None
+            return self._complete_last(ending)
         if outcome == "halt":
             return self._halt(detail)
         if outcome == "lost":
-            newest = newest_checkpoint(self.config.mirror / "checkpoints")
-            losses = self.state.data["losses"]
-            losses["count"] = losses["count"] + 1 if losses["checkpoint"] == newest else 1
-            losses["checkpoint"] = newest
-            self.state.save()
-            if losses["count"] >= LOSS_LIMIT:
-                return self._halt(f"连续丢了 {losses['count']} 个会话，拉到的最新检查点一直是 {newest}：{detail}")
-            self.notifier.alert(f"会话 {session['name']} 丢了，换一台从 {newest or '零'} 接着训：{detail}")
-        else:
-            self.state.data["losses"] = {"count": 0, "checkpoint": None}
-            self.state.save()
+            return self._count_loss(session["name"], detail)
+        state["losses"] = {"count": 0, "checkpoint": None}
+        self.state.save()
         return None
+
+    def _complete_last(self, ending: dict) -> int | None:
+        """会话因为最后一件走完、队列空了而停掉（release）：照更新之前的规矩，先记下那条流"走完了、等最终索引核对"（核对
+        停下之后作者 resume，只重新核对，见 _begin），都传到 Drive、核对过最终索引才记成走完；没过停下等作者。"""
+        worker = self.worker
+        if worker is None:
+            # 控制端在记下 ending 之后重启了：当前任务那条流还没有 worker。
+            try:
+                worker = self._current_task()
+            except TaskHalt as error:
+                return self._task_failed(str(error), upload=False)
+            if worker is None:
+                return None
+        detail = ending["detail"]
+        target = worker._finished_target(ending)
+        worker.stream_state.data["finishing"] = {"detail": detail, "target_steps": target}
+        worker.stream_state.save()
+        problem = worker._finish_upload()
+        if problem:
+            return self._halt(problem, upload=False)
+        if not worker._complete(detail, target):
+            return None
+        name = worker.task["name"]
+        self._task_done("complete", detail)
+        if worker is not self:
+            worker.stop_uploads()
+            worker.release_claim()
+        if self._has_work():
+            log(f"任务 {name} 走完了：{detail}")
+            return None
+        if self.config.legacy:
+            return self._finish_queue(f"这一遍走完了：{detail}")
+        return self._finish_queue(f"队列做完了，最后一件 {name} 走完了：{detail}")
+
+    def _count_loss(self, name: str, detail: str) -> int | None:
+        """会话丢了。队列里有要做的才重新抢卡，下一台从当前任务那条流拉到的最新检查点接着训；连续丢了 LOSS_LIMIT 个会话、
+        当前任务那条流拉到的最新检查点一直没往前走，就停下等作者。"""
+        worker = self.worker
+        if worker is None or self.state.data.get("held"):
+            self.notifier.alert(f"会话 {name} 丢了，现在没有要做的任务，不另抢：{detail}")
+            return None
+        stream = worker.config.stream
+        newest = newest_checkpoint(worker.config.mirror / "checkpoints")
+        losses = self.state.data["losses"]
+        # 更新之前记下的计数不记流名：那时只有这一条流。
+        same = losses.get("stream", stream) == stream and losses["checkpoint"] == newest
+        count = losses["count"] + 1 if same else 1
+        self.state.data["losses"] = {"count": count, "checkpoint": newest, "stream": stream}
+        self.state.save()
+        if count >= LOSS_LIMIT:
+            return self._halt(f"连续丢了 {count} 个会话，{stream} 拉到的最新检查点一直是 {newest}：{detail}")
+        self.notifier.alert(f"会话 {name} 丢了，换一台从 {newest or '零'} 接着训：{detail}")
+        return None
+
+    def _wait(self) -> None:
+        """hold 时没有会话、也没有要做的：不抢卡，隔一会儿再看队列、resume 和停下的标记。"""
+        held = self.state.data.get("held")
+        self.notifier.status = f"队列停住了，等作者：{held['reason']}" if held else "队列空着，等任务"
+        time.sleep(self.config.poll_seconds)
+
+    def _end_idle(self) -> None:
+        if self.state.data.get("idle_since") is not None:
+            self.state.data["idle_since"] = None
+            self.state.save()
+        self.idle_alerts = 0
 
     def _finish_upload(self) -> str | None:
         """走完时：拉来的都传到 Drive，再核对 Drive 上的最终索引（archive.json）和镜像里的一样；不一样就从镜像补传一次
@@ -1199,8 +1801,9 @@ class Controller:
             self._save_transfers(transfers)
 
     def _halt(self, reason: str, *, upload: bool = True) -> int:
-        if upload:
-            self.upload()
+        """整个控制端停下等作者：记在会话层的状态里，以退出码 0 结束；排着的任务留在队列里。"""
+        if upload and self.worker is not None:
+            self.worker.upload()
         self.state.data["halted"] = {"at": time.time(), "reason": reason}
         self.state.save()
         self.notifier.halt(f"停下等作者：{reason}")
@@ -1255,7 +1858,11 @@ class Controller:
             if kept is not None:
                 log(f"认回上次抢到的 {kept}")
                 return kept
-        self._check_fork_source()
+        if self.worker is not None:
+            try:
+                self.worker._check_fork_source()
+            except ControlError as error:
+                raise TaskHalt(str(error)) from error
         base = f"{config.session_prefix}-{secrets.token_hex(3)}"
         self.state.data["grabbing"] = base
         self.state.save()
@@ -1391,14 +1998,14 @@ class Controller:
             time.sleep(5)
 
     def drive_session(self, session: dict, adopted: bool) -> tuple[str, str]:
-        """管一个会话直到它结束：complete、continue（换一台接着训）、lost、halt；连同说明。"""
-        config = self.config
-        directory = config.run_directory / "sessions" / session["name"]
-        connection = Connection(config, session["name"], directory / "ssh.log")
+        """管一个会话直到它结束，在上面按顺序一件件做任务：complete（release 时最后一件走完了）、continue（换一台接着训当前
+        任务）、lost、halt、idle（队列空了：release 马上放卡；hold 空到上限、或者空着开到了时长）；连同说明。"""
+        directory = self.config.control_directory / "sessions" / session["name"]
+        connection = Connection(self.config, session["name"], directory / "ssh.log")
         if not self._connect(connection):
             return "lost", "连不上运行时，或者会话已经没了"
         try:
-            return self._drive(connection, session, adopted, directory)
+            return self._run_session(connection, session, adopted)
         except AuthError:
             # 授权出错：不停会话，会话记在状态里，resume 之后认回来。
             raise
@@ -1407,14 +2014,102 @@ class Controller:
         finally:
             connection.close()
 
-    def _drive(self, connection: Connection, session: dict, adopted: bool, directory: Path) -> tuple[str, str]:
+    def _run_session(self, connection: Connection, session: dict, adopted: bool) -> tuple[str, str]:
+        """一个会话上一件接一件：同一时刻只做一件。一件走完了，会话还要用（hold，或者后面还排着）就把它那条流的最终索引
+        核对交到后台，不停会话、直接做下一件；任务出错时 hold 只停住队列（卡留着、按空闲计时），release 停会话、停下等作者。
+        作者要求停下是整个控制端的事：停当前任务、拉完、停会话，排着的留在队列里。"""
+        while True:
+            try:
+                worker = self._current_task()
+            except TaskHalt as error:
+                if self.config.policy != "hold":
+                    return "halt", str(error)
+                self._pause(str(error))
+                worker = None
+            if worker is None:
+                if self.config.policy != "hold":
+                    return "idle", "队列空了"
+                ended = self._idle(connection, session)
+                if ended is not None:
+                    return ended
+                continue
+            self._end_idle()
+            worker.start_uploads()
+            outcome, detail = self._run_task(connection, session, adopted, worker)
+            adopted = False
+            if outcome == "halt" and self.stop_requested():
+                return outcome, detail
+            if outcome == "complete" and (self.config.policy == "hold" or self._more_work()):
+                self._hand_off(worker, detail)
+                continue
+            if outcome == "halt" and self.config.policy == "hold":
+                self._pause(detail)
+                continue
+            return outcome, detail
+
+    def _idle(self, connection: Connection, session: dict) -> tuple[str, str] | None:
+        """hold 时队列空了（或者停住了）：留着卡，连接照常挂着、照常查会话在不在。记下空闲的起点并通知，每
+        idle_alert_minutes 通知一次"卡空着，计费中"，空到 idle_release_minutes 就结束这个会话（拉的都拉完了，之后队列再有
+        任务才重新抢卡）；空着时会话开到 session_hours 也照常停掉，不另抢。有要做的了返回 None（空闲计时由做任务的那边
+        清零）；会话该结束时返回结果和说明。"""
         config = self.config
+        state = self.state.data
+        if state.get("idle_since") is None:
+            state["idle_since"] = time.time()
+            session["phase"] = "idle"
+            self.state.save()
+            held = state.get("held")
+            why = f"队列停住了（{held['reason']}）" if held else "队列空了"
+            self.notifier.alert(f"{why}，留着 {session['name']}：空到 {config.idle_release_minutes:g} 分钟放卡")
+        while True:
+            self._take_resume()
+            if self.stop_requested():
+                return "halt", "作者要求停下：没有在做的任务，停会话"
+            if self._has_work():
+                return None
+            idle = time.time() - state["idle_since"]
+            self.notifier.status = f"空闲：{session['name']}，空了 {idle / 60:.0f} 分钟"
+            if idle >= config.idle_release_minutes * 60:
+                self.notifier.alert(f"{session['name']} 空了 {idle / 60:.0f} 分钟，放卡")
+                return "idle", f"空了 {idle / 60:.0f} 分钟，放卡"
+            if time.time() - session["started_at"] >= config.session_hours * 3600:
+                return "idle", f"空着开到了 {config.session_hours:g} 小时，停掉"
+            alerts = int(idle // (config.idle_alert_minutes * 60))
+            if alerts > self.idle_alerts:
+                self.idle_alerts = alerts
+                self.notifier.alert(f"卡空着，计费中：{session['name']} 空了 {idle / 60:.0f} 分钟")
+            if not connection.alive():
+                log(f"和 {session['name']} 的连接断了，重连")
+                if not self._connect(connection):
+                    return "lost", "连接断了，重连不上"
+            time.sleep(config.poll_seconds)
+
+    def _run_task(self, connection: Connection, session: dict, adopted: bool, worker: Controller) -> tuple[str, str]:
+        """在会话上做当前这件任务，管到训练命令退出或者会话出事：complete、continue、lost、halt；连同说明。"""
+        directory = worker.config.run_directory / "sessions" / session["name"]
         try:
-            status = self._poll(connection)[0] if adopted else "absent"
+            return self._drive(connection, session, adopted, directory, worker)
+        except AuthError:
+            raise
+        except ControlError as error:
+            return "halt", str(error)
+
+    def _drive(self, connection: Connection, session: dict, adopted: bool, directory: Path, worker: Controller) -> tuple[str, str]:
+        config = worker.config
+        task = worker.task
+        try:
+            status = worker._poll(connection)[0] if adopted else "absent"
             if adopted:
-                log(f"认回会话 {session['name']}：训练 {status}")
+                log(f"认回会话 {session['name']}：任务 {task['name']} 的训练 {status}")
             if status == "absent":
-                self.prepare(connection, session, directory)
+                # 这一次起训练的记号先记下再起：控制端在起之前没了，重启后认回时不会把上一次（或者上一件）留下的退出码
+                # 算到这一次头上。
+                task["launch"] = f"{task['id']}.{secrets.token_hex(4)}"
+                names = session.setdefault("tasks", [])
+                if task["name"] not in names:
+                    names.append(task["name"])
+                self.state.save()
+                self.prepare(connection, session, directory, worker)
             elif session["phase"] != "training":
                 session["phase"] = "training"
                 self.state.save()
@@ -1431,23 +2126,23 @@ class Controller:
                 if not self._connect(connection):
                     return "lost", "连接断了，重连不上"
             try:
-                status, newest_segment = self._poll(connection)
+                status, newest_segment = worker._poll(connection)
                 if status.startswith("exit "):
                     code = int(status.split()[1])
-                    self.pull(connection, directory)
-                    left = self._unarchived(connection)
+                    worker.pull(connection, directory)
+                    left = worker._unarchived(connection)
                     if left:
                         log(f"训练程序没把 {'、'.join(left[:3])} 归档进存档，补做一次")
                         try:
-                            connection.script(ARCHIVE_SCRIPT, config.remote_root, config.remote_out, timeout=3 * 3600)
+                            connection.script(ARCHIVE_SCRIPT, config.remote_root, config.remote_out, config.remote_code, timeout=3 * 3600)
                         except RemoteError as error:
                             log(f"补做归档没成：{error}")
-                        self.pull(connection, directory)
-                        left = self._unarchived(connection)
+                        worker.pull(connection, directory)
+                        left = worker._unarchived(connection)
                     outcome, detail = judge_exit(code, newest_record(config.mirror), requested, reached_steps(config.mirror), config.target_steps)
                     if left:
                         # 这些只在运行时上：原样拉到服务器上再停会话。拉不成抛 RemoteError，下一轮连同上面再来一遍。
-                        self._pull_unarchived(connection, left)
+                        worker._pull_unarchived(connection, left)
                         more = f" 等 {len(left)} 个目录" if len(left) > 3 else ""
                         return "halt", f"{detail}；没归档的 {'、'.join(left[:3])}{more}（训练程序收场时和补做时都没归档成）原样拉到了服务器上的 unarchived/ 下，要补进存档"
                     if outcome == "continue" and requested is None:
@@ -1455,15 +2150,15 @@ class Controller:
                     if requested == "author" and outcome == "continue":
                         return "halt", "作者要求停下：训练已按正常停下的方式停了，都拉回来了"
                     if requested == "conflict" and outcome == "continue":
-                        return "halt", f"{self.drive_conflict}（训练已按正常停下的方式停了，都拉回来了）"
+                        return "halt", f"{worker.drive_conflict}（训练已按正常停下的方式停了，都拉回来了）"
                     return outcome, detail
                 if status != "running":
-                    self.pull(connection, directory)
+                    worker.pull(connection, directory)
                     return "halt", f"训练程序不见了（{status}），没有退出码；看 {directory.name} 的训练日志"
                 age = time.time() - session["started_at"]
                 if requested is None and self.stop_requested():
                     requested = "author"
-                elif requested is None and self.drive_conflict:
+                elif requested is None and worker.drive_conflict:
                     # 认回会话之后，传 Drive 的线程才查出 Drive 上的目录不是这一遍的：不写不删，按正常停下的方式停训练。
                     requested = "conflict"
                 elif requested is None and age >= config.session_hours * 3600:
@@ -1474,16 +2169,16 @@ class Controller:
                     stop_deadline = time.monotonic() + config.stop_timeout_minutes * 60
                     self.notifier.status = f"停训练：{session['name']}"
                 elif stop_deadline and time.monotonic() > stop_deadline:
-                    self.pull(connection, directory)
+                    worker.pull(connection, directory)
                     return "lost", f"训练程序 {config.stop_timeout_minutes:g} 分钟内没停下，回到拉到的最后一份检查点"
                 # 新的训练段一写下记录就拉一次：会话在第一次定时拉取之前没了，下一台也能把这一段记成意外中断。
                 fresh = SEGMENT_NAME.fullmatch(newest_segment) and not (config.mirror / newest_segment / "segment.json").exists()
                 if fresh or time.monotonic() - last_sync >= config.sync_minutes * 60:
-                    self.pull(connection, directory)
-                    self.upload_now.set()
+                    worker.pull(connection, directory)
+                    worker.upload_now.set()
                     last_sync = time.monotonic()
                     newest = newest_checkpoint(config.mirror / "checkpoints")
-                    self.notifier.status = f"训练中：{session['name']}，开了 {age / 3600:.1f} 小时，最新检查点 {newest}"
+                    self.notifier.status = f"训练中：{session['name']}，{task['name']}，开了 {age / 3600:.1f} 小时，最新检查点 {newest}"
                 failures = 0
             except RemoteError as error:
                 failures += 1
@@ -1492,25 +2187,52 @@ class Controller:
                     self.notifier.alert(f"会话 {session['name']} 上的操作连续失败 3 次：{error}")
 
     def _poll(self, connection: Connection) -> tuple[str, str]:
-        """训练命令的状态，和运行时上已经写下记录的最新训练段的目录名（没有是空串）。"""
-        lines = connection.script(POLL_SCRIPT, self.config.remote_root, self.config.remote_out, timeout=60).splitlines()
+        """这件任务这一次起的训练命令的状态（见 POLL_SCRIPT），和运行时上这条流已经写下记录的最新训练段的目录名（没有是
+        空串）。"""
+        token = self.task.get("launch") or ""
+        lines = connection.script(POLL_SCRIPT, self.config.remote_root, self.config.remote_out, token, timeout=60).splitlines()
         return (lines[0].strip() if lines else ""), (lines[1].strip() if len(lines) > 1 else "")
 
     # ---- 准备运行时 ----
 
-    def prepare(self, connection: Connection, session: dict, directory: Path) -> None:
-        """装工具、记环境、传程序包、取代码装依赖、放回训练目录（和分出的来源）、起训练。"""
-        config = self.config
+    def prepare(self, connection: Connection, session: dict, directory: Path, worker: Controller) -> None:
+        """为当前任务准备运行时：这个会话第一次准备时装工具、记环境；游戏包每个会话传一次，每份宿主包、每个 commit 的代码
+        一个会话里只准备一次，准备下一件不清掉已经准备好的；放回训练目录（运行时上已经有这条流的训练目录时先拉、不放回）；
+        写凭证；起训练。"""
+        config = worker.config
         directory.mkdir(parents=True, exist_ok=True)
-        self.notifier.status = f"准备运行时：{session['name']}"
-        connection.script(TOOLS_SCRIPT, config.remote_root)
-        environment = _key_values(connection.script(ENVIRONMENT_SCRIPT, timeout=120))
-        self.upload_packages(connection)
-        environment.update(self.setup_runtime(connection, directory))
-        self.record_environment(session, environment)
-        self.restore(connection)
-        self.write_receipt(connection, session)
-        self.launch(connection, session)
+        self.notifier.status = f"准备运行时：{session['name']}，{worker.task['name']}"
+        prepared = session.get("prepared")
+        if prepared is None:
+            connection.script(TOOLS_SCRIPT, config.remote_root)
+            prepared = session["prepared"] = {"game": False, "hosts": [], "code": []}
+            self.state.save()
+        environment = None if "environment" in session else _key_values(connection.script(ENVIRONMENT_SCRIPT, timeout=120))
+        self.upload_packages(connection, session, worker, directory)
+        if config.commit not in prepared["code"]:
+            values = worker.setup_runtime(connection, directory)
+            prepared["code"].append(config.commit)
+            self.state.save()
+            if environment is not None:
+                environment.update(values)
+        if environment is not None:
+            self.record_environment(session, environment)
+        exists = connection.run(f"test -d {shlex.quote(config.remote_out)} && echo yes || echo no").strip() == "yes"
+        if exists:
+            # 运行时上已经有这条流的训练目录（同一个会话上做过它，或者有人在上面动过）：它可能比服务器上的镜像新，先照
+            # 正常的拉取拉到服务器，不拿镜像盖它；拉不下来就停下等作者，不放回。
+            log(f"运行时上已经有 {config.stream} 的训练目录：先拉到服务器，不放回镜像")
+            try:
+                worker.pull(connection, directory)
+            except (RemoteError, ControlError) as error:
+                raise ControlError(f"运行时上已经有 {config.stream} 的训练目录，拉到服务器时出错，没有放回镜像：{error}") from error
+            worker.restore(connection, mirror=False)
+        else:
+            worker.restore(connection)
+        # 凭证只给这件任务的流：上一件的那份先删掉，这一件没配通 Drive 时训练程序就看不到凭证。
+        connection.run(f"rm -f {shlex.quote(config.remote_root)}/drive-check.json")
+        worker.write_receipt(connection, session)
+        worker.launch(connection, session)
 
     def write_receipt(self, connection: Connection, session: dict) -> None:
         """Drive 上那一份配通了才在运行时上写凭证：这一遍能往 Drive 的 runs/<流名>/ 写（_drive_owned），并且当场试写、
@@ -1529,19 +2251,47 @@ class Controller:
         elapsed = max(0.0, time.time() - session["started_at"])
         connection.script(RECEIPT_SCRIPT, config.remote_root, config.stream, config.drive_run, f"{elapsed:.0f}", repr(config.session_hours))
 
-    def upload_packages(self, connection: Connection) -> None:
-        for name in (self.config.host_package, self.config.game_package):
-            local = self.config.home / "packages" / name
-            remote = f"{self.config.remote_root}/{name}"
-            connection.rsync("--partial", str(local), connection.remote(remote), timeout=3 * 3600)
-            found = connection.run(f"sha256sum {shlex.quote(remote)}", timeout=600).split()[0]
-            if found != _digest(local):
-                raise RemoteError(f"{name} 传到运行时上的 SHA-256 和服务器上的不一样")
+    def upload_packages(self, connection: Connection, session: dict, worker: Controller, directory: Path) -> None:
+        """游戏包每个会话传一次；每份不同的宿主包（按 SHA-256 分）一个会话里只传一次，各解到自己的目录。两端比 SHA-256。"""
+        config = worker.config
+        prepared = session["prepared"]
+        if not prepared["game"]:
+            self._send_package(connection, config.game_package, f"{config.remote_root}/game", "game", directory)
+            prepared["game"] = True
+            self.state.save()
+        digest = worker.host_digest
+        if digest not in prepared["hosts"]:
+            self._send_package(connection, config.host_package, worker.remote_host, "host", directory)
+            prepared["hosts"].append(digest)
+            self.state.save()
+
+    def _send_package(self, connection: Connection, name: str, target: str, kind: str, directory: Path) -> None:
+        local = self.config.home / "packages" / name
+        remote = f"{self.config.remote_root}/{name}"
+        connection.rsync("--partial", str(local), connection.remote(remote), timeout=3 * 3600)
+        found = connection.run(f"sha256sum {shlex.quote(remote)}", timeout=600).split()[0]
+        if found != _digest(local):
+            raise RemoteError(f"{name} 传到运行时上的 SHA-256 和服务器上的不一样")
+        output = connection.script(PACKAGE_SCRIPT, self.config.remote_root, remote, target, kind, timeout=1800)
+        with open(directory / "packages.log", "a", encoding="utf-8") as file:
+            file.write(f"{name} → {target}\n{output}")
+        if "PACKAGE_OK" not in output:
+            raise RemoteError(f"解开 {name} 没过：{output.strip()[-300:]}")
+
+    @property
+    def host_digest(self) -> str:
+        return _digest(self.config.home / "packages" / self.config.host_package)
+
+    @property
+    def remote_host(self) -> str:
+        """运行时上这件任务的宿主包解开的目录：每份不同的宿主包一个。"""
+        return f"{self.config.remote_root}/hosts/{self.host_digest[:16]}"
 
     def setup_runtime(self, connection: Connection, directory: Path) -> dict[str, str]:
+        """在运行时上取这件任务的 commit 的代码、装依赖，核对 torch 能用显卡；返回 torch、triton 的版本。"""
         config = self.config
         try:
-            output = connection.script(SETUP_SCRIPT, config.remote_root, config.repository, config.commit, config.host_package, config.game_package, timeout=1800)
+            output = connection.script(SETUP_SCRIPT, config.repository, config.commit, config.remote_code, timeout=1800)
         except RemoteError as error:
             (directory / "setup.log").write_text(str(error), encoding="utf-8")
             raise
@@ -1563,24 +2313,26 @@ class Controller:
                 self.notifier.alert(f"会话 {session['name']} 的环境和上一个不同：{described}；评测前要在新环境下重新取资格")
         self.state.save()
 
-    def restore(self, connection: Connection) -> None:
+    def restore(self, connection: Connection, *, mirror: bool = True) -> None:
         """把服务器上的训练目录镜像放回运行时，同一条训练命令就从最新的一份检查点接着训。放回之前先逐组核对评测结果（见
         _drop_groups_without_records）。上一台在拉存档之前没了时，镜像那次删掉、改掉的旧文件先放回去，再放镜像（同名的
         以镜像为准）：留存会把它们重新归档。宿主构建的包放回运行时的存档目录：训练目录里一直留着宿主构建，包在存档里时
         归档不会重打一份。上传账本里拉到过的包名都写进存档目录的 PULLED_PACKS：镜像可能是那些包打出来之前拉的，归档
         另起包名，不会以同名的包顶掉服务器上和 Drive 上的那一份。分出的试跑还没有自己的检查点时，把来源检查点传上去（见
-        _fork_source）。"""
+        _fork_source）。运行时上已经有这条流的训练目录、刚拉到服务器上时（mirror 为 False），不放回镜像（也不用核对评测
+        结果：每局文件还在运行时上），别的照做。"""
         config = self.config
-        self._drop_groups_without_records()
+        if mirror:
+            self._drop_groups_without_records()
         connection.run(f"mkdir -p {shlex.quote(config.remote_out)} {shlex.quote(config.remote_archive)}")
         with self.transfers_lock:
             transfers = self._transfers()
         packs = sorted({relative for table in ("pulled", "uploaded") for relative in transfers[table] if relative.endswith(".tar.zst")})
         target, partial = shlex.quote(f"{config.remote_archive}/{PULLED_PACKS}"), shlex.quote(f"{config.remote_archive}/{PULLED_PACKS}.tmp")
         connection.run(f"cat > {partial} && mv {partial} {target}", input=json.dumps(packs, ensure_ascii=False))
-        if config.dropped.is_dir() and any(config.dropped.iterdir()):
+        if mirror and config.dropped.is_dir() and any(config.dropped.iterdir()):
             connection.rsync(f"{config.dropped}/", connection.remote(f"{config.remote_out}/"))
-        if any(config.mirror.iterdir()):
+        if mirror and any(config.mirror.iterdir()):
             connection.rsync(f"{config.mirror}/", connection.remote(f"{config.remote_out}/"))
         builds = config.stage / HOST_BUILDS
         if builds.is_dir():
@@ -1719,26 +2471,28 @@ class Controller:
         return all(archived(name) for name in names)
 
     def launch(self, connection: Connection, session: dict) -> None:
+        """在运行时上起这件任务的训练命令：用它的 commit 的代码目录和它的宿主包，带这一次的记号（见 POLL_SCRIPT）。"""
         config = self.config
-        count = sum(1 for entry in self.state.data["sessions"]) + 1
+        token = self.task["launch"]
+        count = len(self.state.data["sessions"]) + 1
         own = newest_checkpoint(config.mirror / "checkpoints")
         fork = self._fork_source()
         source = fork[1] if fork else None
         arguments = [
-            "--host", f"{config.remote_root}/host/neowmind-host",
+            "--host", f"{self.remote_host}/neowmind-host",
             "--out", config.remote_out,
             "--stream", config.stream,
             *config.train_arguments,
             *(("--fork-from", source) if source else ()),
         ]  # fmt: skip
-        log_path = f"{config.remote_root}/train-{count:03d}.log"
-        pid = connection.script(LAUNCH_SCRIPT, config.remote_root, log_path, *arguments).strip()
+        log_path = f"{config.remote_logs}/train-{count:03d}-{token.rsplit('.', 1)[-1]}.log"
+        pid = connection.script(LAUNCH_SCRIPT, config.remote_root, config.remote_code, log_path, token, *arguments).strip()
         if not pid:
             raise RemoteError("训练命令没起来")
         session["phase"] = "training"
         self.state.save()
-        self.notifier.status = f"训练中：{session['name']}"
-        log(f"在 {session['name']} 上起了训练（进程 {pid}），从 {own or source or '零'} 起")
+        self.notifier.status = f"训练中：{session['name']}，{self.task['name']}"
+        log(f"在 {session['name']} 上起了任务 {self.task['name']} 的训练（进程 {pid}），从 {own or source or '零'} 起")
 
     # ---- 拉取和上传 ----
 
@@ -1774,7 +2528,7 @@ class Controller:
             shutil.rmtree(config.dropped)
         directory.mkdir(parents=True, exist_ok=True)
         try:
-            connection.rsync(*PULL_OPTIONS, connection.remote(f"{config.remote_root}/train-*.log"), f"{directory}/", timeout=600)
+            connection.rsync(*PULL_OPTIONS, connection.remote(f"{config.remote_logs}/"), f"{directory}/", timeout=600)
         except RemoteError as error:
             log(f"训练日志没拉到：{error}")
 
@@ -1955,26 +2709,113 @@ class Controller:
 
 
 def status(config: Config) -> dict:
-    """uploaded 只数确认传到当前目标的；上传账本记的是别的目标、或者是还没采纳的旧格式时，它记的已传数另报在
-    uploaded_unconfirmed 里（drive 是账本记的目标，旧格式是 None）。"""
+    """控制端的读数：策略、当前会话（名字、开了多少小时）、在跑的任务、排着的任务、空闲了多少分钟、队列停住的原因，以及
+    当前任务那条流的读数（最新检查点、没传的文件数、确认传到当前目标的文件数）。uploaded 只数确认传到当前目标的；上传
+    账本记的是别的目标、或者是还没采纳的旧格式时，它记的已传数另报在 uploaded_unconfirmed 里（drive 是账本记的目标，旧
+    格式是 None）。"""
     controller = Controller(config)
-    transfers = controller._transfers()
-    here = controller._uploaded_here(transfers)
+    state = controller.state.data
+    session = state.get("session")
+    now = time.time()
     report = {
-        "state": controller.state.data,
+        "state": state,
+        "policy": config.policy,
         "stop_requested": controller.stop_requested(),
-        "newest_checkpoint": newest_checkpoint(config.mirror / "checkpoints"),
-        "pending_uploads": len(transfers["pulled"]),
-        "uploaded": len(here),
+        "session": {"name": session["name"], "hours": round((now - session["started_at"]) / 3600, 2)} if session else None,
+        "idle_minutes": round((now - state["idle_since"]) / 60, 1) if state.get("idle_since") else None,
+        "held": state.get("held"),
     }
-    if len(here) != len(transfers["uploaded"]):
-        report["uploaded_unconfirmed"] = {"drive": transfers.get("drive"), "files": len(transfers["uploaded"])}
+    current = state.get("current")
+    worker = None
+    if config.legacy:
+        worker = controller
+        report["running"] = config.stream if session else None
+        report["queued"] = []
+    else:
+        with controller.queue.locked():
+            entries = controller.queue.entries()
+        on = current is not None and current["id"] in entries
+        report["running"] = current["name"] if on and not state.get("held") else None
+        report["queued"] = [task.get("name") for identifier, task in entries.items() if not on or identifier != current["id"]]
+        if on:
+            try:
+                worker = Controller(config.for_task(current["task"]), parent=controller, task=current)
+            except (ControlError, KeyError, TypeError):
+                worker = None
+    if worker is not None:
+        transfers = worker._transfers()
+        here = worker._uploaded_here(transfers)
+        report.update({
+            "stream": worker.config.stream,
+            "newest_checkpoint": newest_checkpoint(worker.config.mirror / "checkpoints"),
+            "pending_uploads": len(transfers["pulled"]),
+            "uploaded": len(here),
+        })  # fmt: skip
+        if len(here) != len(transfers["uploaded"]):
+            report["uploaded_unconfirmed"] = {"drive": transfers.get("drive"), "files": len(transfers["uploaded"])}
     return report
 
 
+def submit(config: Config, path: Path) -> tuple[str, int]:
+    """把一份任务描述投进控制端的队列：先照单流配置的规则校验，不合格抛 ControlError、不进队列；任务名在这个控制端里
+    唯一（排着的、正在做的和做过的都算）。控制端运行中、停着时都能投，它每一轮看一次队列。返回任务名和前面还有几件。"""
+    task = load_task(path, config)
+    queue = Queue(config.control_directory)
+    with queue.locked():
+        state = session_state(config).data
+        taken = {entry.get("name") for entry in queue.entries().values()} | {record.get("name") for record in state["tasks"]}
+        if state.get("current"):
+            taken.add(state["current"]["name"])
+        if task["name"] in taken:
+            raise ControlError(f"任务名 {task['name']} 在这个控制端里已经用过了：换一个名字")
+        queue.add(task)
+        return task["name"], len(queue.entries()) - 1
+
+
+def cancel(config: Config, name: str) -> None:
+    """撤掉队列里还没开始的一件。正在做的不撤（停它用 stop）；控制端停下等作者、或者队列停在它上面时，它没在跑，撤得掉。"""
+    queue = Queue(config.control_directory)
+    with queue.locked():
+        state = session_state(config).data
+        found = [identifier for identifier, task in queue.entries().items() if task.get("name") == name]
+        if not found:
+            raise ControlError(f"队列里没有 {name}（做完了的、撤掉了的不在队列里）")
+        current = state.get("current")
+        if current and current["id"] == found[0] and not (state.get("held") or state.get("halted")):
+            raise ControlError(f"{name} 正在做，不撤：要停它用 stop（停整个控制端），停下之后再 cancel")
+        queue.remove(found[0])
+
+
+def resume(config: Config) -> str:
+    """清掉停下等作者和队列停住的标记，连同停下的要求。控制端正在运行（hold 时队列停住了，进程不退出）就留个标记，它下一轮
+    看到就接着排；没在运行就直接改状态，重启服务后接着管。"""
+    directory = config.control_directory
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "stop-requested").unlink(missing_ok=True)
+    with open(directory / "control.lock", "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            (directory / "resume-requested").touch()
+            return "控制端正在运行：它下一轮看到就接着排"
+        state = session_state(config)
+        state.data["halted"] = None
+        state.data["held"] = None
+        state.save()
+    return "已清掉停下等作者的标记，重启服务后接着管"
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="从服务器管 Colab 上的一遍训练")
-    parser.add_argument("command", choices=("run", "status", "stop", "resume"), help="run 管这一遍直到走完或要作者处理；status 看状态；stop 让它按正常停下的方式停训练、拉完、停会话，然后停下等作者；resume 清掉停下等作者的标记")
+    parser = argparse.ArgumentParser(description="从服务器管 Colab 上的训练：一个控制端管一个按顺序做的任务队列")
+    parser.add_argument(
+        "command",
+        choices=("run", "status", "stop", "resume", "submit", "cancel"),
+        help=(
+            "run 管队列直到做完（release）或者一直管着（hold），要作者处理时停下；status 看状态；stop 按正常停下的方式停当前"
+            "任务、拉完、停会话，然后停下等作者；resume 清掉停下等作者和队列停住的标记；submit 投一件任务；cancel 撤一件还没开始的"
+        ),
+    )  # fmt: skip
+    parser.add_argument("target", nargs="?", help="submit 的任务描述文件；cancel 的任务名")
     parser.add_argument("--config", type=Path, required=True)
     arguments = parser.parse_args(argv)
     try:
@@ -1982,24 +2823,47 @@ def main(argv: list[str] | None = None) -> int:
     except (ControlError, OSError, ValueError, TypeError) as error:
         print(f"配置读不了：{error}", file=sys.stderr)
         return 1
-    if arguments.command == "run":
+    command = arguments.command
+    if command in ("submit", "cancel"):
+        if config.legacy:
+            print("单流配置没有队列：submit、cancel 要用控制端配置（写了 name 的那种）", file=sys.stderr)
+            return 1
+        if not arguments.target:
+            print(f"{command} 要给{'任务描述文件' if command == 'submit' else '任务名'}", file=sys.stderr)
+            return 1
+    elif arguments.target is not None:
+        print(f"{command} 不带 {arguments.target}", file=sys.stderr)
+        return 1
+    if command == "run":
         if shutil.which(config.colab) is None or shutil.which(config.rclone) is None:
             print(f"找不到 {config.colab} 或 {config.rclone}", file=sys.stderr)
             return 1
         return Controller(config).run()
-    if arguments.command == "status":
+    if command == "status":
         print(json.dumps(status(config), ensure_ascii=False, indent=2))
         return 0
-    controller = Controller(config)
-    if arguments.command == "stop":
-        controller.stop_flag.parent.mkdir(parents=True, exist_ok=True)
-        controller.stop_flag.touch()
-        print("已要求停下：控制端会按正常停下的方式停训练、拉完、停会话，然后停下等作者")
+    if command == "submit":
+        try:
+            name, ahead = submit(config, Path(arguments.target))
+        except (ControlError, OSError, ValueError, TypeError) as error:
+            print(f"没投进队列：{error}", file=sys.stderr)
+            return 1
+        print(f"已投进队列：{name}，前面还有 {ahead} 件")
         return 0
-    controller.stop_flag.unlink(missing_ok=True)
-    controller.state.data["halted"] = None
-    controller.state.save()
-    print("已清掉停下等作者的标记，重启服务后接着管")
+    if command == "cancel":
+        try:
+            cancel(config, arguments.target)
+        except ControlError as error:
+            print(f"没撤：{error}", file=sys.stderr)
+            return 1
+        print(f"已撤掉 {arguments.target}")
+        return 0
+    if command == "stop":
+        config.control_directory.mkdir(parents=True, exist_ok=True)
+        (config.control_directory / "stop-requested").touch()
+        print("已要求停下：控制端会按正常停下的方式停当前任务、拉完、停会话，然后停下等作者；排着的任务留在队列里")
+        return 0
+    print(resume(config))
     return 0
 
 
