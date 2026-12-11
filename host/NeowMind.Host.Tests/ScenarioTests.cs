@@ -157,6 +157,19 @@ public class ScenarioTests
     }
 
     [Fact]
+    public void 荆棘先打死玩家_同一下的致命效果又加回生命_游戏记为战败_这一局照原版以死亡结束()
+    {
+        JsonObject facts = Check("fatal-after-death");
+
+        Assert.StartsWith("play CARD.FEED", facts["chosen"]!.GetValue<string>());
+        Assert.Equal("death", facts["end_reason"]!.GetValue<string>());
+        // 致命时加的 3 点最大生命也回了 3 点生命：玩家活着，这一局照样是死亡。
+        Assert.Equal(3, Int(facts["hp"]));
+        Assert.Equal(1, Int(facts["steps"]));
+        Assert.Equal(0, Int(facts["errors_logged"]));
+    }
+
+    [Fact]
     public void 游戏取消一个动作时投递的延迟调用由有返回值的委托建成_宿主在下一次抽队列时执行它_进程不退出()
     {
         JsonObject facts = Check("cancel-game-action");

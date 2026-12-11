@@ -83,6 +83,7 @@ internal static class ScenarioChecks
         ["capacity-refuses"] = CapacityRefuses,
         ["trace-end-fails"] = TraceEndFails,
         ["autoplay-owner-dies"] = AutoplayOwnerDies,
+        ["fatal-after-death"] = FatalAfterDeath,
         ["cancel-game-action"] = CancelGameAction,
         ["autoplay-choice-ends-combat"] = AutoplayChoiceEndsCombat,
         ["discard-rampage"] = DiscardRampage,
@@ -340,6 +341,35 @@ internal static class ScenarioChecks
         {
             ["turn_start"] = One("turn-start", Label("end_turn"), block: true),
             ["card_draw"] = One("card-draw", static binding => binding.Kind == BindingKind.PlayCard && binding.Card is BattleTrance, block: false),
+        };
+    }
+
+    // 同一下里玩家先死、又回了血：只留一个敌人，生命压到 1、带 5 层荆棘（受伤之前先打攻击者）；玩家只剩 1 点生命、没有格挡，打出 Feed。
+    // 荆棘先打死玩家，游戏记下战败；Feed 的伤害照样结算、打死敌人，致命时加最大生命也回同样多的生命，玩家活了过来，游戏只发"战斗结束"。
+    // 原版在全体玩家死亡的那一刻就结束这一局；宿主也以死亡结束，不当故障。训练里遇到的是 Spiny Toad 的荆棘。
+    private static JsonObject FatalAfterDeath(Scenario scenario)
+    {
+        int errors = Interventions.GameErrors;
+        SubRun run = scenario.Play("thorns-feed", (s, _) =>
+        {
+            Enter(s, RoomType.Monster);
+            s.Settle();
+            CombatState combat = CombatManager.Instance.DebugOnlyGetState()!;
+            Creature me = s.Me.Creature;
+            List<Creature> enemies = combat.Enemies.ToList();
+            s.RunGame(CreatureCmd.Kill(enemies.Skip(1).ToList()), "只留一个敌人");
+            s.RunGame(CreatureCmd.SetCurrentHp(enemies[0], 1), "敌人生命压到 1");
+            s.RunGame(PowerCmd.Apply<ThornsPower>(new ThrowingPlayerChoiceContext(), enemies[0], 5m, enemies[0], null), "给敌人荆棘");
+            s.RunGame(CardPileCmd.Add(combat.CreateCard<Feed>(s.Me), PileType.Hand), "手里放一张 Feed");
+            s.RunGame(CreatureCmd.SetCurrentHp(me, 1), "生命压到 1");
+        }, [static binding => binding.Kind == BindingKind.PlayCard && binding.Card is Feed], stepLimit: 2);
+        return new JsonObject
+        {
+            ["chosen"] = run.Frames[0].Bindings[run.Frames[0].Chosen].Label,
+            ["end_reason"] = RunRecord.EndReasonName(run.Outcome!.EndReason),
+            ["hp"] = run.Me.Creature.CurrentHp,
+            ["steps"] = run.Outcome.Steps,
+            ["errors_logged"] = Interventions.GameErrors - errors,
         };
     }
 

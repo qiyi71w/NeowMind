@@ -108,6 +108,8 @@ internal sealed class RunSession : IPlayerAtScreens
     // 停下之后游戏里还在等回答的调用都等在这上面，永远不完成（见 DecideInside）。每局换一个。
     private TaskCompletionSource _unanswered = new();
     private bool _combatEnded;
+    // 这场战斗以战败结束：游戏只发了"战斗结束"，之前没发"打赢"（见 OnCombatEnded）。
+    private bool _combatLost;
     // 打赢了、还没给房间结束奖励的战斗房间（原版战斗界面在打赢之后才给）。
     private CombatRoom? _wonRoom;
     // 打赢了最终 Boss：游戏判定的通关。
@@ -209,6 +211,7 @@ internal sealed class RunSession : IPlayerAtScreens
         _lastFloor = 0;
         _awaitingNextTurn = false;
         _combatEnded = false;
+        _combatLost = false;
         _wonRoom = null;
         _victory = false;
         _finishRun = finishRun;
@@ -318,7 +321,9 @@ internal sealed class RunSession : IPlayerAtScreens
                 End(EndReason.Victory);
                 return;
             }
-            if (_me.Creature.IsDead)
+            // 原版在全体玩家死亡的那一刻（CreatureCmd.Kill 的实机分支）就结束这一局。宿主留着它的测试分支，同一个动作接着结算，
+            // 致命效果加最大生命时会把玩家的生命加回正数；游戏照样把这场战斗记为战败。所以战败也按死亡结束，不只看生命。
+            if (_me.Creature.IsDead || _combatLost)
             {
                 End(EndReason.Death);
                 return;
@@ -892,9 +897,12 @@ internal sealed class RunSession : IPlayerAtScreens
         }
     }
 
+    // 打赢时游戏先发 CombatWon（这里记下 _wonRoom，打赢最终 Boss 而不接着走时记下 _victory），同一处再发 CombatEnded；
+    // 只发 CombatEnded 的是战败：全体玩家死过一次（CombatManager.LoseCombat）。
     private void OnCombatEnded(CombatRoom room)
     {
         _combatEnded = true;
+        _combatLost = _wonRoom == null && !_victory;
     }
 
     private void OnCombatSetUp(CombatState state)
