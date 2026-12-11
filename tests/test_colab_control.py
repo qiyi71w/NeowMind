@@ -3638,3 +3638,125 @@ def test_cancelling_a_failed_continuation_keeps_the_previous_tasks_final_check(w
     assert [record["result"] for record in stream_records(config, "shared")] == ["target_reached", "error"]
     shared = stream_state(config, "shared")
     assert shared["completed"] is None and shared["finishing"] is not None and shared["finishing"]["target_steps"] == 1000
+
+
+# ---- 播报：抢到卡、任务结束、放卡推到另一个 Kuma 监控 ----
+
+
+MAIN_PUSH = "https://kuma.invalid/api/push/main"
+INFO_PUSH = "https://kuma.invalid/api/push/info"
+
+
+def push_urls(world, *, info=True):
+    """主监控和播报监控的地址文件（播报的可以不配）。"""
+    home = world.config().home
+    (home / "kuma-main").write_text(MAIN_PUSH + "\n")
+    urls = {"push_url_file": home / "kuma-main"}
+    if info:
+        (home / "kuma-info").write_text(INFO_PUSH + "\n")
+        urls["info_push_url_file"] = home / "kuma-info"
+    return urls
+
+
+def record_pushes(monkeypatch, behave=None):
+    """不真的推：记下推到哪个地址、什么状态、什么说明。behave(url) 可以让某次推送出错或者挂住。播报的间隔调短。"""
+    monkeypatch.setattr(colab_control.Broadcaster, "gap", 0.05)
+    monkeypatch.setattr(colab_control.Broadcaster, "timeout", 0.2)
+    pushes = []
+    lock = threading.Lock()
+
+    def push(url, status, message, *, timeout=15):
+        with lock:
+            pushes.append((url, status, message))
+        if behave is not None:
+            behave(url)
+
+    monkeypatch.setattr(colab_control, "kuma_push", push)
+    return pushes
+
+
+def test_with_an_info_monitor_the_grab_each_task_end_and_the_release_are_announced(world, monkeypatch):
+    pushes = record_pushes(monkeypatch)
+    launch = colab_control.Controller.launch
+    failing = world.root / "fail-trainer"
+
+    def only_stream_b_fails(self, connection, session):
+        if self.config.stream == "stream-b":
+            failing.touch()
+        else:
+            failing.unlink(missing_ok=True)
+        return launch(self, connection, session)
+
+    monkeypatch.setattr(colab_control.Controller, "launch", only_stream_b_fails)
+    config = queue_config(world, policy="hold", **push_urls(world))
+    path = str(write_config(config))
+    submit_task(config, "first", "stream-a")
+    submit_task(config, "broken", "stream-b")
+    answers = []
+    # 第二件出错、队列停住后撤掉它；撤掉记下之后让控制端停下（放卡）。
+    soon(lambda: controller_state(config)["held"], lambda: answers.append(colab_control.main(["cancel", "broken", "--config", path])))
+    soon(lambda: [record["outcome"] for record in controller_state(config)["tasks"]] == ["complete", "cancelled"], lambda: request_stop(config))
+    controller = colab_control.Controller(config)
+
+    assert bounded(world, controller.run) == 0
+
+    assert answers == [0]
+    (session,) = [entry["name"] for entry in controller_state(config)["sessions"]]
+    info = [(status, message) for url, status, message in pushes if url == INFO_PUSH]
+    # 每条先 down 带说明，再推回 up。
+    assert [status for status, _ in info] == ["down", "up"] * 5
+    grabbed, done, failed, cancelled, released = [message for status, message in info if status == "down"]
+    assert grabbed.startswith(f"抢到 G4：会话 {session}，这一轮抢了 ") and grabbed.endswith("失败 0 次")
+    assert done.startswith("任务 first 走完：走到 1000 模拟步，用了 ") and "余额 100.0 单元" in done
+    assert failed.startswith("任务 broken 出错：走到 ") and "用了 " in failed and "余额 100.0 单元" in failed and "退出码 1" in failed
+    assert cancelled.startswith("任务 broken 撤掉：走到 ") and "余额 100.0 单元" in cancelled
+    assert released.startswith(f"放卡：会话 {session} 开了 ") and "这个会话花了 0.0 单元，余额 100.0 单元" in released
+    # 主监控收到的照旧只是出事时的那几条 down。
+    main = [(status, message) for url, status, message in pushes if url == MAIN_PUSH]
+    # 后台线程也会通知：比内容不比先后。
+    assert sorted(main) == sorted(("down", alert) for alert in controller.notifier.alerts)
+    assert {url for url, _, _ in pushes} == {MAIN_PUSH, INFO_PUSH}
+
+
+def test_without_an_info_monitor_nothing_is_announced(world, monkeypatch):
+    pushes = record_pushes(monkeypatch)
+    config = world.config(**push_urls(world, info=False))
+    controller = colab_control.Controller(config)
+
+    assert bounded(world, controller.run) == 0
+
+    assert control_state(config)["completed"]
+    assert sorted(pushes) == sorted((MAIN_PUSH, "down", alert) for alert in controller.notifier.alerts)
+
+
+@pytest.mark.parametrize("trouble", ["fails", "hangs"])
+def test_an_info_monitor_that_fails_or_hangs_does_not_hold_up_the_controller(world, monkeypatch, trouble):
+    released = threading.Event()
+
+    def behave(url):
+        if url != INFO_PUSH:
+            return
+        if trouble == "fails":
+            raise OSError("connection refused")
+        released.wait(60)
+
+    pushes = record_pushes(monkeypatch, behave)
+    # 单流配置也播报。
+    config = world.config(**push_urls(world))
+    controller = colab_control.Controller(config)
+    try:
+        assert bounded(world, controller.run) == 0
+
+        state = control_state(config)
+        assert state["completed"] and state["halted"] is None and len(world.colab()["attempts"]) == 1
+        attempted = [message for url, _, message in pushes if url == INFO_PUSH]
+        if trouble == "fails":
+            # 每条都推了一次（推不出去不重试、也不丢下后面的）。
+            assert len(attempted) == 3
+            assert {message.split("：", 1)[0] for message in attempted} == {"抢到 G4", f"任务 {config.stream} 走完", "放卡"}
+        else:
+            assert len(attempted) == 1 and attempted[0].startswith("抢到 G4")
+        main = [(status, message) for url, status, message in pushes if url == MAIN_PUSH]
+        assert sorted(main) == sorted(("down", alert) for alert in controller.notifier.alerts)
+    finally:
+        released.set()

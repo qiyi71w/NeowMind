@@ -76,6 +76,14 @@ flowchart LR
 
 更新之前的单流配置当成只有一件训练任务、策略为 `release` 的队列：`run`、`status`、`stop`、`resume` 和以前一样，状态照旧在 `runs/<流名>/` 下（见"命令"），已有的状态不用手改；它不收 `submit`、`cancel`。
 
+配了 `info_push_url_file` 时，控制端把三件事播报到另一个 Uptime Kuma push 监控（和通知用的主监控分开，主监控照旧只在出事时推 down、平时推 up）：
+
+- **抢到卡。** 卡型、会话名、这一轮从开抢到抢到用了多久、其间失败了几次。
+- **一件任务结束。** 任务名、结果（走完、出错、撤掉）、那条流走到的模拟步、这件从第一次起训练到结束用了多久、当前余额。
+- **会话结束（放卡）。** 会话名、开了多久、这个会话花了多少单元（开会话时和结束时的余额相减）、当前余额。
+
+余额取 `colab usage`，查不到时写"余额查不到"。每条播报先推一次 down 带说明，过 2 分钟推回 up，Kuma 上每条是一条 DOWN、一条 UP；挨着来的排队依次推，不丢。推送在后台做，推不出去、挂住只记日志，不影响控制端；控制端结束前把排着的推完再退出（每条最多多等约 2 分半）。说明截到 250 字以内。单流配置也可以配。
+
 ## 已知的限制
 
 - 会话意外丢掉时，那个训练段收场之前的对局记录和房间末的状态摘要还没归档，跟着运行时一起没了。每局摘要、每批的统计、计步账本和日志是每 10 分钟拉一次的，下次启动时归进存档。评测途中丢掉的，缺每局文件的组在下一个会话重评，多花一组的评测时间。
@@ -94,7 +102,7 @@ flowchart LR
 3. **给 `colab ssh` 的密钥。** `ssh-keygen -t ed25519 -N '' -f <home>/key/id_ed25519`。Colab 不收 RSA 密钥。
 4. **rclone 的 Drive。** rclone 共享的 client_id 正在停用，每个 client_id 每秒的请求数也有限，所以要自己建一个 OAuth 客户端（Google Cloud 控制台：启用 Google Drive API，建 "Desktop app" 类型的 OAuth 客户端，照 [rclone 的说明](https://rclone.org/drive/#making-your-own-client-id) 配同意屏幕）。然后在服务器上用 `rclone config` 建一个 drive 类型的 remote，填这个 client_id 和 secret，scope 用 `drive.file`（rclone 只看得到自己建的文件）。服务器上没有浏览器：问要不要自动授权时答 n，它会给一条 `rclone authorize "drive" ...` 命令，拿到一台有浏览器的机器上执行，用存档要放的那个 Google 账号授权，再把得到的令牌贴回服务器。同意屏幕发布（PUBLISH APP）之后授权长期有效；停在 Testing 也能用，但授权约 7 天过期：过期后控制端通知"Drive 授权过期了"，拉来的先积在服务器上，用 `rclone config reconnect <remote>:` 照同样的办法重新授权。会话中途过期的，训练和拉取照常，重新授权后下一轮接着传；正好在起一件任务时过期的，写不成凭证，正式训练被启动条件第 8 条拒绝启动，按任务出错处理：`release` 停下等作者，重新授权之后还要 `resume` 并重启服务；`hold` 只停住队列，重新授权之后 `resume` 就接着排。Drive 每天大约只能传 750 GiB，按文件计每秒约 2 个；存档都打成了包，一遍训练远低于这两个限。
 5. **程序包。** `<home>/packages/` 下放宿主包（宿主构建目录打成的 `neowmind-host.tar.gz`，和训练用的 commit 同一份源码构建；任务用别的 commit 时，可以在任务描述里指定这里的另一份）和游戏包（`sts2-v0.111.1.tar`：游戏目录里的 `data_sts2_windows_x86_64`、`SlayTheSpire2.pck`、`release_info.json`）。游戏包不进仓库，也不传到 Drive。
-6. **通知。** 一个放 Uptime Kuma push 地址（`https://<kuma>/api/push/<token>`）的文件，只给这个用户读。监控的心跳间隔要比 `heartbeat_seconds` 长；出事推的那一次 down 要当场判 DOWN，所以不设重试。这个监控不放进公开的状态页：down 的说明里有流名、会话名和出错的细节。
+6. **通知。** 一个放 Uptime Kuma push 地址（`https://<kuma>/api/push/<token>`）的文件，只给这个用户读。监控的心跳间隔要比 `heartbeat_seconds` 长；出事推的那一次 down 要当场判 DOWN，所以不设重试。这个监控不放进公开的状态页：down 的说明里有流名、会话名和出错的细节。要播报（见"任务队列"）时另建一个 push 监控，地址放进另一个只给这个用户读的文件：心跳间隔比主监控长（只在播报时才推，两条之间可能隔很久），`maxretries` 设 0（每条 down 当场判 DOWN），同样不放进公开的状态页。
 7. **配置。** 一个控制端一份控制端配置，每件任务一份任务描述，都是 JSON，路径是相对文件所在目录的。控制端配置：
 
 ```json
@@ -104,7 +112,8 @@ flowchart LR
   "home": "..",
   "drive": "neowmind-drive:NeowMind",
   "identity": "../key/id_ed25519",
-  "push_url_file": "../secrets/kuma-push-url"
+  "push_url_file": "../secrets/kuma-push-url",
+  "info_push_url_file": "../secrets/kuma-info-push-url"
 }
 ```
 
@@ -129,6 +138,7 @@ flowchart LR
 | `stream`、`commit`、`train_arguments` | | 写在任务描述里（单流配置写在配置里）：流名（要能当一层目录的名字，不能有方括号：rsync 会把它当通配符）；完整的 40 位 commit；训练命令的参数，要有 `--target-steps`（`--host`、`--out`、`--stream`、`--fork-from` 由控制端给） |
 | `fork_from` | 不分出 | 写在任务描述里（单流配置写在配置里），相对它所在的目录：分出的试跑的来源，服务器上的一份检查点文件（可以是指向它的链接）。还没有自己的检查点时，控制端抢卡之前查它在不在，把它传到运行时上、带 `--fork-from` 起训练；有了自己的检查点就不再用它 |
 | `home`、`drive`、`identity`、`push_url_file` | | 控制端的目录；rclone 的目标，每条流放在它下面的 `runs/<流名>/`，要写配好的 remote（`<remote>:<路径>`），不收带参数的连接串（它会写进运行时上的凭证）；给 `colab ssh` 的私钥；放通知地址的文件，不给就不推 |
+| `info_push_url_file` | 不播报 | 放播报地址（另一个 Kuma push 监控）的文件，相对配置所在目录 |
 | `gpu`、`lanes`、`grab_period_seconds`、`grab_alert_hours` | `G4`、8、55、2 | 抢哪种卡、几路、每路一个周期多少秒；抢了多久还没抢到时通知一次 |
 | `session_prefix`、`session_hours` | `neowmind`、23 | 会话名的前缀；会话开到多久换一台 |
 | `sync_minutes`、`stop_timeout_minutes`、`reconnect_seconds` | 10、45、120 | 隔多久拉一次；发了停下的信号后等多久；断线后重连多久算丢了 |

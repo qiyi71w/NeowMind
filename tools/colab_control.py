@@ -21,6 +21,7 @@ import fcntl
 import hashlib
 import json
 import os
+import queue
 import random
 import re
 import secrets
@@ -33,6 +34,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
@@ -387,6 +389,7 @@ class Config:
     idle_alert_minutes: float = 20.0  # hold 时卡空着，每隔这么久通知一次
     idle_release_minutes: float = 60.0  # hold 时卡空了这么久就放掉
     push_url_file: Path | None = None  # 放 Uptime Kuma push 地址的文件；没有就不推
+    info_push_url_file: Path | None = None  # 放播报用的另一个 Uptime Kuma push 地址的文件；没有就不播报
     host_package: str = "neowmind-host.tar.gz"
     game_package: str = "sts2-v0.111.1.tar"
     gpu: str = "G4"
@@ -418,7 +421,7 @@ class Config:
         unknown = set(raw) - known
         if unknown:
             raise ControlError(f"配置里有不认识的项：{', '.join(sorted(unknown))}")
-        for name in ("home", "identity", "push_url_file", "fork_from"):
+        for name in ("home", "identity", "push_url_file", "info_push_url_file", "fork_from"):
             if raw.get(name) is not None:
                 raw[name] = base / Path(raw[name]).expanduser()
         raw["train_arguments"] = _arguments(raw.get("train_arguments", ()))
@@ -685,14 +688,7 @@ class Notifier:
     def push(self, status: str, message: str) -> None:
         if not self.url:
             return
-        query = urllib.parse.urlencode({"status": status, "msg": message[:250], "ping": ""})
-        try:
-            # 状态页前面的 Cloudflare 拒绝 Python-urllib 的默认 User-Agent（403）。
-            request = urllib.request.Request(f"{self.url}?{query}", headers={"User-Agent": "neowmind-colab-control/1"})
-            with urllib.request.urlopen(request, timeout=15) as response:
-                response.read()
-        except OSError as error:
-            log(f"推送通知失败：{error}")
+        kuma_push(self.url, status, message)
 
     def start(self) -> None:
         def beat() -> None:
@@ -714,6 +710,70 @@ class Notifier:
         """停下等作者：推 down，之后不再推 up。"""
         self._stopped.set()
         self.alert(message)
+
+
+def kuma_push(url: str, status: str, message: str, *, timeout: float = 15) -> None:
+    """推一次 Uptime Kuma push 监控；说明截到 250 字以内。推不出去只记日志。"""
+    query = urllib.parse.urlencode({"status": status, "msg": message[:250], "ping": ""})
+    try:
+        # 状态页前面的 Cloudflare 拒绝 Python-urllib 的默认 User-Agent（403）。
+        request = urllib.request.Request(f"{url}?{query}", headers={"User-Agent": "neowmind-colab-control/1"})
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            response.read()
+    except OSError as error:
+        log(f"推送通知失败：{error}")
+
+
+class Broadcaster:
+    """播报：抢到卡、任务结束、放卡推到另一个 Uptime Kuma push 监控（info_push_url_file），和主监控分开。每条先推 down
+    带说明，过 gap 秒推回 up，Kuma 每条记一条 DOWN、一条 UP；挨着来的排队依次推，不丢。在后台线程里推：推送失败、挂住
+    都只影响播报，不挡控制端。"""
+
+    gap = 120.0
+    # 一次推送最多等这么久。
+    timeout = 15.0
+
+    def __init__(self, url: str | None) -> None:
+        self.url = url
+        self.sent: list[str] = []
+        self._pending: queue.Queue = queue.Queue()
+        self._lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+
+    def post(self, message: str | Callable[[], str]) -> None:
+        """排一条播报。message 可以是推的时候才生成说明的函数：查余额这类慢的事放到后台做。没配地址时什么都不做。"""
+        if not self.url:
+            return
+        with self._lock:
+            self._pending.put(message)
+            if self._thread is None:
+                self._thread = threading.Thread(target=self._run, daemon=True)
+                self._thread.start()
+
+    def _run(self) -> None:
+        while True:
+            message = self._pending.get()
+            if message is None:
+                return
+            try:
+                text = message() if callable(message) else message
+                log(f"播报：{text}")
+                self.sent.append(text)
+                kuma_push(self.url, "down", text, timeout=self.timeout)
+                time.sleep(self.gap)
+                kuma_push(self.url, "up", "播报完", timeout=self.timeout)
+            except Exception as error:  # 播报出错只记日志
+                log(f"播报出错：{type(error).__name__}: {error}")
+
+    def close(self) -> None:
+        """控制端结束前：排着的播报推完再走（等的时间有上限，推送挂住时不等下去）。"""
+        with self._lock:
+            thread, self._thread = self._thread, None
+            if thread is None:
+                return
+            waiting = self._pending.qsize() + 1
+            self._pending.put(None)
+        thread.join(waiting * (self.gap + 2 * self.timeout))
 
 
 class Colab:
@@ -1014,6 +1074,25 @@ def _rate(size: int, seconds: float) -> str:
     return f"{size / 2**20:.1f} MiB，{size / 2**20 / max(seconds, 0.001):.1f} MiB/s"
 
 
+def _duration(seconds: float) -> str:
+    seconds = max(0, int(seconds))
+    hours, rest = divmod(seconds, 3600)
+    minutes, seconds = divmod(rest, 60)
+    if hours:
+        return f"{hours} 小时 {minutes} 分"
+    if minutes:
+        return f"{minutes} 分 {seconds} 秒"
+    return f"{seconds} 秒"
+
+
+def _balance_text(balance: str | None) -> str:
+    return f"余额 {balance} 单元" if balance else "余额查不到"
+
+
+# 播报里任务结束的三种结果。
+TASK_ENDINGS = {"complete": "走完", "error": "出错", "cancelled": "撤掉"}
+
+
 class Controller:
     """控制端。一个实例有两层身份：
 
@@ -1031,6 +1110,8 @@ class Controller:
             self.state = session_state(config)
             url = config.push_url_file.read_text(encoding="utf-8").strip() if config.push_url_file else None
             self.notifier = Notifier(url, config.heartbeat_seconds)
+            info = config.info_push_url_file.read_text(encoding="utf-8").strip() if config.info_push_url_file else None
+            self.broadcaster = Broadcaster(info)
             self.colab = Colab(config.colab)
             self.queue = None if config.legacy else Queue(config.control_directory)
             # 走完的流在后台核对最终索引、撤掉的任务那条流在后台传完：流名 → 线程，以及那个线程的 worker 和它核对的目标
@@ -1043,6 +1124,7 @@ class Controller:
         else:
             self.state = parent.state
             self.notifier = parent.notifier
+            self.broadcaster = parent.broadcaster
             self.colab = parent.colab
             self.queue = parent.queue
         self.stop_flag = config.control_directory / "stop-requested"
@@ -1104,7 +1186,10 @@ class Controller:
             if self.config.legacy:
                 self.stream_state = self.state
                 self.task = self._legacy_task()
-            return self._run_locked()
+            try:
+                return self._run_locked()
+            finally:
+                self.broadcaster.close()
 
     def _run_locked(self) -> int:
         state = self.state.data
@@ -1332,6 +1417,7 @@ class Controller:
         if worker is not None:
             self._disown(worker)
             self._close_stream(worker)
+        self._announce_task("cancelled", "作者撤掉了")
         self._record_task("cancelled", "作者撤掉了")
 
     def _worker_for(self, record: dict) -> Controller | None:
@@ -1359,13 +1445,28 @@ class Controller:
         self.queue.remove(current["id"])
 
     def _task_done(self, outcome: str, detail: str) -> None:
-        """当前任务做完了：记下、从队列里删掉（先记再删：任务名在任何时候都查得到）。单流配置只是不再有当前任务。它那条流
-        的 worker 由调用的地方收尾。"""
+        """当前任务做完了：播报、记下、从队列里删掉（先记再删：任务名在任何时候都查得到）。单流配置只是不再有当前任务。它
+        那条流的 worker 由调用的地方收尾。"""
+        self._announce_task(outcome, detail)
         self.worker = None
         if self.config.legacy:
             return
         with self.queue.locked():
             self._record_task(outcome, detail)
+
+    def _announce_task(self, outcome: str, detail: str) -> None:
+        """播报当前任务结束（走完、出错、撤掉）：任务名、结果、那条流走到的模拟步、这件从第一次起训练到现在用了多久、余额
+        （推的时候再查）。"""
+        current = self.state.data.get("current")
+        if current is None or not self.broadcaster.url:
+            return
+        stream = current.get("stream")
+        steps = reached_steps(self.config.home / "runs" / stream / "out") if isinstance(stream, str) and stream else 0
+        started = current.get("started_at")
+        spent = f"用了 {_duration(time.time() - started)}" if started else "没起过训练"
+        head = f"任务 {current.get('name')} {TASK_ENDINGS[outcome]}：走到 {steps} 模拟步，{spent}"
+        colab = self.colab
+        self.broadcaster.post(lambda: f"{head}，{_balance_text(colab.balance())}；{detail}")
 
     def _close_stream(self, worker: Controller) -> None:
         """不再做的任务（撤掉了，或者重启前做过的）那条流的收尾：还记着 finishing（走完了、最终索引没核对过）的在后台
@@ -1497,7 +1598,8 @@ class Controller:
             self.state.save()
 
     def _task_failed(self, reason: str, *, upload: bool = True) -> int | None:
-        """当前任务做不下去：hold 只停住队列，控制端接着等；release 停下等作者。"""
+        """当前任务做不下去：播报；hold 只停住队列，控制端接着等；release 停下等作者。"""
+        self._announce_task("error", reason)
         if self.config.policy == "hold":
             self._pause(reason)
             return None
@@ -2020,6 +2122,12 @@ class Controller:
         self.state.data["session"] = None
         self.state.save()
         log(f"会话 {session['name']} 结束：{outcome}，{detail}")
+        lasted = f"开了 {_duration(entry['ended_at'] - session['started_at'])}" if session.get("started_at") else "开了多久不明"
+        try:
+            spent = f"这个会话花了 {Decimal(session['balance_start']) - Decimal(entry['balance_end'])} 单元"
+        except (KeyError, TypeError, ArithmeticError):
+            spent = "这个会话花了多少查不到"
+        self.broadcaster.post(f"放卡：会话 {session['name']} {lasted}，{spent}，{_balance_text(entry['balance_end'])}")
 
     def stop_requested(self) -> bool:
         return self.stop_flag.exists()
@@ -2131,6 +2239,7 @@ class Controller:
             self.state.save()
             return None
         log(f"抢到 {config.gpu}：{keep}，之前失败 {len(failures)} 次")
+        self.broadcaster.post(f"抢到 {config.gpu}：会话 {keep}，这一轮抢了 {_duration(time.monotonic() - started)}，失败 {len(failures)} 次")
         if alerted:
             self.notifier.alert(f"抢到了 {config.gpu}：{keep}")
         return keep
@@ -2205,6 +2314,7 @@ class Controller:
             try:
                 worker = self._current_task()
             except TaskHalt as error:
+                self._announce_task("error", str(error))
                 if self.config.policy != "hold":
                     return "halt", str(error)
                 self._pause(str(error))
@@ -2225,6 +2335,8 @@ class Controller:
             adopted = False
             if outcome == "halt" and self.stop_requested():
                 return outcome, detail
+            if outcome == "halt":
+                self._announce_task("error", detail)
             if outcome == "complete" and (self.config.policy == "hold" or self._more_work()):
                 self._hand_off(worker, detail)
                 continue
@@ -2305,6 +2417,8 @@ class Controller:
                 # 这一次起训练的记号先记下再起：控制端在起之前没了，重启后认回时不会把上一次（或者上一件）留下的退出码
                 # 算到这一次头上。
                 task["launch"] = f"{task['id']}.{secrets.token_hex(4)}"
+                # 播报里这件用了多久，从第一次起训练算起。
+                task.setdefault("started_at", time.time())
                 names = session.setdefault("tasks", [])
                 if task["name"] not in names:
                     names.append(task["name"])
