@@ -1,0 +1,42 @@
+{
+  "fixing_list": {
+    "network_size": "256x6",
+    "hosts": 80,
+    "gather_wait": 0.0002,
+    "step_limit": 10000,
+    "common_length": 88,
+    "group_size": 20,
+    "entity_limit": 192,
+    "candidate_limit": 176
+  },
+  "training_rate": 7832.9,
+  "method_settings": {
+    "control": {
+      "adam_betas": [0.9, 0.999],
+      "adam_epsilon": 1e-08,
+      "average_decay": 0.9997,
+      "batch_decisions": 32768,
+      "character": "CHARACTER.IRONCLAD",
+      "clip_range": 0.2,
+      "compiled": true,
+      "decay_steps": 200000000,
+      "entropy_in_combat": 0.01,
+      "entropy_out_of_combat": 0.03,
+      "fp16": true,
+      "gradient_clip": 1.0,
+      "lambda_in_combat": 0.95,
+      "lambda_out_of_combat": 0.95,
+      "learning_rate": 0.0003,
+      "pair_weight": null,
+      "pair_weight_rescale_at": null,
+      "pair_weight_target_ratio": null,
+      "passes": 2,
+      "perturbation": null,
+      "sparse_report_every": 100,
+      "steps_per_pass": 16,
+      "value_coefficient": 0.5,
+      "warmup_steps": 2000000,
+      "weight_decay": 0.01
+    }
+  }
+}
