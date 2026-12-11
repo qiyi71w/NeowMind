@@ -30,6 +30,7 @@ from neowmind.evaluation import (
     RUN_FINAL,
     RUN_FIXING,
     RUN_TRIAL,
+    action_seed,
     evaluation_pools,
     next_stop,
     run_id,
@@ -266,17 +267,17 @@ def test_at_an_evaluation_point_training_stops_on_the_target_leaves_an_evaluatio
         assert reading["mean_total_floor"] == 6 and reading["evaluation_steps"] == 500 * 12
         assert reading["attention_count_max"] == 9
 
-    # 每局留下对局记录、房间末的状态摘要和每一步的决策细节：贪心，分数最高的候选动作，并列取排在前面的。
+    # 每局留下对局记录、房间末的状态摘要和每一步的决策细节：每一步按这一步的概率抽，随机数的起点只由这一局的种子和进阶定。
     for ascension, index in ((10, 0), (0, 499)):
         name = f"run-{run_id(DEVELOPMENT, ascension, index):016x}"
         assert (directory / "records" / f"{name}.record").is_file() and (directory / "states" / f"{name}.states").is_file()
         decisions = torch.load(directory / "decisions" / f"{name}.decisions")
-        scores = decisions["scores"]
+        scores, probabilities = decisions["scores"], decisions["probabilities"]
         assert decisions["values"].shape == (6, 8) and scores.shape == (6, 4) and decisions["steps"].tolist() == [0, 2, 4, 6, 8, 10]
         assert torch.isinf(scores[:, 2:]).all()
-        best = scores == scores.max(dim=1, keepdim=True).values
-        assert decisions["actions"].tolist() == best.int().argmax(dim=1).tolist()
-        assert torch.allclose(decisions["probabilities"].sum(dim=1), torch.ones(6))
+        assert torch.equal(probabilities, torch.softmax(scores, dim=1))
+        generator = torch.Generator().manual_seed(action_seed(seeds[index], ascension))
+        assert decisions["actions"].tolist() == [int(torch.multinomial(row, 1, generator=generator)) for row in probabilities]
 
     session = json.loads((directory / "session-0001.json").read_text())
     assert (session["result"], session["groups_done"], session["groups_left"], session["evaluation_steps"]) == ("completed", 250, 0, 1_000 * 12)
@@ -424,6 +425,40 @@ def test_the_fixing_sampling_evaluation_uses_the_step_limit_written_in_its_check
     assert done.returncode == 0, done.stderr
     found = groups(results(out, checkpoint.name))
     assert len(found) == 2 * 500 // GROUP and {group["settings"]["step_limit"] for group in found.values()} == {used}
+
+
+def test_a_point_evaluated_by_choosing_actions_otherwise_is_not_mixed_and_is_taken_again_with_again(tmp_path, fake_host):
+    out = tmp_path / "out"
+    trained = train(fake_host, out, INTERVAL, "--run-kind", "fixing")
+    assert trained.returncode == 0, trained.stderr
+    checkpoint = out / "checkpoints" / "checkpoint-000001-evaluation.pt"
+    first = evaluate(fake_host, checkpoint)
+    assert first.returncode == 0, first.stderr
+    # 改成按概率抽之前那样评的组：设置里没有 action_choice；再去掉一半的组，这个点还欠着组。
+    directory = results(out, checkpoint.name)
+    for path in sorted((directory / "groups").glob("*.json")):
+        group = json.loads(path.read_text())
+        if group["group"] % 2:
+            path.unlink()
+            continue
+        del group["settings"]["action_choice"]
+        path.write_text(json.dumps(group))
+    before = {path.name: path.read_bytes() for path in (directory / "groups").iterdir()}
+
+    refused = evaluate(fake_host, checkpoint)
+
+    # 评测端收场的原因打在命令的标准输出上。
+    output = refused.stdout + refused.stderr
+    assert refused.returncode == 1 and "action_choice 从 None 变成 'sampled'" in output and "evaluate --again" in output, output
+    assert {path.name: path.read_bytes() for path in (directory / "groups").iterdir()} == before
+
+    again = evaluate(fake_host, checkpoint, "--again")
+
+    assert again.returncode == 0, again.stderr
+    [kept] = directory.parent.glob(f"{directory.name}@*")
+    assert {path.name: path.read_bytes() for path in (kept / "groups").iterdir()} == before
+    found = groups(directory)
+    assert len(found) == 2 * 500 // GROUP and {group["settings"]["action_choice"] for group in found.values()} == {"sampled"}
 
 
 def test_a_step_that_cannot_be_settled_at_an_evaluation_point_leaves_no_evaluation_checkpoint(tmp_path, fake_host):

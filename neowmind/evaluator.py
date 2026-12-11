@@ -21,6 +21,7 @@ import torch
 
 from neowmind.checkpoint import KIND_EVALUATION, CheckpointRefused, check_content, read_checkpoint
 from neowmind.evaluation import (
+    ACTION_CHOICE,
     ADMITTED_BY,
     DECISIONS,
     DEFAULT_GROUP_SIZE,
@@ -32,6 +33,7 @@ from neowmind.evaluation import (
     SUMMARY,
     EvaluationRefused,
     Group,
+    action_seed,
     checkpoint_run_kind,
     group_path,
     is_formal,
@@ -81,7 +83,8 @@ class EvaluationSettings:
 
 @dataclass
 class _Member:
-    """一组里的一局：槽位按种子的序号固定，就是它在这一组每次前向里的行。"""
+    """一组里的一局：槽位按种子的序号固定，就是它在这一组每次前向里的行。generator 是这一局按概率抽动作用的随机数，
+    起点只由种子和进阶定（evaluation.action_seed）。"""
 
     seed_index: int
     seed: str
@@ -96,6 +99,10 @@ class _Member:
     values: list[torch.Tensor] = field(default_factory=list)
     scores: list[torch.Tensor] = field(default_factory=list)
     probabilities: list[torch.Tensor] = field(default_factory=list)
+    generator: torch.Generator = field(init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        self.generator = torch.Generator().manual_seed(action_seed(self.seed, self.ascension))
 
 
 @dataclass
@@ -312,11 +319,14 @@ class Evaluator:
             "character": settings.character,
             "fp16": settings.fp16,
             "device": self.device.type,
+            "action_choice": ACTION_CHOICE,
         }
         for path in sorted((self.results / GROUPS).glob("*.json")):
             earlier = json.loads(path.read_text(encoding="utf-8"))["settings"]
             if earlier != self._settings:
                 changed = "；".join(f"{key} 从 {earlier.get(key)!r} 变成 {value!r}" for key, value in self._settings.items() if earlier.get(key) != value)
+                if earlier.get("action_choice") != ACTION_CHOICE:
+                    changed += "（已评的组是用别的办法选动作评的：要用现在的办法重取读数，用 evaluate --again）"
                 self._finish(RESULT_REFUSED, f"评测的设置和这个评测点上已评完的组不一样：{changed}")
             break
         if is_formal(self.run_kind):
@@ -436,8 +446,8 @@ class Evaluator:
     # ---- 前向和结果 ----
 
     def _step(self, running: _Running) -> None:
-        """一组走一次前向：行数固定是每组局数，第 j 行是组里第 j 局，打完了的局补全零的帧。贪心选分数最高的候选动作，
-        并列时取帧里排在前面的（torch.argmax 取第一个最大值）。"""
+        """一组走一次前向：行数固定是每组局数，第 j 行是组里第 j 局，打完了的局补全零的帧。每一局按网络给的概率抽一个
+        候选动作，用这一局自己的随机数（_Member.generator）：分数逐位相同时抽到的也相同，和同组还有谁、每组几局都无关。"""
         hello = self._hello
         blank = bytes(hello.step_bytes)
         payloads = [member.request if member.result is None else blank for member in running.members]
@@ -452,7 +462,6 @@ class Evaluator:
         outputs = self._forward(batch)
         scores, values, dangling = outputs.scores.cpu(), outputs.values.cpu(), outputs.dangling
         probabilities = torch.softmax(scores, dim=1)
-        actions = scores.argmax(dim=1).tolist()
         running.forwards += 1
         running.attention_count_max = max(running.attention_count_max, outputs.attention_count_max)
         self._forwards += 1
@@ -464,13 +473,14 @@ class Evaluator:
                 self._lose(host, "帧里有效候选动作的指针指到补齐位或小于 -1")
                 continue
             step = member.last_globals[GLOBAL_STEP]
+            action = int(torch.multinomial(probabilities[row], 1, generator=member.generator))
             member.steps.append(step)
-            member.actions.append(actions[row])
+            member.actions.append(action)
             member.values.append(values[row])
             member.scores.append(scores[row])
             member.probabilities.append(probabilities[row])
             member.request = None
-            self._send(host, lambda: host.connection.act(step, actions[row]))
+            self._send(host, lambda: host.connection.act(step, action))
 
     def _complete(self, running: _Running) -> None:
         """一组打完了：每一局的决策细节各写一个文件；过了准入的评测在开发池的第一组上另存一份每步的分数，给下一个评测点

@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import time
 from dataclasses import dataclass
@@ -55,6 +56,25 @@ SUMMARY = "summary.json"
 END_HOST_CRASH = "host_crash"  # 评测局里宿主崩溃：计为输
 # 组的结果里这一项是放行这次评测的通过记录的名字：这一组是过了准入评的。定数采样评测、资格生成和复评的组没有这一项。
 ADMITTED_BY = "qualification"
+# 评测怎么选动作，记进每一组的设置：按网络给的概率抽，随机数按局固定（见 docs/evaluation-protocol.md 的"打法"）。
+# 加这一项之前评的组是贪心评的，设置里没有它：和现在的组不混着补评，要用 evaluate --again 重取读数。
+ACTION_CHOICE = "sampled"
+EVALUATION_ACTION_STRING = "neowmind/evaluation-action/v1"
+
+
+def action_seed(seed: str, ascension: int) -> int:
+    """一局评测局按概率抽动作的随机数起点：SHA-256(固定串 ‖ 换行 ‖ 种子 ‖ 换行 ‖ 进阶的十进制写法) 的前 8 个字节按大端读成
+    整数、右移一位。只由这一局的种子和进阶定，和评的是哪份检查点、分在哪一组、每组局数都无关：同一个种子在两份检查点上
+    用同一串随机数。"""
+    return int.from_bytes(hashlib.sha256(f"{EVALUATION_ACTION_STRING}\n{seed}\n{ascension}".encode()).digest()[:8], "big") >> 1
+
+
+def played_otherwise(results: Path) -> bool:
+    """这份检查点上已评的组里有用别的办法选动作评的（加打法这一项之前的贪心组没有它）。"""
+    return any(
+        json.loads(path.read_text(encoding="utf-8"))["settings"].get("action_choice") != ACTION_CHOICE
+        for path in sorted((results / GROUPS).glob("*.json"))
+    )
 
 
 class EvaluationRefused(Exception):

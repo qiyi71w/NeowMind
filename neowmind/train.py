@@ -79,6 +79,7 @@ from neowmind.evaluation import (
     owed_evaluations,
     owed_groups,
     other_admissions,
+    played_otherwise,
     results_directory,
     run_end,
     write_missing_summaries,
@@ -1085,9 +1086,9 @@ def evaluate_checkpoint(
     准入的时不混着补评，抛 EvaluationRefused。定数试跑写的评测检查点上的是定数采样评测：不经准入、不复评，结果里没有
     通过记录。没过准入抛 QualificationError，这时什么都没写；复评不同也抛它，这时只留下复评自己的结果。
 
-    again 是重评（evaluate --again）：这份检查点已评完，或者已评的组是另一把钥匙下准入的，才可以。复评做在
-    <规范目录>.again/ 里；准入、复评都放行了，才把规范目录里原有的结果整个移到同级的历史目录，复评那个目录换成规范目录，
-    在里面从头评。不放行时规范目录不动。"""
+    again 是重评（evaluate --again）：这份检查点已评完，或者已评的组是另一把钥匙下准入的、或是用别的办法选动作评的，
+    才可以。复评做在<规范目录>.again/ 里；准入、复评都放行了，才把规范目录里原有的结果整个移到同级的历史目录，复评那个
+    目录换成规范目录，在里面从头评。不放行时规范目录不动。"""
     entry = index[name]
     checkpoint = out / CHECKPOINTS_DIRECTORY / name
     results = results_directory(out, name)
@@ -1128,11 +1129,14 @@ def evaluate_checkpoint(
 
 
 def check_finished(results: Path, entry: dict, group_size: int) -> None:
-    """重评前：这份检查点上已评的组和这次是同一把钥匙（或者都不经准入）时，要已经评完。还欠着组抛 EvaluationRefused。"""
-    if not results.is_dir() or owed_groups(results, entry["run_kind"], entry["simulation_steps"], group_size):
+    """重评前：这份检查点上已评的组和这次是同一把钥匙（或者都不经准入）、也是用同一种办法选动作评的时，要已经评完。
+    还欠着组抛 EvaluationRefused。"""
+    if not results.is_dir() or (
+        not played_otherwise(results) and owed_groups(results, entry["run_kind"], entry["simulation_steps"], group_size)
+    ):
         raise EvaluationRefused(
             f"{entry['name']} 还欠着组，已评的组和这次是同一把钥匙下的（或者都不经准入）：用普通补评接着评。--again 只给已经评完、"
-            "或者已评的组是另一把钥匙下准入的检查点"
+            "已评的组是另一把钥匙下准入的、或者已评的组是用别的办法选动作评的检查点"
         )
 
 
