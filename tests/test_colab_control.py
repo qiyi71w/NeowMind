@@ -2790,19 +2790,43 @@ def test_under_hold_a_resume_while_the_queue_is_stopped_is_picked_up_by_the_runn
 
 
 def test_a_finished_stream_whose_final_index_does_not_check_out_does_not_hold_up_the_next_task(world, monkeypatch):
+    gate = threading.Event()
+
     class LosesTheIndexOfStreamA(colab_control.Drive):
         def upload(self, source, relatives):
             if self.target.endswith("/runs/stream-a"):
                 relatives = [relative for relative in relatives if relative != "archive.json"]
             super().upload(source, relatives)
 
+        def read(self, relative):
+            # stream-a 的最终索引核对卡在这里，直到看到下一件起了训练。
+            if self.target.endswith("/runs/stream-a") and relative == "archive.json":
+                gate.wait(60)
+            return super().read(relative)
+
     monkeypatch.setattr(colab_control, "Drive", LosesTheIndexOfStreamA)
+    # 兜底：控制端要是在等这次核对，下一件要到这时才起。
+    fallback = threading.Timer(20, gate.set)
+    fallback.daemon = True
+    fallback.start()
     config = queue_config(world)
     submit_task(config, "first", "stream-a")
     submit_task(config, "second", "stream-b")
+    started_while_checking = []
+
+    def note():
+        started_while_checking.append(not gate.is_set())
+        gate.set()
+
+    soon(lambda: stream_records(config, "stream-b"), note)
     controller = colab_control.Controller(config)
 
-    assert bounded(world, controller.run) == 0
+    try:
+        assert bounded(world, controller.run) == 0
+    finally:
+        gate.set()
+
+    assert started_while_checking == [True]
 
     assert len(world.colab()["attempts"]) == 1 and controller_state(config)["halted"] is None
     first, second = stream_state(config, "stream-a"), stream_state(config, "stream-b")
@@ -2869,10 +2893,15 @@ def test_a_lost_session_is_replaced_only_while_there_is_work_and_training_goes_o
     pulled = config.home / "runs" / "stream-a" / "out" / "checkpoints"
     controller = colab_control.Controller(config)
 
+    lost_from = []
+
     def lose_sessions():
         # 拉到两份检查点之后会话丢了：队列里有活，换一台从最新的检查点接着训。
         wait_until(lambda: world.colab()["sessions"] and len(list(pulled.iterdir())) >= 2)
         kill(world, world.colab()["sessions"][0])
+        # 记下丢会话之后服务器上最新的那份：下一台要从它接着训。
+        wait_until(lambda: controller_state(config)["sessions"])
+        lost_from.append(colab_control.newest_checkpoint(pulled))
         # 做完了、卡空着的时候又丢了会话：队列里没有活，不另抢。
         wait_until(lambda: controller_state(config)["tasks"] and controller_state(config)["idle_since"])
         kill(world, controller_state(config)["session"]["name"])
@@ -2887,7 +2916,7 @@ def test_a_lost_session_is_replaced_only_while_there_is_work_and_training_goes_o
     state = controller_state(config)
     assert [entry["outcome"] for entry in state["sessions"]] == ["lost", "lost"] and len(world.colab()["attempts"]) == 2
     records = stream_records(config, "stream-a")
-    assert records[-1]["result"] == "target_reached" and records[-1]["started_from"] is not None
+    assert records[-1]["result"] == "target_reached" and records[-1]["started_from"] == lost_from[0]
     assert any("不另抢" in alert for alert in controller.notifier.alerts)
 
 
