@@ -1022,7 +1022,7 @@ class Controller:
     - 流层：一条流的镜像、上传账本、drive-owned、Drive 上的 runs/<流名>/、走完和最终索引核对；状态在
       runs/<流名>/control.json。当前任务那条流由一个流层的实例（worker）管：单流配置就是控制端自己；控制端配置每件任务
       另起一个（parent 指回控制端，共用通知、colab CLI 和会话层的状态）。走完的流由它的 worker 在后台核对最终索引
-      （finishers），不挡下一件。"""
+      （finishers），不挡下一件；同一条流接着训的一件接手那个 worker 的流锁和上传，不等它。"""
 
     def __init__(self, config: Config, *, parent: Controller | None = None, task: dict | None = None) -> None:
         self.config = config
@@ -1033,8 +1033,12 @@ class Controller:
             self.notifier = Notifier(url, config.heartbeat_seconds)
             self.colab = Colab(config.colab)
             self.queue = None if config.legacy else Queue(config.control_directory)
-            # 走完的流在后台核对最终索引、撤掉的任务那条流在后台传完：流名 → 线程。同一条流再轮到时先等它做完。
+            # 走完的流在后台核对最终索引、撤掉的任务那条流在后台传完：流名 → 线程，以及那个线程的 worker 和它核对的目标
+            # （只传不核对的是 None）。同一条流再轮到时，目标更大（或者那边只在传）就接手，不然等它做完。
             self.finishers: dict[str, threading.Thread] = {}
+            self.handed: dict[str, tuple[Controller, int | None]] = {}
+            # 后台线程放开流锁、写核对结果，和接手的一方拿走流锁、把它记成被接手（superseded），在这把锁里做。
+            self.finish_lock = threading.Lock()
             self.idle_alerts = 0
         else:
             self.state = parent.state
@@ -1069,6 +1073,8 @@ class Controller:
         self.uploader: threading.Thread | None = None
         # 这件任务这一次的训练命令可能还在运行时上跑：起了、或者认回时看到在跑；看到退出码、不见了、没起过时是 False。
         self.running = False
+        # 这条流已经由接着做的一件接手：后台的核对、传完不再写这条流的状态，结果不算数。
+        self.superseded = False
         if parent is None:
             self.worker = self
 
@@ -1149,13 +1155,14 @@ class Controller:
         走完了却停在最终索引的核对上（finishing）时，照更新之前的规矩只重新核对、不再起训练（训练程序会拒绝已到目标的
         启动）；之后同一个流名只把目标调大时清掉走完的标记，从镜像接着训。"""
         config = worker.config
-        if worker is not self:
+        if worker is not self and not self._take_over(worker):
             finisher = self.finishers.get(config.stream)
             if finisher is not None and finisher.is_alive():
                 return "busy", f"{config.stream} 在后台的收尾还没做完"
-            self.finishers.pop(config.stream, None)
+            self._drop_finisher(config.stream)
             if not worker.claim():
                 return "halt", f"另一个控制端正管着 {config.stream}，这里不碰它：等那边做完、或者把它停下再 resume"
+        if worker is not self:
             left = [key for key in ("session", "grabbing", "halted") if worker.stream_state.data.get(key)]
             if left:
                 return "halt", f"{config.stream} 的 control.json 里还记着单流配置的控制端的 {', '.join(left)}：先用那份单流配置处理完，再 resume"
@@ -1167,7 +1174,11 @@ class Controller:
             state["owner"] = self.config.name
             worker.stream_state.save()
         finishing = state.get("finishing")
-        if finishing:
+        if finishing and worker is not self and config.target_steps > finishing["target_steps"]:
+            # 前一件走完了、最终索引还没核对过，这件接着训：finishing 留着（这件没走完时照它在后台核对，走完了由这件自己的
+            # 核对顶替），这时不核对、不等。
+            log(f"{config.stream} 上目标 {finishing['target_steps']} 的最终索引还没核对过：接着训到 {config.target_steps}，不等这次核对")
+        elif finishing:
             config.stage.mkdir(parents=True, exist_ok=True)
             problem = worker._finish_upload()
             if problem:
@@ -1191,6 +1202,41 @@ class Controller:
         if worker is not self and worker.stream_state.data.get("owner") == self.config.name:
             worker.stream_state.data["owner"] = None
             worker.stream_state.save()
+
+    def _take_over(self, worker: Controller) -> bool:
+        """这条流在后台收尾（核对最终索引、或者只在传完）时，接着做的这一件接手它：核对的目标比这件小、或者那边只在传，
+        就拿走那个 worker 的流锁，和它共用这条流的状态、上传账本的锁，那边记成被接手（之后的结果不算数，见
+        _finish_in_background）。最终索引的核对责任留在这条流的 finishing 里（见 _begin）。接手不了（那边核对的目标不比
+        这件小、或者已经做完）返回 False。"""
+        stream = worker.config.stream
+        finisher = self.finishers.get(stream)
+        handed = self.handed.get(stream)
+        if finisher is None or handed is None or not finisher.is_alive():
+            return False
+        previous, target = handed
+        if target is not None and worker.config.target_steps <= target:
+            return False
+        with self.finish_lock:
+            lock, previous.stream_lock = previous.stream_lock, None
+            if lock is not None:
+                previous.superseded = True
+        if lock is None:
+            # 那边刚做完、流锁已经放开（线程只差返回）：等它返回，照常锁这条流。
+            finisher.join()
+            return False
+        self._drop_finisher(stream)
+        # 那边的上传线程只是通知它停：在途的一次传完再停，会话循环不等它。
+        previous.uploader_stopped.set()
+        previous.upload_now.set()
+        worker.stream_lock = lock
+        worker.stream_state = previous.stream_state
+        worker.transfers_lock, worker.upload_lock, worker.pulling = previous.transfers_lock, previous.upload_lock, previous.pulling
+        log(f"{stream} 在后台的收尾由任务 {worker.task['name']} 接手，不等它")
+        return True
+
+    def _drop_finisher(self, stream: str) -> None:
+        self.finishers.pop(stream, None)
+        self.handed.pop(stream, None)
 
     def claim(self) -> bool:
         """锁住这条流的目录（单流配置的控制端锁的是同一个文件）：一条流同一时刻只归一个控制端。锁住之后再读这条流的状态。"""
@@ -1227,26 +1273,17 @@ class Controller:
         """这一轮要做的任务（它那条流的 worker）；队列空了、停住了、排在最前的一时读不了、或者当前那件的流在后台收尾还没
         做完时是 None。单流配置就是那一件，走完了是 None。
 
-        控制端配置按投的顺序取：当前那件的队列文件不在了（只在它没在跑时撤得掉，见 cancel）就换下一件；文件在、只是一时
-        读不了，照样是它（当前任务的描述记在状态里）。新取的一件先过 _begin，早就走完的记成做完、接着取下一件；做不下去抛
-        TaskHalt，这时它仍是当前任务。"""
+        控制端配置按投的顺序取：当前那件撤掉了就先结算（见 _settle_cancelled），换下一件；文件在、只是一时读不了，照样是
+        它（当前任务的描述记在状态里）。新取的一件先过 _begin，早就走完的记成做完、接着取下一件；做不下去抛 TaskHalt，
+        这时它仍是当前任务。"""
         if self.config.legacy:
             return self.worker
         state = self.state.data
         while True:
             with self.queue.locked():
                 entries = self.queue.entries()
+                self._settle_cancelled(entries)
                 current = state.get("current")
-                if current is not None and current["id"] not in entries:
-                    # 撤掉之后队列照样停着，等作者 resume（改过的那件投在后面）。
-                    log(f"任务 {current['name']} 撤掉了")
-                    worker = self.worker if self.worker is not None and self.worker.task["id"] == current["id"] else self._worker_for(current)
-                    self.worker = None
-                    if worker is not None:
-                        self._disown(worker)
-                        self._wind_down(worker)
-                    self._record_task("cancelled", "作者撤掉了")
-                    current = None
                 if state.get("held"):
                     return None
                 if current is None:
@@ -1283,13 +1320,34 @@ class Controller:
             self.worker = worker
             return worker
 
+    def _settle_cancelled(self, entries: dict) -> None:
+        """当前那件的队列文件不在了（只在它没在跑时撤得掉，见 cancel）：记成 cancelled，它那条流照规矩收尾（见
+        _close_stream）。撤掉之后队列照样停着，等作者 resume（改过的那件投在后面）。在队列锁里调。"""
+        current = self.state.data.get("current")
+        if current is None or current["id"] in entries:
+            return
+        log(f"任务 {current['name']} 撤掉了")
+        worker = self.worker if self.worker is not None and self.worker.task["id"] == current["id"] else self._worker_for(current)
+        self.worker = None
+        if worker is not None:
+            self._disown(worker)
+            self._close_stream(worker)
+        self._record_task("cancelled", "作者撤掉了")
+
     def _worker_for(self, record: dict) -> Controller | None:
-        """按一件任务的记录（当前任务或做过的任务）给它那条流一个 worker、锁住这条流；描述不合格或者锁不住时是 None。"""
+        """按一件任务的记录（当前任务或做过的任务）给它那条流一个 worker、锁住这条流；描述不合格、锁不住、或者这条流归
+        别的控制端（流层的 owner）时是 None：那样的流这里什么都不做。"""
         try:
             worker = Controller(self.config.for_task(record["task"]), parent=self, task=record)
         except (ControlError, KeyError, TypeError):
             return None
-        return worker if worker.claim() else None
+        if not worker.claim():
+            return None
+        if worker.stream_state.data.get("owner") not in (None, self.config.name):
+            log(f"控制端 {worker.stream_state.data['owner']} 占着 {worker.config.stream}，它的收尾这里不做")
+            worker.release_claim()
+            return None
+        return worker
 
     def _record_task(self, outcome: str, detail: str) -> None:
         """当前任务记进做过的任务（连同它的描述：重启之后还要按它管那条流的收尾），不再是当前任务。在队列锁里调。"""
@@ -1309,48 +1367,40 @@ class Controller:
         with self.queue.locked():
             self._record_task(outcome, detail)
 
+    def _close_stream(self, worker: Controller) -> None:
+        """不再做的任务（撤掉了，或者重启前做过的）那条流的收尾：还记着 finishing（走完了、最终索引没核对过）的在后台
+        核对它记着的那个目标，不然在后台把拉来还没传的传完。"""
+        finishing = worker.stream_state.data.get("finishing")
+        if finishing:
+            log(f"{worker.config.stream} 还记着 finishing：在后台核对目标 {finishing['target_steps']} 的最终索引")
+            self._finish_in_background(worker, finishing["detail"], finishing["target_steps"])
+        else:
+            self._wind_down(worker)
+
     def _wind_down(self, worker: Controller) -> None:
-        """不再做的任务（撤掉了，或者重启前做过的）那条流：拉来还没传的在后台传完，再放开这条流。"""
+        """拉来还没传的在后台传完，再放开这条流；同一条流上接着做的一件接手时就此停下（见 _take_over）。"""
         stream = worker.config.stream
 
         def wind_down() -> None:
             try:
-                while not worker.upload() and not worker.drive_conflict:
+                while not worker.superseded and not worker.upload() and not worker.drive_conflict:
                     time.sleep(worker.config.sync_minutes * 60)
             except Exception as error:  # 后台线程不能悄悄死掉
                 self.notifier.alert(f"{stream} 在后台传 Drive 时出错：{type(error).__name__}: {error}")
             finally:
                 worker.stop_uploads()
-                worker.release_claim()
+                with self.finish_lock:
+                    worker.release_claim()
 
         thread = threading.Thread(target=wind_down, daemon=True)
         thread.start()
         self.finishers[stream] = thread
-
-    def _continues_stream(self, worker: Controller) -> bool:
-        """排在这件后面的下一件接着训同一条流、目标更大：这条流还要往下走，这件就不做最终索引核对（照"同流名调大目标接着
-        训"的规矩，核对留到这条流真走完的那件）。"""
-        current = (self.state.data.get("current") or {}).get("id")
-        with self.queue.locked():
-            following = [task for identifier, task in self.queue.entries().items() if identifier != current]
-        if not following or following[0] is None or following[0].get("stream") != worker.config.stream:
-            return False
-        try:
-            return self.config.for_task(following[0]).target_steps > worker.config.target_steps
-        except (ControlError, KeyError, TypeError):
-            return False
-
-    def _pass_on(self, worker: Controller, detail: str) -> None:
-        """走完了的一件，下一件接着训同一条流：这件记成做完；这条流不记走完、不核对最终索引，拉来还没传的由下一件的上传
-        线程接着传。归属照旧是这个控制端。"""
-        log(f"任务 {worker.task['name']} 走完了：{detail}；下一件接着训 {worker.config.stream}，最终索引等这条流走完再核对")
-        worker.stop_uploads()
-        self._task_done("complete", detail)
-        worker.release_claim()
+        self.handed[stream] = (worker, None)
 
     def _hand_off(self, worker: Controller, detail: str) -> None:
         """走完了的一件（会话还接着用）：先记下那条流"走完了、等最终索引核对"，这件任务算做完；都传到 Drive、核对最终索引
-        交给它的 worker 在后台做，不等它就做下一件。"""
+        交给它的 worker 在后台做，不等它就做下一件。下一件接着训同一条流、目标更大时，它接手这个 worker（见 _take_over），
+        核对的责任留在 finishing 里。"""
         target = worker.config.target_steps
         worker.stream_state.data["finishing"] = {"detail": detail, "target_steps": target}
         worker.stream_state.data["owner"] = None
@@ -1360,27 +1410,34 @@ class Controller:
         self._finish_in_background(worker, detail, target)
 
     def _finish_in_background(self, worker: Controller, detail: str, target: int) -> None:
-        """后台：都传到 Drive、核对最终索引，过了记成走完；没过只通知，那条流记着 finishing（控制端重启后再核对，同一条流
-        再轮到时照现有规矩处理）。"""
+        """后台：都传到 Drive、核对目标 target 的最终索引，过了记成走完（走完的就是这个目标）；没过只通知，那条流记着
+        finishing（控制端重启后再核对，同一条流再轮到时照现有规矩处理）。同一条流上接着训的一件接手之后，这边的结果不算数。"""
         stream = worker.config.stream
 
         def finish() -> None:
             try:
                 problem = worker._finish_upload()
-                if problem:
-                    self.notifier.alert(f"{stream} 走完了，最终索引核对没过，这条流记着 finishing（不挡队列）：{problem}")
-                elif worker._complete(detail, target):
-                    log(f"{stream} 走完了，Drive 上的最终索引核对过了：{detail}")
+                with self.finish_lock:
+                    if worker.superseded:
+                        log(f"{stream} 由接着训的一件接手，目标 {target} 的最终索引核对留在 finishing 里")
+                        return
+                    if problem:
+                        self.notifier.alert(f"{stream} 走完了，最终索引核对没过，这条流记着 finishing（不挡队列）：{problem}")
+                    else:
+                        worker._record_completed(detail, target)
+                        log(f"{stream} 走完了，Drive 上的最终索引核对过了：{detail}")
             except Exception as error:  # 后台线程不能悄悄死掉
                 self.notifier.alert(f"{stream} 在后台核对最终索引时出错，这条流记着 finishing：{type(error).__name__}: {error}")
             finally:
                 worker.stop_uploads()
-                worker.release_claim()
+                with self.finish_lock:
+                    worker.release_claim()
 
         worker.start_uploads()
         thread = threading.Thread(target=finish, daemon=True)
         thread.start()
         self.finishers[stream] = thread
+        self.handed[stream] = (worker, target)
 
     def _resume_finishing(self) -> None:
         """控制端重启之后：做过的任务那些流里，还记着 finishing 的在后台重新核对最终索引，拉来还没传完的在后台传完；都
@@ -1402,12 +1459,7 @@ class Controller:
                 worker.release_claim()
                 log(f"另一个控制端正管着 {stream}，它的收尾这里不做")
                 continue
-            finishing = worker.stream_state.data.get("finishing")
-            if finishing:
-                log(f"{stream} 还记着 finishing：在后台重新核对最终索引")
-                self._finish_in_background(worker, finishing["detail"], finishing["target_steps"])
-            else:
-                self._wind_down(worker)
+            self._close_stream(worker)
 
     def _take_resume(self) -> None:
         """作者在控制端运行时执行了 resume（留下 resume-requested）：队列停住的接着排。停住之前查出的 Drive 问题作者可能已经
@@ -1452,10 +1504,20 @@ class Controller:
         return self._halt(reason, upload=upload)
 
     def _blocked(self) -> bool:
-        """当前任务那条流在后台的收尾还没做完（见 _begin 的 busy）。"""
+        """当前任务那条流在后台的收尾还没做完，这件也接手不了它（见 _begin 的 busy）。"""
         current = self.state.data.get("current")
-        finisher = self.finishers.get(current["stream"]) if current else None
-        return finisher is not None and finisher.is_alive() and (self.worker is None or self.worker.task["id"] != current["id"])
+        if current is None or (self.worker is not None and self.worker.task["id"] == current["id"]):
+            return False
+        finisher = self.finishers.get(current["stream"])
+        if finisher is None or not finisher.is_alive():
+            return False
+        target = self.handed.get(current["stream"], (None, None))[1]
+        if target is None:
+            return False
+        try:
+            return self.config.for_task(current["task"]).target_steps <= target
+        except (ControlError, KeyError, TypeError):
+            return False
 
     def _has_work(self) -> bool:
         """有现在就能做的任务：单流配置那一件还没走完；控制端配置队列里有当前那件、或者排在最前的读得了，队列没停住，
@@ -1488,6 +1550,7 @@ class Controller:
                 log(f"等 {stream} 在后台的收尾做完")
                 thread.join()
         self.finishers.clear()
+        self.handed.clear()
         if self._has_work():
             return None
         if not self.config.legacy:
@@ -1510,16 +1573,20 @@ class Controller:
 
     def _complete(self, detail: str, target: int) -> bool:
         """最终索引核对过了：记下走完（连同走完时的目标）。这件任务的目标比 target 大时不记走完，返回 False，接着训。"""
-        state = self.stream_state.data
-        state["finishing"] = None
         if self.config.target_steps > target:
             log(f"走完的是目标 {target}，配置里的目标已经调高到 {self.config.target_steps}：从镜像接着训")
-            state["completed"] = None
+            self.stream_state.data["finishing"] = None
+            self.stream_state.data["completed"] = None
             self.stream_state.save()
             return False
+        self._record_completed(detail, target)
+        return True
+
+    def _record_completed(self, detail: str, target: int) -> None:
+        state = self.stream_state.data
+        state["finishing"] = None
         state["completed"] = {"at": time.time(), "detail": detail, "target_steps": target}
         self.stream_state.save()
-        return True
 
     def _drive_owned(self) -> bool:
         """这一遍能不能往 Drive 上的 runs/<流名>/ 写：写 Drive、删 Drive 的每条路都先过这一关。
@@ -1860,6 +1927,9 @@ class Controller:
             f"一次还是不齐；查明原因、把 {ours} 传到那里之后 resume：控制端只重新核对，不再起训练"
         )
         while True:
+            if self.superseded:
+                # 同一条流上接着训的一件接手了：这次核对不再做，责任留在 finishing 里。
+                return None
             if not self.upload():
                 if self.drive_conflict:
                     return self.drive_conflict
@@ -2127,8 +2197,8 @@ class Controller:
             connection.close()
 
     def _run_session(self, connection: Connection, session: dict, adopted: bool) -> tuple[str, str]:
-        """一个会话上一件接一件：同一时刻只做一件。一件走完了，会话还要用（hold，或者后面还排着）就做下一件，不停会话：下一件
-        接着训同一条流、目标更大时这条流照"调大目标接着训"算，不核对最终索引；不然这条流的最终索引核对交到后台。任务出错时
+        """一个会话上一件接一件：同一时刻只做一件。一件走完了，会话还要用（hold，或者后面还排着）就做下一件，不停会话：这条流
+        的最终索引核对交到后台；下一件接着训同一条流、目标更大时接手它，不等这次核对（见 _take_over）。任务出错时
         hold 只停住队列（卡留着、按空闲计时），release 停会话、停下等作者。作者要求停下是整个控制端的事：停当前任务、拉完、
         停会话，排着的留在队列里；起任何一件之前都先看这个要求（见 _drive）。"""
         while True:
@@ -2156,10 +2226,7 @@ class Controller:
             if outcome == "halt" and self.stop_requested():
                 return outcome, detail
             if outcome == "complete" and (self.config.policy == "hold" or self._more_work()):
-                if self._continues_stream(worker):
-                    self._pass_on(worker, detail)
-                else:
-                    self._hand_off(worker, detail)
+                self._hand_off(worker, detail)
                 continue
             if outcome == "halt" and self.config.policy == "hold":
                 self._task_exited(worker)
@@ -2189,6 +2256,9 @@ class Controller:
             self.notifier.alert(f"{why}，留着 {session['name']}：空到 {config.idle_release_minutes:g} 分钟放卡")
         while True:
             self._take_resume()
+            # 停住时撤掉的当前任务在这里就结算，不等下一件开始。
+            with self.queue.locked():
+                self._settle_cancelled(self.queue.entries())
             if self.stop_requested():
                 return "halt", "作者要求停下：没有在做的任务，停会话"
             if self._has_work():

@@ -3488,3 +3488,124 @@ def test_status_after_a_release_halt_shows_no_running_task_but_still_the_failed_
     assert report["session"] is None and report["running"] is None
     assert report["state"]["current"]["name"] == "broken" and "退出码 1" in report["state"]["halted"]["reason"]
     assert "after" in report["queued"]
+
+
+def test_a_controller_that_cancelled_a_conflicting_task_leaves_the_owned_streams_files_alone(world):
+    """I2r：控制端 A 管着流 shared、停着等作者（流层 owner 是 A），这条流有拉来还没传的暂存、账本里没有传过的项。另一个
+    控制端 B（Drive 目标不同）投一件这条流上的任务，撞上冲突停下；作者撤掉这件、resume、再起 B：B 不能替 A 收这条流的
+    尾，暂存、上传账本、两个 Drive 目标都不变。"""
+    first = queue_config(world)
+    run_directory = first.home / "runs" / "shared"
+    staged = run_directory / "archive" / "segment-0001" / "segment.json"
+    staged.parent.mkdir(parents=True)
+    staged.write_text(json.dumps({"stream": "shared", "segment": 1, "started_at": 12345.0}))
+    ledger_path = run_directory / "transfers.json"
+    ledger_path.write_text(json.dumps({"pulled": {"segment-0001/segment.json": f"{staged.stat().st_size} 1"}, "uploaded": {}}))
+    (run_directory / "control.json").write_text(json.dumps({"completed": None, "finishing": None, "owner": first.name}))
+    staged_bytes, ledger, stream = staged.read_bytes(), ledger_path.read_text(), (run_directory / "control.json").read_text()
+    other_drive = world.drive.parent / "drive-other"
+    second = queue_config(world, name="other", drive=str(other_drive))
+    path = str(write_config(second))
+    submit_task(second, "b", "shared", target=200000)
+    assert bounded(world, colab_control.Controller(second).run) == 0
+    assert "shared" in controller_state(second)["halted"]["reason"]
+
+    assert colab_control.main(["cancel", "b", "--config", path]) == 0
+    assert colab_control.main(["resume", "--config", path]) == 0
+    controller = colab_control.Controller(second)
+    assert bounded(world, controller.run) == 0
+    for thread in list(controller.finishers.values()):
+        thread.join(30)
+
+    assert staged.exists() and staged.read_bytes() == staged_bytes and ledger_path.read_text() == ledger
+    assert json.loads((run_directory / "control.json").read_text())["owner"] == json.loads(stream)["owner"]
+    for drive in (world.drive, other_drive):
+        base = drive / "runs" / "shared"
+        assert not base.exists() or not any(path.is_file() for path in base.rglob("*"))
+    assert world.colab()["attempts"] == []
+
+
+def test_a_continuation_submitted_while_the_previous_final_check_is_stuck_starts_on_the_same_session(world, monkeypatch):
+    """I3r：hold 下只投了 A；A 走完、它的最终索引核对已在后台开始并卡住之后，才投同一条流上目标更大的 B：B 不等这次
+    核对，在原会话上起训练。"""
+    gate, entered = threading.Event(), threading.Event()
+    read = colab_control.Drive.read
+
+    def stuck_on_the_final_index(self, relative):
+        if relative == "archive.json":
+            entered.set()
+            gate.wait(60)
+        return read(self, relative)
+
+    monkeypatch.setattr(colab_control.Drive, "read", stuck_on_the_final_index)
+    # 兜底：控制端要是在等这次核对，B 要到这时才起。
+    fallback = threading.Timer(20, gate.set)
+    fallback.daemon = True
+    fallback.start()
+    config = queue_config(world, policy="hold")
+    submit_task(config, "first", "shared", target=1000)
+    started_while_stuck = []
+
+    def note():
+        started_while_stuck.append(not gate.is_set())
+        gate.set()
+
+    soon(entered.is_set, lambda: submit_task(config, "longer", "shared", target=2000))
+    soon(lambda: len(stream_records(config, "shared")) >= 2, note)
+    soon(lambda: len(controller_state(config)["tasks"]) == 2, lambda: request_stop(config))
+    try:
+        assert bounded(world, colab_control.Controller(config).run) == 0
+    finally:
+        gate.set()
+
+    assert started_while_stuck == [True]
+    assert [(record["name"], record["outcome"]) for record in controller_state(config)["tasks"]] == [("first", "complete"), ("longer", "complete")]
+    assert len(world.colab()["attempts"]) == 1
+
+
+def test_cancelling_a_failed_continuation_keeps_the_previous_tasks_final_check(world, monkeypatch):
+    """N2：同一条流先 A 后目标更大的 B，B 的训练出错、确认退出后作者撤掉 B 再 resume；这条流在 Drive 上的最终索引一直
+    缺着。A 仍是做完的任务，这条流留着 A 那个目标的 finishing（等最终索引核对），不能就此丢掉这次核对。"""
+
+    class LosesTheIndexOfTheSharedStream(colab_control.Drive):
+        def upload(self, source, relatives):
+            if self.target.endswith("/runs/shared"):
+                relatives = [relative for relative in relatives if relative != "archive.json"]
+            super().upload(source, relatives)
+
+    monkeypatch.setattr(colab_control, "Drive", LosesTheIndexOfTheSharedStream)
+    launch = colab_control.Controller.launch
+    failing = world.root / "fail-trainer"
+
+    def only_the_continuation_fails(self, connection, session):
+        if self.config.target_steps == 2000:
+            failing.touch()
+        else:
+            failing.unlink(missing_ok=True)
+        return launch(self, connection, session)
+
+    monkeypatch.setattr(colab_control.Controller, "launch", only_the_continuation_fails)
+    config = queue_config(world, policy="hold")
+    path = str(write_config(config))
+    submit_task(config, "first", "shared", target=1000)
+    submit_task(config, "longer", "shared", target=2000)
+    answers = []
+
+    def cancel_then_resume():
+        answers.append(colab_control.main(["cancel", "longer", "--config", path]))
+        answers.append(colab_control.main(["resume", "--config", path]))
+
+    soon(lambda: controller_state(config)["held"], cancel_then_resume)
+    soon(lambda: [record["outcome"] for record in controller_state(config)["tasks"]] == ["complete", "cancelled"], lambda: request_stop(config))
+    controller = colab_control.Controller(config)
+
+    assert bounded(world, controller.run) == 0
+    for thread in list(controller.finishers.values()):
+        thread.join(30)
+
+    assert answers == [0, 0]
+    state = controller_state(config)
+    assert [(record["name"], record["outcome"]) for record in state["tasks"]] == [("first", "complete"), ("longer", "cancelled")]
+    assert [record["result"] for record in stream_records(config, "shared")] == ["target_reached", "error"]
+    shared = stream_state(config, "shared")
+    assert shared["completed"] is None and shared["finishing"] is not None and shared["finishing"]["target_steps"] == 1000
