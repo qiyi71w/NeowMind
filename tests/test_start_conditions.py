@@ -336,7 +336,7 @@ def test_formal_training_on_the_runtime_starts_with_the_servers_receipt_late_in_
     ("name", "written", "reason"),
     [
         ("hosts", 3, "fixing_list.hosts 从 3 变成 4"),
-        # 帧的上限由宿主握手时报、写进检查点；启动条件按配置（不给时是宿主的默认值）比，不等握手。
+        # 帧的上限由宿主握手时报、写进检查点；启动条件按配置比，不等握手。
         ("entity_limit", 192, "fixing_list.entity_limit 从 192 变成 8"),
     ],
 )

@@ -140,6 +140,7 @@ class Bench:
             target_steps=target,
             hosts=hosts,
             gather_wait=gather_wait,
+            network_size="128x4",
             common_length=10,
             device="cpu",
             compiled=False,

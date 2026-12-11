@@ -72,6 +72,8 @@ from neowmind.random_runs import summary_fields
 from neowmind.step_account import AccountingError, AmbiguousStep, LedgerError, StepAccount, read_ledger
 from neowmind.training_seeds import LOW_ASCENSION, SAMPLER_ACTION_STRING, SAMPLER_PREFERENCE_STRING, TrainingSeeds, stream_seed
 
+DEFAULT_STEP_LIMIT = 10_000
+
 # 这个训练段怎么收的场。
 RESULT_TARGET = "target_reached"  # 累计模拟步走到了目标
 RESULT_STOPPED = "stopped"  # 收到了停下的命令
@@ -93,7 +95,7 @@ def ledger_name(slot: int, launch: int) -> str:
 
 @dataclass(frozen=True)
 class SamplerSettings:
-    """采样端的设置。宿主数、攒批等待、单局步数上限、网络档位、常用档和每组局数属于定数清单，定数试跑之前用这里的临时值。"""
+    """采样端的设置。宿主数、攒批等待、单局步数上限、网络档位、常用档和每组局数属于定数清单。"""
 
     stream: str  # 这一遍的流名
     segment: int  # 训练段序号，从 1 起
@@ -104,11 +106,11 @@ class SamplerSettings:
     start_training_seconds: float = 0.0  # 这个训练段开始时已有的累计训练时间
     method: str = METHOD_CONTROL  # 组别
     run_kind: str = RUN_TRIAL  # 运行类型，见 neowmind/evaluation.py
-    hosts: int = 32
+    hosts: int = 80
     gather_wait: float = 200e-6  # 攒批等待：第一帧到了之后最多再等这么久就前向
     quota_chunk: int = 16  # 每次回宿主时把它手上的额度补到这么多步
-    step_limit: int = 20_000  # 单局步数上限
-    network_size: str = "128x4"
+    step_limit: int = DEFAULT_STEP_LIMIT
+    network_size: str = "256x6"
     common_length: int = DEFAULT_COMMON_LENGTH
     character: str = "CHARACTER.IRONCLAD"
     device: str = "cuda"

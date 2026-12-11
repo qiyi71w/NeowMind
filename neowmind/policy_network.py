@@ -41,8 +41,7 @@ HEAD_WIDTH = 64
 VALUE_OUTPUTS = 8
 # 打分头最后一层的两组权重。
 IN_COMBAT, OUT_OF_COMBAT = 0, 1
-# 采样端常用档的临时值，定数试跑之后改成定数清单里的数。
-DEFAULT_COMMON_LENGTH = 96
+DEFAULT_COMMON_LENGTH = 88
 WEIGHTS_FORMAT = 1
 
 

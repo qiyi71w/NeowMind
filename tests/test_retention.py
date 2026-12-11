@@ -569,9 +569,10 @@ def test_the_estimate_counts_evaluation_decisions_at_the_configured_candidate_li
     shape = {"rate": 30_000.0, "network_size": "192x4", "start_steps": 500_000_000, "target_steps": 1_000_000_000, "run_kind": RUN_FINAL}
     narrow = estimate_run(**shape, candidate_limit=128)
     wide = estimate_run(**shape, candidate_limit=256)
+    assert estimate_run(**shape) == estimate_run(**shape, candidate_limit=176)
 
     # 每局按 1,000 步算，候选动作上限多 128 个，每步的分数和概率各多 128 个 float32：1,024 字节。
-    assert narrow == estimate_run(**shape) and narrow["evaluation_games"] == 10 * 1_000 + 2 * 8_000
+    assert narrow["evaluation_games"] == 10 * 1_000 + 2 * 8_000
     assert wide["archive_bytes"] - narrow["archive_bytes"] == pytest.approx(26_624_000_000, abs=1)
     assert wide["working_bytes"] - narrow["working_bytes"] == pytest.approx(9_216_000_000, abs=1)
     assert wide["backup_bytes"] == narrow["backup_bytes"]

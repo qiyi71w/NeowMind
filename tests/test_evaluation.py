@@ -78,7 +78,7 @@ def train_command(fake_host: Path, out: Path, target: int, *extra: str) -> list[
     return command(
         "train", fake_host,
         "--out", str(out), "--stream", "eval-stream", "--target-steps", str(target),
-        "--no-compile", "--batch-decisions", "256", "--common-length", "10", "--evaluation-interval-steps", str(INTERVAL), *extra,
+        "--no-compile", "--network", "128x4", "--batch-decisions", "256", "--common-length", "10", "--evaluation-interval-steps", str(INTERVAL), *extra,
     )  # fmt: skip
 
 

@@ -53,9 +53,9 @@ IMAGE_VARIABLE = "COLAB_RELEASE_TAG"
 # 正式训练的一遍记下自己用的是哪一轮资格（资格检查点和开发池种子文件的哈希）：在输出目录里。
 ROUND_FILE = "qualification-round.json"
 PASS_NUMBERS = (1, 2)  # 资格生成的两遍
-# 命令行上不给帧的上限时宿主用的值，和 host/NeowMind.Protocol/Wire.cs 里的一样。评测端和采样端握手时拿宿主报的核对。
-HOST_ENTITY_LIMIT = 192
-HOST_CANDIDATE_LIMIT = 128
+# 训练、单独评测和资格生成共用的帧上限默认值，见 docs/fixing-list.json。
+DEFAULT_ENTITY_LIMIT = 192
+DEFAULT_CANDIDATE_LIMIT = 176
 REPLAYS_PER_ASCENSION = 10  # 重走核对：每个进阶抽这么多局
 # 通过记录里必须有的项。digest 是其余各项的校验摘要。
 RECORD_FIELDS = (
@@ -125,13 +125,13 @@ def environment_key(
     *,
     network_size: str,
     group_size: int,
-    entity_limit: int | None,
-    candidate_limit: int | None,
+    entity_limit: int,
+    candidate_limit: int,
     step_limit: int,
     device: str,
     fp16: bool,
 ) -> dict:
-    """启动时读出的环境钥匙。environment 是主控读的环境各项（train.read_environment）；帧的上限不给时是宿主的默认值。
+    """启动时读出的环境钥匙。environment 是主控读的环境各项（train.read_environment）；帧的上限取传给宿主的数。
     读不出 commit、主程序集的哈希，或者用显卡时读不出驱动的版本，抛 NoRecord：凑不齐钥匙就没法找记录。"""
     main = main_assembly_sha256()
     if main is None:
@@ -151,8 +151,8 @@ def environment_key(
         "image": os.environ.get(IMAGE_VARIABLE),  # 不在 Colab 上时是 None
         "network_size": network_size,
         "group_size": group_size,
-        "entity_limit": HOST_ENTITY_LIMIT if entity_limit is None else entity_limit,
-        "candidate_limit": HOST_CANDIDATE_LIMIT if candidate_limit is None else candidate_limit,
+        "entity_limit": entity_limit,
+        "candidate_limit": candidate_limit,
         "step_limit": step_limit,
         "device": torch.device(device).type,
         "fp16": fp16,

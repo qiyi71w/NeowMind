@@ -41,13 +41,15 @@ FIXED_PROFILE = {
 # 测试里正式训练的配置：每个训练段 4 台假宿主、每组 4 局、CPU、不开 fp16、不编译、一批 256 个网络决策、常用档 10。
 FORMAL = (
     "--hosts", str(HOSTS), "--group-size", str(GROUP), "--device", "cpu", "--no-fp16", "--no-compile",
-    "--batch-decisions", "256", "--common-length", "10", "--min-free-gb", "0",
+    "--network", "128x4", "--batch-decisions", "256", "--common-length", "10", "--min-free-gb", "0",
 )  # fmt: skip
 
 
 def published_fixing_list() -> dict:
     """照测试里正式训练的配置写的公开的定数清单。"""
-    settings = SamplerSettings(stream="", segment=1, target_steps=0, hosts=HOSTS, common_length=10, group_size=GROUP, device="cpu", compiled=False, fp16=False)
+    settings = SamplerSettings(
+        stream="", segment=1, target_steps=0, hosts=HOSTS, network_size="128x4", common_length=10, group_size=GROUP, device="cpu", compiled=False, fp16=False
+    )
     return {
         "fixing_list": {**fixing_list(settings), "network_size": settings.network_size, "entity_limit": 8, "candidate_limit": 4},
         "training_rate": TRAINING_RATE,

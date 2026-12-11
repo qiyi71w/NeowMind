@@ -50,7 +50,7 @@ def train(qualified: Qualified, out: Path, target: int, *extra: str, records: Pa
     arguments = command(
         "train", qualified, *qualified.qualification(records),
         "--out", str(out), "--stream", "qualification-test", "--target-steps", str(target),
-        "--no-compile", "--batch-decisions", "256", "--common-length", "10", "--evaluation-interval-steps", str(INTERVAL), *extra,
+        "--no-compile", "--network", "128x4", "--batch-decisions", "256", "--common-length", "10", "--evaluation-interval-steps", str(INTERVAL), *extra,
     )  # fmt: skip
     return run(arguments, qualified, game)
 
@@ -136,7 +136,7 @@ def test_a_record_generated_into_an_empty_directory_lets_the_first_evaluation_po
     path = published(qualified.records)
     record = json.loads(path.read_bytes())
     assert path.stem == record["key_name"] == key_name(record["key"]) and record["digest"] == record_digest(record)
-    assert (record["key"]["group_size"], record["key"]["step_limit"], record["key"]["entity_limit"], record["key"]["candidate_limit"]) == (GROUP, 20_000, 8, 4)
+    assert (record["key"]["group_size"], record["key"]["step_limit"], record["key"]["entity_limit"], record["key"]["candidate_limit"]) == (GROUP, 10_000, 8, 4)
     # 动作序列是对局记录里每一步选的（宿主自己走的也在），和对局记录的 SHA-256 一起记下。
     assert len(record["runs"]) == 1_000 and all(len(run["actions"]) == run["steps"] and run["record_sha256"] for run in record["runs"])
     # 两个进阶各自的局数合计，键是 snake_case。
@@ -377,7 +377,7 @@ def test_a_record_of_another_key_does_not_let_an_evaluation_through(qualified, c
 def test_another_gpu_driver_or_runtime_image_is_another_key(qualified, monkeypatch):
     monkeypatch.setenv("NEOWMIND_GAME_DIR", str(qualified.game))
     monkeypatch.delenv(IMAGE_VARIABLE, raising=False)
-    arguments = Namespace(group_size=GROUP, entity_limit=8, candidate_limit=4, step_limit=20_000, device="cpu", no_fp16=True)
+    arguments = Namespace(group_size=GROUP, entity_limit=8, candidate_limit=4, step_limit=10_000, device="cpu", no_fp16=True)
     network = read_checkpoint(qualified.checkpoint)["identity"]["structure"]["network_size"]
     environment = read_environment(False)
     # 这里算出的钥匙和主控算的一样：它的记录就是那一条。

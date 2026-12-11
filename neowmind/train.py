@@ -56,7 +56,6 @@ from neowmind.checkpoint import (
     read_checkpoint,
 )
 from neowmind.evaluation import (
-    DEFAULT_GROUP_SIZE,
     EVALUATION_INTERVAL,
     RECHECKS,
     RECORDS,
@@ -89,8 +88,8 @@ from neowmind.evaluation_pools import PoolError
 from neowmind.files import sync_directory, write_json
 from neowmind.learner import LearnerSettings
 from neowmind.qualification import (
-    HOST_CANDIDATE_LIMIT,
-    HOST_ENTITY_LIMIT,
+    DEFAULT_CANDIDATE_LIMIT,
+    DEFAULT_ENTITY_LIMIT,
     QualificationError,
     admit,
     check_round_kept,
@@ -534,12 +533,7 @@ class _Processes:
             raise RetentionError(f"训练目录所在的盘只剩 {free / 2**30:.1f} GiB，不到留存余量 {self.arguments.min_free_gb:g} GiB：先归档或者腾出地方")
 
     def _host_limits(self) -> list[str]:
-        """帧的两个上限：命令行上给了就交给宿主，没给用宿主自己的默认值。"""
-        limits = []
-        for option, value in (("--entity-limit", self.arguments.entity_limit), ("--candidate-limit", self.arguments.candidate_limit)):
-            if value is not None:
-                limits += [option, str(value)]
-        return limits
+        return ["--entity-limit", str(self.arguments.entity_limit), "--candidate-limit", str(self.arguments.candidate_limit)]
 
     def _process_record(self) -> dict:
         return {
@@ -854,7 +848,7 @@ class TrainingSegment(_Processes):
         write_run_description(out, read_state(out))
 
     def _formal_launch(self, start: _Start, settings: SamplerSettings) -> Launch:
-        """启动条件要核对的东西。帧的两个上限命令行上不给时是宿主的默认值。"""
+        """启动条件要核对的东西。"""
         arguments = self.arguments
         return Launch(
             repository=REPOSITORY,
@@ -872,8 +866,8 @@ class TrainingSegment(_Processes):
             fixing_list={
                 **fixing_list(settings),
                 "network_size": settings.network_size,
-                "entity_limit": HOST_ENTITY_LIMIT if arguments.entity_limit is None else arguments.entity_limit,
-                "candidate_limit": HOST_CANDIDATE_LIMIT if arguments.candidate_limit is None else arguments.candidate_limit,
+                "entity_limit": arguments.entity_limit,
+                "candidate_limit": arguments.candidate_limit,
             },
             method_settings=method_settings(settings, self.learner_settings, self.candidate),
             checkpoint=None if start.checkpoint is None else start.checkpoint.name,
@@ -1298,9 +1292,9 @@ def add_process_arguments(parser: argparse.ArgumentParser, defaults: SamplerSett
     parser.add_argument("--host", required=True, type=host_executable, help="宿主的可执行文件")
     parser.add_argument("--hosts", type=int, default=defaults.hosts)
     parser.add_argument("--step-limit", type=int, default=defaults.step_limit, help="单局步数上限，训练局和评测局都用它")
-    parser.add_argument("--entity-limit", type=int, help="帧的实体记录条数上限，交给宿主；不给用宿主的默认值")
-    parser.add_argument("--candidate-limit", type=int, help="帧的候选动作个数上限，交给宿主；不给用宿主的默认值")
-    parser.add_argument("--group-size", type=int, default=DEFAULT_GROUP_SIZE, help="评测的每组局数 G")
+    parser.add_argument("--entity-limit", type=int, default=DEFAULT_ENTITY_LIMIT, help="帧的实体记录条数上限，交给宿主")
+    parser.add_argument("--candidate-limit", type=int, default=DEFAULT_CANDIDATE_LIMIT, help="帧的候选动作个数上限，交给宿主")
+    parser.add_argument("--group-size", type=int, default=defaults.group_size, help="评测的每组局数 G")
     parser.add_argument("--device", default=defaults.device)
     parser.add_argument("--no-fp16", action="store_true")
     parser.add_argument(

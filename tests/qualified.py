@@ -75,7 +75,7 @@ def build(directory: Path) -> Qualified:
         [
             sys.executable, "-m", "neowmind.train", "--host", str(host), *PROCESS,
             "--out", str(directory / "fixing"), "--stream", "qualification-stream", "--target-steps", str(INTERVAL), "--run-kind", "fixing",
-            "--no-compile", "--batch-decisions", "256", "--common-length", "10", "--evaluation-interval-steps", str(INTERVAL),
+            "--no-compile", "--network", "128x4", "--batch-decisions", "256", "--common-length", "10", "--evaluation-interval-steps", str(INTERVAL),
         ],  # fmt: skip
         cwd=REPO_ROOT,
         env=qualified.environment(),

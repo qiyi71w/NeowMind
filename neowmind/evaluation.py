@@ -35,7 +35,7 @@ RELEASE_POOL = SEALED
 RELEASE_ASCENSION = 10
 DEVELOPMENT_PREFIX = 500  # 每个评测点都读开发池的前这么多个种子
 ASCENSIONS = (10, 0)  # 每个池在两个进阶上用同一批种子各打一遍
-DEFAULT_GROUP_SIZE = 10  # 每组局数 G 的临时值，定数试跑之后改成定数清单里的数
+DEFAULT_GROUP_SIZE = 20  # 每组局数 G
 # 评测局的局编号：高 16 位是池，32–47 位是进阶，低 32 位是种子在池里的序号。对局记录的文件名由它定。
 POOL_CODES = {DEVELOPMENT: 1, EXPLORATION: 2, SEALED: 3}
 

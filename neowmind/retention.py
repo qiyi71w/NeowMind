@@ -45,7 +45,7 @@ from neowmind.evaluation import (
 )
 from neowmind.evaluation_pools import DEVELOPMENT
 from neowmind.files import PARTIAL_SUFFIX, sync_directory, write_json, write_json_lines
-from neowmind.qualification import HOST_CANDIDATE_LIMIT, ROUND_FILE
+from neowmind.qualification import DEFAULT_CANDIDATE_LIMIT, ROUND_FILE
 from neowmind.sampler import RESULT_PROBE, RESULT_REFUSED, RESULT_STOPPED, RESULT_TARGET
 
 REPOSITORY = Path(__file__).resolve().parents[1]
@@ -666,7 +666,7 @@ def estimate_run(
     start_steps: int = 0,
     segment_hours: float = 8.0,
     run_kind: str = RUN_TRIAL,
-    candidate_limit: int = HOST_CANDIDATE_LIMIT,
+    candidate_limit: int = DEFAULT_CANDIDATE_LIMIT,
 ) -> dict:
     """估一遍训练（从 start_steps 到 target_steps）要占多少盘，单位字节。
 
@@ -1425,7 +1425,7 @@ def main(argv: list[str] | None = None) -> int:
         "--run-kind", choices=RUN_KINDS, default=RUN_TRIAL, help="运行类型：定各评测点另读哪些池（探索阶段的终点、最终那一遍各段终点和 7.5 亿步）"
     )
     estimate.add_argument(
-        "--candidate-limit", type=int, default=HOST_CANDIDATE_LIMIT, help="帧的候选动作个数上限（定数清单里的）：评测局的决策细节按它补齐"
+        "--candidate-limit", type=int, default=DEFAULT_CANDIDATE_LIMIT, help="帧的候选动作个数上限（定数清单里的）：评测局的决策细节按它补齐"
     )
     estimate.add_argument("--out", type=Path, default=Path("."), help="训练目录要放在哪（只用来看余量）")
     external = commands.add_parser("external", help="外置硬盘接上时：另一块盘上的完整存档和对拍记录整个拷过去")

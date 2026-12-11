@@ -60,7 +60,7 @@ from neowmind.network_inputs import build_static_inputs, raw_batch
 from neowmind.policy_network import PolicyNetwork, SamplingForward
 from neowmind.qualification import host_mismatch
 from neowmind.random_runs import summary_fields
-from neowmind.sampler import RESULT_CAPACITY, RESULT_ERROR, RESULT_STOPPED, host_identity, report_finished
+from neowmind.sampler import DEFAULT_STEP_LIMIT, RESULT_CAPACITY, RESULT_ERROR, RESULT_STOPPED, host_identity, report_finished
 
 RESULT_COMPLETED = "completed"  # 欠着的组都评完了
 RESULT_REFUSED = "evaluation_refused"  # 检查点和这次握手的内容、或者评测的设置和已评完的组对不上：没有开评
@@ -70,11 +70,11 @@ GLOBAL_TOTAL_FLOOR = 4
 
 @dataclass(frozen=True)
 class EvaluationSettings:
-    """评测模式的设置。每组局数、单局步数上限和帧的上限（宿主握手时报）属于定数清单，定数试跑之前用临时值。"""
+    """评测模式的设置。每组局数、单局步数上限和帧的上限（宿主握手时报）属于定数清单。"""
 
     hosts: int
     group_size: int = DEFAULT_GROUP_SIZE
-    step_limit: int = 20_000
+    step_limit: int = DEFAULT_STEP_LIMIT
     device: str = "cuda"
     fp16: bool = True
     character: str = "CHARACTER.IRONCLAD"
