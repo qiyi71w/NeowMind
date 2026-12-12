@@ -29,6 +29,7 @@ from neowmind import retention
 from neowmind.checkpoint import read_checkpoint, write_checkpoint
 from neowmind.evaluation import ADMITTED_BY, DEVELOPMENT, RUN_FINAL, run_id, run_name
 from neowmind.evaluation_pools import load_pools
+from neowmind import qualification
 from neowmind.qualification import IMAGE_VARIABLE, NoRecord, Round, RecordExists, admit, keep_round, key_name, publish, record_digest
 from neowmind.retention import ARCHIVE_VARIABLE, Storage, archive_run, copy_to_external, read_state, write_state
 from neowmind.train import current_key, read_environment
@@ -374,9 +375,10 @@ def test_a_record_of_another_key_does_not_let_an_evaluation_through(qualified, c
     assert not results(copied, FIRST).exists()
 
 
-def test_another_gpu_driver_or_runtime_image_is_another_key(qualified, monkeypatch):
+def test_another_gpu_driver_or_runtime_image_is_another_key(qualified, monkeypatch, tmp_path):
     monkeypatch.setenv("NEOWMIND_GAME_DIR", str(qualified.game))
     monkeypatch.delenv(IMAGE_VARIABLE, raising=False)
+    monkeypatch.setattr(qualification, "INIT_ENVIRONMENT", tmp_path / "no-init-environ")
     arguments = Namespace(group_size=GROUP, entity_limit=8, candidate_limit=4, step_limit=10_000, device="cpu", no_fp16=True)
     network = read_checkpoint(qualified.checkpoint)["identity"]["structure"]["network_size"]
     environment = read_environment(False)
@@ -388,6 +390,16 @@ def test_another_gpu_driver_or_runtime_image_is_another_key(qualified, monkeypat
     monkeypatch.setenv(IMAGE_VARIABLE, "release-colab_another")
     with pytest.raises(NoRecord, match="没有与当前钥匙对应的通过记录"):
         admit(qualified.records, qualified.checkpoint, current_key(arguments, environment, network))
+    # 经 SSH 起的进程自己没有这个变量，Colab 只设在 1 号进程里：照样读得到，换了镜像照样是另一把钥匙。
+    monkeypatch.delenv(IMAGE_VARIABLE)
+    init = tmp_path / "init-environ"
+    init.write_bytes(b"HOME=/root\0COLAB_RELEASE_TAG=release-colab_another\0PATH=/usr/bin\0")
+    monkeypatch.setattr(qualification, "INIT_ENVIRONMENT", init)
+    with pytest.raises(NoRecord, match="没有与当前钥匙对应的通过记录"):
+        admit(qualified.records, qualified.checkpoint, current_key(arguments, environment, network))
+    assert current_key(arguments, environment, network)["image"] == "release-colab_another"
+    init.write_bytes(b"HOME=/root\0")
+    admit(qualified.records, qualified.checkpoint, current_key(arguments, environment, network))
     # 用显卡时读不出驱动的版本：凑不齐钥匙，不当作哪个驱动都行。
     with pytest.raises(NoRecord, match="读不出显卡驱动的版本"):
         current_key(Namespace(**{**vars(arguments), "device": "cuda"}), {**environment, "gpu_driver": None}, network)

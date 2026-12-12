@@ -49,7 +49,9 @@ RECORD_FORMAT = 1
 GAME_DIR_VARIABLE = "NEOWMIND_GAME_DIR"  # 宿主也从它找游戏目录
 MAIN_ASSEMBLY = Path("data_sts2_windows_x86_64") / "sts2.dll"
 # Colab 运行时镜像的标识：Colab 在每个运行时里设的这个变量。换了镜像（驱动和各包的版本可能都没变）也是另一个环境。
+# Colab 只把它设在运行时的 1 号进程里，经 SSH 起的进程继承不到，所以进程自己的环境里没有时读 1 号进程的环境。
 IMAGE_VARIABLE = "COLAB_RELEASE_TAG"
+INIT_ENVIRONMENT = Path("/proc/1/environ")
 # 正式训练的一遍记下自己用的是哪一轮资格（资格检查点和开发池种子文件的哈希）：在输出目录里。
 ROUND_FILE = "qualification-round.json"
 PASS_NUMBERS = (1, 2)  # 资格生成的两遍
@@ -120,6 +122,21 @@ def main_assembly_sha256() -> str | None:
         return None
 
 
+def runtime_image() -> str | None:
+    """Colab 运行时镜像的标识：先看进程自己的环境变量，没有再看 1 号进程的环境；都没有（不在 Colab 上，或者 1 号进程的
+    环境读不了）时是 None。"""
+    value = os.environ.get(IMAGE_VARIABLE)
+    if value:
+        return value
+    try:
+        entries = INIT_ENVIRONMENT.read_bytes().split(b"\0")
+    except OSError:
+        return None
+    prefix = IMAGE_VARIABLE.encode("ascii") + b"="
+    found = next((entry[len(prefix) :] for entry in entries if entry.startswith(prefix)), b"")
+    return found.decode("utf-8", "replace") or None
+
+
 def environment_key(
     environment: dict,
     *,
@@ -148,7 +165,7 @@ def environment_key(
         "torch": environment["torch"],
         "triton": environment["triton"],
         "gpu_driver": environment["gpu_driver"],
-        "image": os.environ.get(IMAGE_VARIABLE),  # 不在 Colab 上时是 None
+        "image": runtime_image(),  # 不在 Colab 上时是 None
         "network_size": network_size,
         "group_size": group_size,
         "entity_limit": entity_limit,
