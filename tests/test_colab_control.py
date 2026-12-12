@@ -6,6 +6,7 @@ rclone 写的一个本地目录。
 """
 
 import fcntl
+import hashlib
 import io
 import json
 import os
@@ -15,6 +16,7 @@ import sys
 import tarfile
 import threading
 import time
+import zipfile
 from datetime import datetime
 from pathlib import Path
 
@@ -1871,6 +1873,221 @@ def test_the_fork_source_is_found_relative_to_the_config_file(tmp_path, monkeypa
     assert colab_control.Config.load(path).fork_from.resolve() == source
 
 
+@pytest.mark.parametrize(
+    ("arguments", "field"),
+    [
+        (["--lockstep-pass", "l.json"], "lockstep_pass"),
+        (["--permutation-pass=p.json"], "permutation_pass"),
+        (["--qualification-checkpoint", "q.pt"], "qualification_checkpoint"),
+        (["--qualification-records=records"], "qualification_records"),
+    ],
+)
+def test_formal_training_inputs_written_as_arguments_still_load_but_not_together_with_their_item(tmp_path, arguments, field):
+    # 更新之前的单流配置把运行时上的路径直接写在参数里（试跑的资格记录就是这样给的），照旧能用；和对应的项一起写时拒绝。
+    values = {"stream": "s", "commit": "0" * 40, "train_arguments": ["--target-steps", "10", *arguments], "home": ".", "drive": "d:x", "identity": "k"}
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(values))
+    colab_control.Config.load(path)
+
+    path.write_text(json.dumps({**values, field: "elsewhere"}))
+    with pytest.raises(colab_control.ControlError, match=field):
+        colab_control.Config.load(path)
+
+
+def git(*arguments, cwd):
+    command = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "-c", "init.defaultBranch=main", *arguments]
+    return subprocess.run(command, cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+
+
+def test_the_code_of_a_commit_is_checked_out_clean_with_the_repositorys_main_recorded_as_origin_main(tmp_path):
+    if shutil.which("git") is None:
+        pytest.skip("要 git")
+    # 公开仓库：main 上两个 commit，另一条分支上一个试跑用的 commit。
+    source = tmp_path / "source"
+    source.mkdir()
+    git("init", "-q", cwd=source)
+    (source / ".gitignore").write_text(".venv/\n")
+    (source / "design.md").write_text("one")
+    git("add", ".", cwd=source)
+    git("commit", "-qm", "one", cwd=source)
+    published = git("rev-parse", "HEAD", cwd=source)
+    git("checkout", "-qb", "trial", cwd=source)
+    (source / "trial.txt").write_text("trial")
+    git("add", ".", cwd=source)
+    git("commit", "-qm", "trial", cwd=source)
+    trial = git("rev-parse", "HEAD", cwd=source)
+    git("checkout", "-q", "main", cwd=source)
+    (source / "design.md").write_text("two")
+    git("commit", "-qam", "two", cwd=source)
+    main = git("rev-parse", "HEAD", cwd=source)
+    repository = tmp_path / "repository.git"
+    git("clone", "-q", "--bare", str(source), str(repository), cwd=tmp_path)
+
+    for commit, on_main in ((published, True), (trial, False)):
+        code = tmp_path / "code" / commit
+        subprocess.run(["bash", "-s", "--", str(repository), commit, str(code)], input=colab_control.CODE_SCRIPT, text=True, check=True, capture_output=True)
+        (code / ".venv" / "bin").mkdir(parents=True)
+
+        # 检出的是这个 commit，工作区（含没跟踪的文件）干净；origin/main 是仓库的 main，第 1 条按它核对，不在 main 上的
+        # 试跑 commit 过不了。
+        assert git("rev-parse", "HEAD", cwd=code) == commit
+        assert git("status", "--porcelain", "--untracked-files=all", cwd=code) == ""
+        assert git("rev-parse", "refs/remotes/origin/main", cwd=code) == main
+        ancestry = subprocess.run(["git", "merge-base", "--is-ancestor", commit, "refs/remotes/origin/main"], cwd=code, capture_output=True)
+        assert (ancestry.returncode == 0) == on_main
+    # 第 2 条要 main 的历史：文件在这个 commit 里的那一版是哪个 commit 写的。
+    assert git("log", "-1", "--format=%H", published, "--", "design.md", cwd=tmp_path / "code" / published) == published
+
+
+# 运行时上的训练程序前面套一层：起训练命令时带的正式训练的输入，按参数给的路径读出来，记进 inputs-read.jsonl（每次起
+# 训练一行：参数 → {相对那一样的路径: 内容的 SHA-256}）给测试比。其余交给假训练程序（它不认这几个参数）。
+INPUTS_GUARD = r'''#!/usr/bin/env python3
+import hashlib, json, os, sys
+from pathlib import Path
+
+trainer = TRAINER_PATH
+arguments = sys.argv[1:]
+if arguments[:2] == ["-m", "neowmind.train"]:
+    read = {}
+    for flag in ("--lockstep-pass", "--permutation-pass", "--qualification-checkpoint", "--qualification-records"):
+        if flag in arguments:
+            path = Path(arguments[arguments.index(flag) + 1])
+            if path.is_dir():
+                read[flag] = {item.relative_to(path).as_posix(): hashlib.sha256(item.read_bytes()).hexdigest() for item in sorted(path.rglob("*")) if item.is_file()}
+            else:
+                read[flag] = {path.name: hashlib.sha256(path.read_bytes()).hexdigest()}
+    with open(Path(os.environ["FAKE_COLAB_DIR"]) / "inputs-read.jsonl", "a") as file:
+        file.write(json.dumps(read) + "\n")
+os.execv(trainer, [trainer, *arguments])
+'''
+
+QUALIFICATION_ROUND = "0123456789abcdef-fedcba9876543210"
+RECORD_KEY = "ab" * 32
+
+
+def formal_inputs(base):
+    """服务器上正式训练的四样输入：对拍重比、置换测试的通过记录，资格检查点（torch.save 写的 zip，给的是指向它的链接），
+    记录目录（一轮一个子目录，记录以钥匙命名）。返回任务描述里的那几项。"""
+    base.mkdir(parents=True)
+    (base / "lockstep-pass.json").write_text('{"check": "lockstep", "passed": true}')
+    (base / "permutation-pass.json").write_text('{"check": "permutation", "passed": true}')
+    with zipfile.ZipFile(base / "checkpoint-000005-evaluation.pt", "w") as checkpoint:
+        checkpoint.writestr("archive/data.pkl", b"qualification checkpoint")
+        checkpoint.writestr("archive/version", b"3\n")
+    (base / "qualification.pt").symlink_to("checkpoint-000005-evaluation.pt")
+    (base / "records" / QUALIFICATION_ROUND).mkdir(parents=True)
+    (base / "records" / QUALIFICATION_ROUND / f"{RECORD_KEY}.json").write_text(json.dumps({"key_name": RECORD_KEY}))
+    return {
+        "lockstep_pass": base / "lockstep-pass.json",
+        "permutation_pass": base / "permutation-pass.json",
+        "qualification_checkpoint": base / "qualification.pt",
+        "qualification_records": base / "records",
+    }
+
+
+def sha256_of(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def test_formal_training_inputs_reach_the_runtime_before_every_launch_and_stay_out_of_the_archive(world, monkeypatch, tmp_path):
+    guard = tmp_path / "inputs-guard"
+    guard.write_text(INPUTS_GUARD.replace("TRAINER_PATH", repr(str(world.colab_binary.parent / "trainer"))))
+    guard.chmod(0o755)
+    install_trainer(monkeypatch, guard)
+    launches = []
+    script = colab_control.Connection.script
+
+    def recording(self, body, *arguments, timeout=600):
+        if body == colab_control.LAUNCH_SCRIPT:
+            launches.append(list(arguments[2:]))
+        return script(self, body, *arguments, timeout=timeout)
+
+    monkeypatch.setattr(colab_control.Connection, "script", recording)
+    inputs = formal_inputs(world.config().home / "formal")
+    config = world.config(train_arguments=("--target-steps", "8000"), session_hours=2.0 / 3600, **inputs)
+
+    assert bounded(world, colab_control.Controller(config).run) == 0
+
+    state = control_state(config)
+    assert state["completed"] and not state["halted"] and len(state["sessions"]) >= 2
+    # 每个会话起训练之前都传一遍，参数指到运行时上这件任务的 inputs 目录；资格检查点用链接指向的那份的文件名。
+    remote = f"{REMOTE_ROOT}/inputs/{config.stream}"
+    assert len(launches) >= 2 and all(launch[-8:] == [
+        "--lockstep-pass", f"{remote}/lockstep-pass/lockstep-pass.json",
+        "--permutation-pass", f"{remote}/permutation-pass/permutation-pass.json",
+        "--qualification-checkpoint", f"{remote}/qualification-checkpoint/checkpoint-000005-evaluation.pt",
+        "--qualification-records", f"{remote}/qualification-records",
+    ] for launch in launches)  # fmt: skip
+    # 训练程序按这些参数读到的，就是服务器上的那几份。
+    read = [json.loads(line) for line in (world.root / "inputs-read.jsonl").read_text().splitlines()]
+    record = inputs["qualification_records"] / QUALIFICATION_ROUND / f"{RECORD_KEY}.json"
+    assert read == [{
+        "--lockstep-pass": {"lockstep-pass.json": sha256_of(inputs["lockstep_pass"])},
+        "--permutation-pass": {"permutation-pass.json": sha256_of(inputs["permutation_pass"])},
+        "--qualification-checkpoint": {"checkpoint-000005-evaluation.pt": sha256_of(inputs["qualification_checkpoint"])},
+        "--qualification-records": {f"{QUALIFICATION_ROUND}/{RECORD_KEY}.json": sha256_of(record)},
+    }] * len(launches)  # fmt: skip
+    # 输入不进镜像、存档和 Drive。
+    names = {"lockstep-pass.json", "permutation-pass.json", "checkpoint-000005-evaluation.pt", f"{RECORD_KEY}.json"}
+    assert not names & {Path(name).name for name in drive_files(world, config)}
+    assert not names & {path.name for path in config.run_directory.rglob("*")}
+
+
+@pytest.mark.parametrize("field", ["lockstep_pass", "permutation_pass", "qualification_checkpoint", "qualification_records", "zip"])
+def test_a_formal_training_input_that_is_not_what_it_should_be_is_refused_before_any_runtime_or_upload(world, field):
+    # 配错了路径、指到服务器上的私钥（或者一个不是检查点的 zip）：控制端不传，抢卡之前就停下等作者，运行时上什么都没有。
+    inputs = formal_inputs(world.config().home / "formal")
+    secret = world.config().home / "formal" / "id_ed25519"
+    secret.write_text("-----BEGIN OPENSSH PRIVATE KEY-----\nnot for the runtime\n")
+    if field == "zip":
+        field, secret = "qualification_checkpoint", world.config().home / "formal" / "keys.zip"
+        with zipfile.ZipFile(secret, "w") as archive:
+            archive.writestr("keys/id_ed25519", b"not for the runtime")
+    if field == "qualification_records":
+        (inputs[field] / QUALIFICATION_ROUND / "id_ed25519").symlink_to(secret)
+    else:
+        inputs[field] = secret
+    config = world.config(**inputs)
+
+    assert bounded(world, colab_control.Controller(config).run) == 0
+
+    state = control_state(config)
+    assert field in state["halted"]["reason"] and state["sessions"] == []
+    assert world.colab()["attempts"] == []
+
+
+def test_a_formal_training_input_missing_before_the_grab_halts_without_requesting_a_runtime(world):
+    inputs = formal_inputs(world.config().home / "formal")
+    inputs["lockstep_pass"].unlink()
+    config = world.config(**inputs)
+
+    assert bounded(world, colab_control.Controller(config).run) == 0
+
+    state = control_state(config)
+    assert str(inputs["lockstep_pass"]) in state["halted"]["reason"] and state["sessions"] == []
+    assert world.colab()["attempts"] == []
+
+
+def test_a_formal_training_input_that_vanishes_after_the_runtime_is_taken_halts_before_training_without_grabbing_again(world, monkeypatch):
+    inputs = formal_inputs(world.config().home / "formal")
+    config = world.config(**inputs)
+    grab = colab_control.Controller.grab
+
+    def grab_then_lose_the_records(self):
+        name = grab(self)
+        shutil.rmtree(inputs["qualification_records"])
+        return name
+
+    monkeypatch.setattr(colab_control.Controller, "grab", grab_then_lose_the_records)
+
+    assert bounded(world, colab_control.Controller(config).run) == 0
+
+    state = control_state(config)
+    assert str(inputs["qualification_records"]) in state["halted"]["reason"] and [entry["outcome"] for entry in state["sessions"]] == ["halt"]
+    assert len(world.colab()["attempts"]) == 1 and world.colab()["sessions"] == []
+    assert not list(config.mirror.glob("segment-*"))
+
+
 def evaluated_group(results, group, *, crashed=(), undecided=()):
     """评完的一组的结果，返回各局的文件名（不带后缀）。crashed 里的种子序号那几局宿主崩溃，undecided 里的没有网络决策。"""
     runs = [
@@ -2987,6 +3204,11 @@ def test_tasks_with_their_own_commits_and_host_packages_keep_their_directories_a
         {"train_arguments": ["--run-kind", "trial"]},
         {"train_arguments": ["--target-steps", "10", "--out", "/tmp/x"]},
         {"train_arguments": ["--target-steps", "10", "--fork-from=a.pt"]},
+        {"train_arguments": ["--target-steps", "10", "--lockstep-pass", "l.json"]},
+        {"train_arguments": ["--target-steps", "10", "--qualification-records=records"]},
+        {"permutation_pass": "missing.json"},
+        {"qualification_checkpoint": "packages"},
+        {"qualification_records": "key"},
         {"host_package": "../secrets/kuma-push-url"},
         {"gpu": "A100"},
     ],
@@ -3023,6 +3245,25 @@ def test_submit_finds_fork_from_next_to_the_task_description_and_refuses_a_name_
     assert Path(entry["fork_from"]).resolve() == expected.resolve()
     # 单流配置没有队列。
     assert colab_control.main(["submit", str(path), "--config", str(write_config(world.config()))]) == 1
+
+
+def test_submit_finds_the_formal_training_inputs_next_to_the_task_description(world):
+    config = queue_config(world)
+    inputs = formal_inputs(config.home / "formal")
+    path = config.home / "tasks" / "exploration.json"
+    path.parent.mkdir()
+    path.write_text(json.dumps({
+        "name": "exploration",
+        "stream": "exploration-1",
+        "commit": "0" * 40,
+        "train_arguments": ["--run-kind", "exploration", "--target-steps", "10"],
+        **{field: os.path.relpath(value, path.parent) for field, value in inputs.items()},
+    }))  # fmt: skip
+
+    assert colab_control.main(["submit", str(path), "--config", str(write_config(config))]) == 0
+
+    (entry,) = [json.loads(item.read_text()) for item in (config.control_directory / "queue").glob("*.json")]
+    assert {field: Path(entry[field]).resolve() for field in inputs} == {field: value.resolve() for field, value in inputs.items()}
 
 
 def test_cancel_takes_back_only_a_task_that_has_not_started(world):

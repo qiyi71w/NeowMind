@@ -34,6 +34,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+import zipfile
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
@@ -88,17 +89,25 @@ fi
 echo "image=$(tr '\0' '\n' < /proc/1/environ 2>/dev/null | sed -n 's/^COLAB_RELEASE_TAG=//p')"
 """
 
-# 运行时上：按 commit 从公开仓库取代码（训练段记录里的 commit 才是真的）到这个 commit 自己的目录，装 uv 和依赖，核对
-# torch 能用显卡。每个 commit 一个目录、各装各的依赖；只重做这一个目录，别的任务准备好的不动。
-SETUP_SCRIPT = r"""
+# 运行时上：按 commit 从公开仓库取代码（训练段记录里的 commit 才是真的）到这个 commit 自己的目录。先把仓库的 main 连同
+# 全部历史取下来，记成 refs/remotes/origin/main：正式训练的启动条件第 1、2 条按它核对 commit 和公开的那几个文件已经推到
+# main。再取这个 commit（在 main 上的已经取到了；不在 main 上的试跑 commit 也取得到，只是过不了第 1 条），检出成游离的
+# HEAD，工作区干净。只重做这一个目录。
+CODE_SCRIPT = r"""
 set -euo pipefail
 repository=$1 commit=$2 code=$3
 rm -rf "$code"
 mkdir -p "$(dirname "$code")"
 git init -q "$code"
-git -C "$code" fetch -q --depth 1 "$repository" "$commit"
-git -C "$code" checkout -q --detach FETCH_HEAD
+git -C "$code" fetch -q "$repository" "+refs/heads/main:refs/remotes/origin/main"
+git -C "$code" cat-file -e "$commit^{commit}" 2>/dev/null || git -C "$code" fetch -q "$repository" "$commit"
+git -C "$code" checkout -q --detach "$commit"
 test "$(git -C "$code" rev-parse HEAD)" = "$commit"
+"""
+
+# 运行时上：取代码（CODE_SCRIPT），装 uv 和依赖，核对 torch 能用显卡。每个 commit 一个目录、各装各的依赖；别的任务准备
+# 好的不动。
+SETUP_SCRIPT = CODE_SCRIPT + r"""
 command -v uv >/dev/null || curl -LsSf https://astral.sh/uv/install.sh | sh >/dev/null
 export PATH=$HOME/.local/bin:$PATH
 cd "$code"
@@ -178,6 +187,30 @@ path = f"{root}/drive-check.json"
 with open(path + ".tmp", "w") as file:
     json.dump(receipt, file)
 os.replace(path + ".tmp", path)
+PY
+"""
+
+# 运行时上：一个目录下每个文件（相对这个目录的路径）的 SHA-256，写成一个 JSON 对象；不跟链接，链接和别的不是普通文件的
+# 记成 null。
+DIGESTS_SCRIPT = r"""
+set -euo pipefail
+python3 - "$1" <<'PY'
+import hashlib, json, os, sys
+top = sys.argv[1]
+found = {}
+for directory, _, names in os.walk(top):
+    for name in names:
+        path = os.path.join(directory, name)
+        relative = os.path.relpath(path, top).replace(os.sep, "/")
+        if os.path.islink(path) or not os.path.isfile(path):
+            found[relative] = None
+            continue
+        digest = hashlib.sha256()
+        with open(path, "rb") as file:
+            while chunk := file.read(1 << 22):
+                digest.update(chunk)
+        found[relative] = digest.hexdigest()
+print(json.dumps(found))
 PY
 """
 
@@ -363,7 +396,19 @@ def judge_exit(code: int, record: dict | None, requested: str | None, reached: i
 
 
 # 任务描述里能写的项；不写 host_package 用控制端配置里的。
-TASK_FIELDS = ("name", "stream", "commit", "train_arguments", "fork_from", "host_package")
+TASK_FIELDS = (
+    "name", "stream", "commit", "train_arguments", "fork_from", "host_package",
+    "lockstep_pass", "permutation_pass", "qualification_checkpoint", "qualification_records",
+)  # fmt: skip
+# 正式训练的启动条件要的几样输入：任务描述（单流配置是配置）里的项 → 训练命令的参数、是不是目录。服务器上的文件（记录
+# 目录连同它下面各轮的子目录）由控制端每次起训练之前传到运行时上这件任务的 inputs 目录（见 Controller.remote_inputs），
+# 在训练目录和存档目录之外：不进镜像、存档和 Drive。
+LAUNCH_INPUTS = {
+    "lockstep_pass": ("--lockstep-pass", False),
+    "permutation_pass": ("--permutation-pass", False),
+    "qualification_checkpoint": ("--qualification-checkpoint", False),
+    "qualification_records": ("--qualification-records", True),
+}
 POLICIES = ("release", "hold")
 
 
@@ -372,7 +417,8 @@ class Config:
     """服务器上的配置，路径是相对配置文件所在目录的。有两种：
 
     - 控制端配置（写了 name）：管一个任务队列。账号、抢卡、会话、连接、Drive、通知、程序包、仓库、运行时根目录和策略写在
-      这里；每件任务的流名、commit、训练命令的参数、fork_from（和可选的宿主包）写在任务描述里，用 submit 投进队列。
+      这里；每件任务的流名、commit、训练命令的参数、fork_from、正式训练的几样输入（LAUNCH_INPUTS）和可选的宿主包写在
+      任务描述里，用 submit 投进队列。
     - 单流配置（写了 stream、没写 name）：更新之前的写法，当成只有一件训练任务、策略为 release 的队列。
 
     控制端给每件任务用的是控制端配置换上任务描述那几项之后的一份（for_task），和单流配置一样有流名。"""
@@ -384,6 +430,11 @@ class Config:
     commit: str = ""
     train_arguments: tuple[str, ...] = ()
     fork_from: Path | None = None  # 分出的试跑的来源：服务器上另一条运行的一份检查点；控制端传到运行时上、给 --fork-from
+    # 正式训练的几样输入（见 LAUNCH_INPUTS）：服务器上的文件或目录，控制端每次起训练之前传到运行时上、给对应的参数。
+    lockstep_pass: Path | None = None
+    permutation_pass: Path | None = None
+    qualification_checkpoint: Path | None = None
+    qualification_records: Path | None = None
     name: str | None = None  # 控制端的名字：会话层的状态和队列在 <home>/controllers/<名字>/ 下；单流配置不写
     policy: str = "release"  # 队列空了：release 放卡、控制端结束；hold 留着卡等下一件
     idle_alert_minutes: float = 20.0  # hold 时卡空着，每隔这么久通知一次
@@ -421,7 +472,7 @@ class Config:
         unknown = set(raw) - known
         if unknown:
             raise ControlError(f"配置里有不认识的项：{', '.join(sorted(unknown))}")
-        for name in ("home", "identity", "push_url_file", "info_push_url_file", "fork_from"):
+        for name in ("home", "identity", "push_url_file", "info_push_url_file", "fork_from", *LAUNCH_INPUTS):
             if raw.get(name) is not None:
                 raw[name] = base / Path(raw[name]).expanduser()
         raw["train_arguments"] = _arguments(raw.get("train_arguments", ()))
@@ -454,7 +505,7 @@ class Config:
             self.check_task()
             return
         check_name(self.name, "控制端的名字")
-        given = [field for field in ("stream", "commit", "train_arguments", "fork_from") if getattr(self, field)]
+        given = [field for field in ("stream", "commit", "train_arguments", "fork_from", *LAUNCH_INPUTS) if getattr(self, field)]
         if given:
             raise ControlError(f"控制端配置里不写 {', '.join(given)}：它们写在任务描述里，用 submit 投进队列")
         self._check_packages()
@@ -467,6 +518,11 @@ class Config:
         given = {argument.split("=", 1)[0] for argument in self.train_arguments}
         if "--fork-from" in given:
             raise ControlError("--fork-from 由控制端给，train_arguments 里不能写：分出的来源写在配置的 fork_from 里")
+        for field, (flag, _) in LAUNCH_INPUTS.items():
+            # 更新之前的单流配置和已经投进队列的任务把运行时上的路径直接写在参数里，照旧能用；和对应的项一起写时不知道用
+            # 哪一份，拒绝。新投的任务只认那几项（见 load_task）。
+            if flag in given and getattr(self, field) is not None:
+                raise ControlError(f"{flag} 和 {field} 只能写一处：{field} 由控制端传上去、给 {flag}")
         reserved = {"--host", "--out", "--stream"} & given
         if reserved:
             raise ControlError(f"{', '.join(sorted(reserved))} 由控制端给，train_arguments 里不能写")
@@ -481,15 +537,16 @@ class Config:
                 raise ControlError(f"程序包只能写 packages/ 里的文件名：{name!r}")
 
     def for_task(self, task: dict) -> Config:
-        """控制端配置换上一件任务的流名、commit、参数、fork_from 和宿主包（任务描述没写宿主包时用控制端配置里的）；
-        照单流配置的规则校验，不合格抛 ControlError。"""
+        """控制端配置换上一件任务的流名、commit、参数、fork_from、正式训练的几样输入和宿主包（任务描述没写宿主包时用控制端
+        配置里的）；照单流配置的规则校验，不合格抛 ControlError。更新之前投的任务没有那几样输入，当成没给。"""
+        paths = {field: Path(task[field]) if task.get(field) is not None else None for field in ("fork_from", *LAUNCH_INPUTS)}
         config = dataclasses.replace(
             self,
             stream=task["stream"],
             commit=task["commit"],
             train_arguments=_arguments(task["train_arguments"]),
-            fork_from=Path(task["fork_from"]) if task.get("fork_from") is not None else None,
             host_package=task.get("host_package") or self.host_package,
+            **paths,
         )
         config.check_task()
         return config
@@ -563,8 +620,9 @@ class Config:
 
 
 def load_task(path: Path, controller: Config) -> dict:
-    """读一份任务描述，照单流配置的规则校验（流名、40 位 commit、--target-steps、控制端给的参数不能写、fork_from 写在
-    任务描述里），返回投进队列的那一份：fork_from 换成绝对路径（相对任务描述所在的目录）。不合格抛 ControlError。"""
+    """读一份任务描述，照单流配置的规则校验（流名、40 位 commit、--target-steps、控制端给的参数不能写、fork_from 和正式
+    训练的几样输入写在任务描述里），再看那几样输入在不在、读不读得了（见 launch_inputs），返回投进队列的那一份：fork_from
+    和那几样输入换成绝对路径（相对任务描述所在的目录）。不合格抛 ControlError。"""
     raw = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
         raise ControlError("任务描述要写成一个 JSON 对象")
@@ -574,19 +632,128 @@ def load_task(path: Path, controller: Config) -> dict:
     missing = [field for field in ("name", "stream", "commit", "train_arguments") if field not in raw]
     if missing:
         raise ControlError(f"任务描述里要写 {', '.join(missing)}")
-    fork = raw.get("fork_from")
-    if fork is not None and not isinstance(fork, str):
-        raise ControlError(f"fork_from 要写成路径：{fork!r}")
+    paths = {}
+    for field in ("fork_from", *LAUNCH_INPUTS):
+        value = raw.get(field)
+        if value is not None and not isinstance(value, str):
+            raise ControlError(f"{field} 要写成路径：{value!r}")
+        paths[field] = str(path.resolve().parent / Path(value).expanduser()) if value is not None else None
     task = {
         "name": check_name(raw["name"], "任务名"),
         "stream": raw["stream"],
         "commit": raw["commit"],
         "train_arguments": list(_arguments(raw["train_arguments"])),
-        "fork_from": str(path.resolve().parent / Path(fork).expanduser()) if fork is not None else None,
+        **paths,
         "host_package": raw.get("host_package"),
     }
-    controller.for_task(task)
+    given = {argument.split("=", 1)[0] for argument in task["train_arguments"]}
+    written = [flag for flag, _ in LAUNCH_INPUTS.values() if flag in given]
+    if written:
+        raise ControlError(f"{'、'.join(written)} 由控制端给，train_arguments 里不能写：写在任务描述的 {'、'.join(f for f, (flag, _) in LAUNCH_INPUTS.items() if flag in written)} 里")
+    launch_inputs(controller.for_task(task))
     return task
+
+
+def launch_inputs(config: Config) -> list[tuple[str, str, Path, list[tuple[Path, str]]]]:
+    """一件任务给训练命令的输入（见 LAUNCH_INPUTS），没给的不算：每样是参数、它在运行时上这件任务的 inputs 目录下的位置
+    （文件是 <参数名>/<文件名>，目录是 <参数名>）、服务器上的那一份（链接跟到指向的那一份），以及要传的普通文件和它们在
+    inputs 目录下的位置。文件用指向的那份的文件名。不在、读不了、不是普通文件（目录里有不是普通文件的东西）时抛
+    ControlError。"""
+    found = []
+    for field, (flag, directory) in LAUNCH_INPUTS.items():
+        given = getattr(config, field)
+        if given is None:
+            continue
+        place = flag.removeprefix("--")
+        try:
+            local = given.resolve(strict=True)
+            if directory:
+                files = _tree_files(local, place)
+            elif local.is_file():
+                place = f"{place}/{local.name}"
+                files = [(local, place)]
+            else:
+                raise OSError("不是普通文件")
+            unreadable = [str(file) for file, _ in files if not os.access(file, os.R_OK)]
+            if unreadable:
+                raise OSError(f"读不了 {'、'.join(unreadable[:3])}")
+            _check_input_content(field, local, files)
+        except (OSError, RuntimeError) as error:  # Python 3.12 遇到成环的链接抛 RuntimeError
+            raise ControlError(f"{field} 在服务器上不在或读不了：{given}（{error}）") from error
+        except ValueError as error:
+            raise ControlError(f"{field} 不是它该是的那种文件，不传：{given}（{error}）") from error
+        found.append((flag, place, local, files))
+    return found
+
+
+# 正式训练的输入在传到运行时之前先看内容：运行时上的文件这个 Colab 账号的共用者也看得到，配错了路径（比如指到私钥或通知
+# 地址）不能把服务器上的东西送上去。两份通过记录是 JSON，check 一项分别是 lockstep（neowmind.lockstep_all 写的）和
+# permutation（宿主的 check-permutation 写的）；资格检查点是 torch.save 写的 zip（条目都在同一个顶层目录下，里面有
+# data.pkl 和 version）；记录目录里只有 <16 位十六进制>-<16 位十六进制>/<钥匙的 SHA-256>.json，每份是 key_name 等于
+# 文件名的 JSON（照 neowmind/qualification.py）。
+PASS_CHECKS = {"lockstep_pass": "lockstep", "permutation_pass": "permutation"}
+QUALIFICATION_RECORD = re.compile(r"[0-9a-f]{16}-[0-9a-f]{16}/([0-9a-f]{64})\.json")
+
+
+def _json_object(path: Path) -> dict:
+    try:
+        found = json.loads(path.read_bytes())
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ValueError(f"{path.name} 读不成 JSON") from error
+    if not isinstance(found, dict):
+        raise ValueError(f"{path.name} 不是一个 JSON 对象")
+    return found
+
+
+def _check_input_content(field: str, local: Path, files: list[tuple[Path, str]]) -> None:
+    """一样输入的内容像不像它该是的那种文件（见上）；不像时抛 ValueError。"""
+    if field in PASS_CHECKS:
+        if _json_object(local).get("check") != PASS_CHECKS[field]:
+            raise ValueError(f"不是 check 为 {PASS_CHECKS[field]} 的通过记录")
+    elif field == "qualification_checkpoint":
+        if not _is_torch_archive(local):
+            raise ValueError("不是 torch.save 写的检查点")
+    else:
+        for path, _ in files:
+            relative = path.relative_to(local).as_posix()
+            matched = QUALIFICATION_RECORD.fullmatch(relative)
+            if matched is None:
+                raise ValueError(f"{relative} 不是通过记录（记录目录里只能有 <资格检查点>-<种子文件>/<钥匙>.json）")
+            if _json_object(path).get("key_name") != matched.group(1):
+                raise ValueError(f"{relative} 不是通过记录：key_name 和文件名对不上")
+
+
+def _is_torch_archive(path: Path) -> bool:
+    try:
+        with zipfile.ZipFile(path) as archive:
+            names = set(archive.namelist())
+    except zipfile.BadZipFile:
+        return False
+    tops = {name.split("/", 1)[0] for name in names}
+    return len(tops) == 1 and {f"{top}/{member}" for top in tops for member in ("data.pkl", "version")} <= names
+
+
+def _tree_files(top: Path, place: str) -> list[tuple[Path, str]]:
+    """目录 top 下的普通文件（跟着链接走）和它们在 place 下的位置。不是目录、有读不了的目录、有不是普通文件的东西、目录
+    链接成环时抛 OSError。"""
+    if not top.is_dir():
+        raise OSError("不是目录")
+
+    def fail(error: OSError) -> None:
+        raise error
+
+    files, seen = [], set()
+    for directory, _, names in os.walk(top, onerror=fail, followlinks=True):
+        real = os.path.realpath(directory)
+        if real in seen:
+            raise OSError(f"{directory} 是链接成环或者重复的目录")
+        seen.add(real)
+        for name in sorted(names):
+            path = Path(directory, name)
+            if not path.is_file():
+                raise OSError(f"{path} 不是普通文件")
+            files.append((path, f"{place}/{path.relative_to(top).as_posix()}"))
+    return files
 
 
 def _session_layer() -> dict:
@@ -2245,6 +2412,7 @@ class Controller:
         if self.worker is not None:
             try:
                 self.worker._check_fork_source()
+                self.worker._inputs()
             except ControlError as error:
                 raise TaskHalt(str(error)) from error
         base = f"{config.session_prefix}-{secrets.token_hex(3)}"
@@ -2799,6 +2967,55 @@ class Controller:
         if found != expected:
             raise RemoteError(f"分出的来源 {local.name} 传到运行时上的 SHA-256 和服务器上的不一样")
 
+    @property
+    def remote_inputs(self) -> str:
+        """运行时上这件任务的正式训练输入（见 LAUNCH_INPUTS）的目录：在训练目录和存档目录之外，不进镜像、存档和 Drive。"""
+        return f"{self.config.remote_root}/inputs/{self.task['name']}"
+
+    def _inputs(self) -> list[tuple[str, str, Path, list[tuple[Path, str]]]]:
+        """这件任务给训练命令的输入（见 launch_inputs）；不在、读不了时抛 ControlError，停下等作者：换一台也传不上去。抢卡
+        之前先看一次，不白占一台运行时。"""
+        try:
+            return launch_inputs(self.config)
+        except ControlError as error:
+            raise self._input_problem(str(error)) from error
+
+    @staticmethod
+    def _input_problem(message: str) -> ControlError:
+        return ControlError(f"{message}；放回之后 resume，或者撤掉这件、改过任务描述（单流配置是配置）再起")
+
+    def upload_inputs(self, connection: Connection) -> list[str]:
+        """把这件任务的输入（见 LAUNCH_INPUTS）传到运行时上的 remote_inputs 下，返回训练命令要带的参数；没给就什么都不传，
+        返回空的。每次起训练都重新传：先清掉运行时上这件任务原来那一份，传完逐个文件两端比 SHA-256，运行时上多了、少了、
+        不一样的都不算传成了。"""
+        inputs = self._inputs()
+        if not inputs:
+            return []
+        expected = {}
+        for _, _, _, files in inputs:
+            for local, relative in files:
+                try:
+                    with local.open("rb") as file:
+                        expected[relative] = hashlib.file_digest(file, "sha256").hexdigest()
+                except OSError as error:
+                    raise self._input_problem(f"正式训练的输入 {local} 在服务器上读不了（{error}）") from error
+        remote = self.remote_inputs
+        places = " ".join(shlex.quote(f"{remote}/{flag.removeprefix('--')}") for flag, _, _, _ in inputs)
+        connection.run(f"rm -rf {shlex.quote(remote)} && mkdir -p {places}")
+        arguments = []
+        for flag, place, source, _ in inputs:
+            if "/" not in place:
+                # 记录目录连同各轮的子目录：-L 把链接换成它指向的那一份，运行时上只有普通文件和目录。
+                connection.rsync("-L", f"{source}/", connection.remote(f"{remote}/{place}/"), timeout=3 * 3600)
+            else:
+                connection.rsync("--partial", str(source), connection.remote(f"{remote}/{place}"), timeout=3 * 3600)
+            arguments += [flag, f"{remote}/{place}"]
+        found = json.loads(connection.script(DIGESTS_SCRIPT, remote, timeout=1800))
+        if found != expected:
+            differing = sorted(relative for relative in found.keys() | expected.keys() if found.get(relative) != expected.get(relative))
+            raise RemoteError(f"正式训练的输入 {'、'.join(differing[:3])} 传到运行时上的 SHA-256 和服务器上的不一样（或者多了、少了）")
+        return arguments
+
     def _drop_groups_without_records(self) -> None:
         """逐组核对镜像（和 dropped/）里的评测结果：一组评完时评测端写下的每局文件（见 run_files），都要能在这一组的结果
         写下之后打的、已经拉到服务器或传到 Drive 的包里找到（见 _archive_evidence）。同一组重评时文件名不变，之前那次评测
@@ -2885,19 +3102,22 @@ class Controller:
         return all(archived(name) for name in names)
 
     def launch(self, connection: Connection, session: dict) -> None:
-        """在运行时上起这件任务的训练命令：用它的 commit 的代码目录和它的宿主包，带这一次的记号（见 POLL_SCRIPT）。"""
+        """在运行时上起这件任务的训练命令：用它的 commit 的代码目录和它的宿主包，带这一次的记号（见 POLL_SCRIPT）。给了
+        正式训练的输入的，先传上去（见 upload_inputs），再带上指向它们的参数。"""
         config = self.config
         token = self.task["launch"]
         count = len(self.state.data["sessions"]) + 1
         own = newest_checkpoint(config.mirror / "checkpoints")
         fork = self._fork_source()
         source = fork[1] if fork else None
+        inputs = self.upload_inputs(connection)
         arguments = [
             "--host", f"{self.remote_host}/neowmind-host",
             "--out", config.remote_out,
             "--stream", config.stream,
             *config.train_arguments,
             *(("--fork-from", source) if source else ()),
+            *inputs,
         ]  # fmt: skip
         log_path = f"{config.remote_logs}/train-{count:03d}-{token.rsplit('.', 1)[-1]}.log"
         pid = connection.script(LAUNCH_SCRIPT, config.remote_root, config.remote_code, log_path, token, *arguments).strip()
