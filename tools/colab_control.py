@@ -725,9 +725,10 @@ def kuma_push(url: str, status: str, message: str, *, timeout: float = 15) -> No
 
 
 class Broadcaster:
-    """播报：抢到卡、任务结束、放卡推到另一个 Uptime Kuma push 监控（info_push_url_file），和主监控分开。每条先推 down
-    带说明，过 gap 秒推回 up，Kuma 每条记一条 DOWN、一条 UP；挨着来的排队依次推，不丢。在后台线程里推：推送失败、挂住
-    都只影响播报，不挡控制端。"""
+    """播报：抢到卡、任务结束、放卡推到另一个 Uptime Kuma push 监控（info_push_url_file），和主监控分开。每条先推一次 up，
+    再推 down 带说明，过 gap 秒推回 up：监控很久没收到推送、自己判了 DOWN 时，先推的 up 把它拉回 UP，这条 down 仍是一次
+    状态变化，Kuma 会通知（已经是 UP 时这次 up 不是状态变化，不通知）。挨着来的排队依次推，不丢。在后台线程里推：推送
+    失败、挂住都只影响播报，不挡控制端。"""
 
     gap = 120.0
     # 一次推送最多等这么久。
@@ -799,6 +800,7 @@ class Broadcaster:
             text = message() if callable(message) else message
             log(f"播报：{text}")
             self.sent.append(text)
+            kuma_push(self.url, "up", "准备播报", timeout=self.timeout)
             kuma_push(self.url, "down", text, timeout=self.timeout)
             time.sleep(self.gap)
             kuma_push(self.url, "up", "播报完", timeout=self.timeout)
@@ -814,7 +816,7 @@ class Broadcaster:
             left = len(list(self.inbox.glob("*.txt"))) if self.inbox is not None and self.inbox.is_dir() else 0
             waiting = self._pending.qsize() + left + 1
             self._pending.put(None)
-        thread.join(waiting * (self.gap + 2 * self.timeout))
+        thread.join(waiting * (self.gap + 3 * self.timeout))
 
 
 def _read_url(path: Path | None) -> str | None:

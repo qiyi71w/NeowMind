@@ -3703,8 +3703,8 @@ def test_with_an_info_monitor_the_grab_each_task_end_and_the_release_are_announc
     assert answers == [0]
     (session,) = [entry["name"] for entry in controller_state(config)["sessions"]]
     info = [(status, message) for url, status, message in pushes if url == INFO_PUSH]
-    # 每条先 down 带说明，再推回 up。
-    assert [status for status, _ in info] == ["down", "up"] * 5
+    # 每条先推 up 拉回 UP，再 down 带说明，最后推回 up。
+    assert info == [pair for _, message in info[1::3] for pair in (("up", "准备播报"), ("down", message), ("up", "播报完"))] and len(info) == 15
     grabbed, done, failed, cancelled, released = [message for status, message in info if status == "down"]
     assert grabbed.startswith(f"抢到 G4：会话 {session}，这一轮抢了 ") and grabbed.endswith("失败 0 次")
     assert done.startswith("任务 first 走完：走到 1000 模拟步，用了 ") and "余额 100.0 单元" in done
@@ -3756,13 +3756,12 @@ def test_an_info_monitor_that_fails_or_hangs_does_not_hold_up_the_controller(wor
 
         state = control_state(config)
         assert state["completed"] and state["halted"] is None and len(world.colab()["attempts"]) == 1
-        attempted = [message for url, _, message in pushes if url == INFO_PUSH]
+        attempted = [(status, message) for url, status, message in pushes if url == INFO_PUSH]
         if trouble == "fails":
-            # 每条都推了一次（推不出去不重试、也不丢下后面的）。
-            assert len(attempted) == 3
-            assert {message.split("：", 1)[0] for message in attempted} == {"抢到 G4", f"任务 {config.stream} 走完", "放卡"}
+            # 每条都试着推了（推不出去不重试、也不丢下后面的）。
+            assert attempted == [("up", "准备播报")] * 3
         else:
-            assert len(attempted) == 1 and attempted[0].startswith("抢到 G4")
+            assert attempted == [("up", "准备播报")]
         main = [(status, message) for url, status, message in pushes if url == MAIN_PUSH]
         assert len(main) == 1 and main[0][0] == "down" and main[0][1].startswith("这一遍走完了：")
     finally:
@@ -3795,7 +3794,9 @@ def test_cancelling_a_queued_task_that_never_started_is_announced_once(world, mo
     assert answers == [0]
     assert [(record["name"], record["outcome"]) for record in controller_state(config)["tasks"]] == [("a", "complete")]
     info = [(status, message) for url, status, message in pushes if url == INFO_PUSH]
-    assert [status for status, _ in info] == ["down", "up"] * (len(info) // 2) and len(info) % 2 == 0
+    assert [status for status, _ in info] == ["up", "down", "up"] * (len(info) // 3) and len(info) % 3 == 0
+    # 每条播报的 down 前面都先推了一次 up：监控超时判了 DOWN 时，这条 down 仍是一次状态变化，Kuma 会通知。
+    assert all(index > 0 and info[index - 1] == ("up", "准备播报") for index, (status, _) in enumerate(info) if status == "down")
     about_b = [message for message in info_downs(pushes) if message.startswith("任务 b ")]
     assert len(about_b) == 1
     (cancelled,) = about_b
@@ -3869,7 +3870,8 @@ def test_announcements_left_by_cancel_are_all_pushed_before_close_returns(tmp_pa
 
         broadcaster.close()
 
-        assert pushes[: 2 * len(texts)] == [pair for text in texts for pair in (("down", text), ("up", "播报完"))]
+        expected = [pair for text in texts for pair in (("up", "准备播报"), ("down", text), ("up", "播报完"))]
+        assert pushes[: len(expected)] == expected
     finally:
         for thread in threads:
             thread.join(10)
