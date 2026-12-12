@@ -733,8 +733,10 @@ class Broadcaster:
     # 一次推送最多等这么久。
     timeout = 15.0
 
-    def __init__(self, url: str | None) -> None:
+    def __init__(self, url: str | None, inbox: Path | None = None) -> None:
         self.url = url
+        # 控制端之外的进程（cancel）留给这个控制端推的播报，一条一个文件（见 announce）。
+        self.inbox = inbox
         self.sent: list[str] = []
         self._pending: queue.Queue = queue.Queue()
         self._lock = threading.Lock()
@@ -746,34 +748,101 @@ class Broadcaster:
             return
         with self._lock:
             self._pending.put(message)
-            if self._thread is None:
-                self._thread = threading.Thread(target=self._run, daemon=True)
-                self._thread.start()
+            self._start()
+
+    def watch(self) -> None:
+        """控制端运行期间看着 inbox：别的进程留下的播报也由这个线程和自己的按顺序推，一条的 down、up 不会被拆开。"""
+        if not self.url or self.inbox is None:
+            return
+        with self._lock:
+            self._start()
+
+    def _start(self) -> None:
+        if self._thread is None:
+            self._thread = threading.Thread(target=self._run, daemon=True)
+            self._thread.start()
 
     def _run(self) -> None:
         while True:
-            message = self._pending.get()
-            if message is None:
-                return
             try:
-                text = message() if callable(message) else message
-                log(f"播报：{text}")
-                self.sent.append(text)
-                kuma_push(self.url, "down", text, timeout=self.timeout)
-                time.sleep(self.gap)
-                kuma_push(self.url, "up", "播报完", timeout=self.timeout)
-            except Exception as error:  # 播报出错只记日志
-                log(f"播报出错：{type(error).__name__}: {error}")
+                message = self._pending.get(timeout=1.0)
+            except queue.Empty:
+                self._drain_inbox()
+                continue
+            if message is None:
+                self._drain_inbox()
+                return
+            self._push(message)
+
+    def _drain_inbox(self) -> None:
+        """按留下的先后推 inbox 里的播报：一次只取最早的一条，读出、删掉、推完再取下一条，还没推的一直留在盘上（close
+        按盘上剩下的算要等多久）。读不了的那条记下、跳过。"""
+        if self.inbox is None:
+            return
+        skipped: set[str] = set()
+        while True:
+            waiting = sorted(path for path in self.inbox.glob("*.txt") if path.name not in skipped)
+            if not waiting:
+                return
+            path = waiting[0]
+            try:
+                text = path.read_text(encoding="utf-8")
+                path.unlink()
+            except OSError as error:
+                log(f"读不了留下的播报 {path.name}：{error}")
+                skipped.add(path.name)
+                continue
+            self._push(text)
+
+    def _push(self, message: str | Callable[[], str]) -> None:
+        try:
+            text = message() if callable(message) else message
+            log(f"播报：{text}")
+            self.sent.append(text)
+            kuma_push(self.url, "down", text, timeout=self.timeout)
+            time.sleep(self.gap)
+            kuma_push(self.url, "up", "播报完", timeout=self.timeout)
+        except Exception as error:  # 播报出错只记日志
+            log(f"播报出错：{type(error).__name__}: {error}")
 
     def close(self) -> None:
-        """控制端结束前：排着的播报推完再走（等的时间有上限，推送挂住时不等下去）。"""
+        """控制端结束前：排着的播报（连同 inbox 里留下的）推完再走（等的时间有上限，推送挂住时不等下去）。"""
         with self._lock:
             thread, self._thread = self._thread, None
             if thread is None:
                 return
-            waiting = self._pending.qsize() + 1
+            left = len(list(self.inbox.glob("*.txt"))) if self.inbox is not None and self.inbox.is_dir() else 0
+            waiting = self._pending.qsize() + left + 1
             self._pending.put(None)
         thread.join(waiting * (self.gap + 2 * self.timeout))
+
+
+def _read_url(path: Path | None) -> str | None:
+    return path.read_text(encoding="utf-8").strip() if path else None
+
+
+def announce(config: Config, message: str) -> None:
+    """控制端之外（cancel）的一条播报。控制端在运行时留进它的 announcements/，由它的播报线程按顺序推（两个进程同时推会把
+    一条的 down、up 拆开）；没在运行就在这里推完（要等约 gap 秒）。没配播报地址时什么都不做。"""
+    url = _read_url(config.info_push_url_file)
+    if not url:
+        return
+    directory = config.control_directory
+    directory.mkdir(parents=True, exist_ok=True)
+    with open(directory / "control.lock", "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            inbox = directory / "announcements"
+            inbox.mkdir(exist_ok=True)
+            stamp = time.time_ns()
+            partial = inbox / f".{stamp}.tmp"
+            partial.write_text(message, encoding="utf-8")
+            os.replace(partial, inbox / f"{stamp}.txt")
+            return
+    broadcaster = Broadcaster(url)
+    broadcaster.post(message)
+    broadcaster.close()
 
 
 class Colab:
@@ -1093,6 +1162,31 @@ def _balance_text(balance: str | None) -> str:
 TASK_ENDINGS = {"complete": "走完", "error": "出错", "cancelled": "撤掉"}
 
 
+def task_steps(mirror: Path) -> int:
+    """一件任务那条流走到的累计模拟步：按检查点索引（reached_steps）。信号检查、预查这类以 probe_finished 收场、不写检查点
+    的短跑，按最后那个训练段记录的 simulation_steps。"""
+    segments = sorted(mirror.glob("segment-*/segment.json"))
+    if segments:
+        try:
+            record = json.loads(segments[-1].read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            record = None
+        if isinstance(record, dict) and record.get("result") == "probe_finished":
+            steps = record.get("simulation_steps")
+            if isinstance(steps, int) and not isinstance(steps, bool):
+                return steps
+    return reached_steps(mirror)
+
+
+def _task_head(record: dict, outcome: str, home: Path) -> str:
+    """任务结束播报的前半：任务名、结果、那条流走到的模拟步、这件从开始准备到现在用了多久。"""
+    stream = record.get("stream")
+    steps = task_steps(home / "runs" / stream / "out") if isinstance(stream, str) and stream else 0
+    started = record.get("started_at")
+    spent = f"用了 {_duration(time.time() - started)}" if started else "没起过训练"
+    return f"任务 {record.get('name')} {TASK_ENDINGS[outcome]}：走到 {steps} 模拟步，{spent}"
+
+
 class Controller:
     """控制端。一个实例有两层身份：
 
@@ -1110,8 +1204,7 @@ class Controller:
             self.state = session_state(config)
             url = config.push_url_file.read_text(encoding="utf-8").strip() if config.push_url_file else None
             self.notifier = Notifier(url, config.heartbeat_seconds)
-            info = config.info_push_url_file.read_text(encoding="utf-8").strip() if config.info_push_url_file else None
-            self.broadcaster = Broadcaster(info)
+            self.broadcaster = Broadcaster(_read_url(config.info_push_url_file), config.control_directory / "announcements")
             self.colab = Colab(config.colab)
             self.queue = None if config.legacy else Queue(config.control_directory)
             # 走完的流在后台核对最终索引、撤掉的任务那条流在后台传完：流名 → 线程，以及那个线程的 worker 和它核对的目标
@@ -1186,6 +1279,7 @@ class Controller:
             if self.config.legacy:
                 self.stream_state = self.state
                 self.task = self._legacy_task()
+            self.broadcaster.watch()
             try:
                 return self._run_locked()
             finally:
@@ -1455,16 +1549,12 @@ class Controller:
             self._record_task(outcome, detail)
 
     def _announce_task(self, outcome: str, detail: str) -> None:
-        """播报当前任务结束（走完、出错、撤掉）：任务名、结果、那条流走到的模拟步、这件从第一次起训练到现在用了多久、余额
+        """播报当前任务结束（走完、出错、撤掉）：任务名、结果、那条流走到的模拟步、这件从开始准备到现在用了多久、余额
         （推的时候再查）。"""
         current = self.state.data.get("current")
         if current is None or not self.broadcaster.url:
             return
-        stream = current.get("stream")
-        steps = reached_steps(self.config.home / "runs" / stream / "out") if isinstance(stream, str) and stream else 0
-        started = current.get("started_at")
-        spent = f"用了 {_duration(time.time() - started)}" if started else "没起过训练"
-        head = f"任务 {current.get('name')} {TASK_ENDINGS[outcome]}：走到 {steps} 模拟步，{spent}"
+        head = _task_head(current, outcome, self.config.home)
         colab = self.colab
         self.broadcaster.post(lambda: f"{head}，{_balance_text(colab.balance())}；{detail}")
 
@@ -1964,6 +2054,8 @@ class Controller:
         worker.stream_state.save()
         problem = worker._finish_upload()
         if problem:
+            # 放卡之后最终索引核对没过：这件没走完，按出错播报。
+            self._announce_task("error", problem)
             return self._halt(problem, upload=False)
         if not worker._complete(detail, target):
             return None
@@ -3104,7 +3196,8 @@ def submit(config: Config, path: Path) -> tuple[str, int]:
 def cancel(config: Config, name: str) -> None:
     """撤掉队列里还没开始的一件。当前那件只在它的训练确认不在了的时候撤得掉：hold 时它出错、训练确认退出了而停住了队列，
     或者控制端停下等作者、会话也已经停掉了。会话还记着（授权出错停下、停会话没确认、收场还没结算）时不撤：训练可能还在
-    跑，收场也还要结算给它；要停它用 stop。"""
+    跑，收场也还要结算给它；要停它用 stop。撤掉排着的一件在这里播报；撤掉的当前那件由控制端结算时播报（见
+    _settle_cancelled）。"""
     queue = Queue(config.control_directory)
     with queue.locked():
         state = session_state(config).data
@@ -3122,7 +3215,12 @@ def cancel(config: Config, name: str) -> None:
                 raise ControlError(
                     f"{name} 是当前任务，它的训练可能还在跑、或者会话的收场还要结算给它，不撤：要停它用 stop，等控制端停会话、停下等作者之后再 cancel"
                 )
+            queue.remove(found[0])
+            return
+        task = entries[found[0]]
         queue.remove(found[0])
+    if config.info_push_url_file:
+        announce(config, f"{_task_head(task, 'cancelled', config.home)}，{_balance_text(Colab(config.colab).balance())}；作者撤掉了")
 
 
 def resume(config: Config) -> str:

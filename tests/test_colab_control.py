@@ -3711,10 +3711,14 @@ def test_with_an_info_monitor_the_grab_each_task_end_and_the_release_are_announc
     assert failed.startswith("任务 broken 出错：走到 ") and "用了 " in failed and "余额 100.0 单元" in failed and "退出码 1" in failed
     assert cancelled.startswith("任务 broken 撤掉：走到 ") and "余额 100.0 单元" in cancelled
     assert released.startswith(f"放卡：会话 {session} 开了 ") and "这个会话花了 0.0 单元，余额 100.0 单元" in released
-    # 主监控收到的照旧只是出事时的那几条 down。
+    # 主监控收到的照旧只是出事时的那几条 down：队列停住、停住时空着的提醒、停下等作者；播报的正文一条都没混进去。
     main = [(status, message) for url, status, message in pushes if url == MAIN_PUSH]
-    # 后台线程也会通知：比内容不比先后。
-    assert sorted(main) == sorted(("down", alert) for alert in controller.notifier.alerts)
+    assert [status for status, _ in main] == ["down"] * 3
+    paused, idle, halted = [message for _, message in main]
+    assert paused.startswith("队列停住了：") and "退出码 1" in paused and "cancel broken" in paused
+    assert idle.startswith("队列停住了（") and f"留着 {session}：空到 60 分钟放卡" in idle
+    assert halted == "停下等作者：作者要求停下：没有在做的任务，停会话"
+    assert not {grabbed, done, failed, cancelled, released} & {message for _, message in main}
     assert {url for url, _, _ in pushes} == {MAIN_PUSH, INFO_PUSH}
 
 
@@ -3726,16 +3730,19 @@ def test_without_an_info_monitor_nothing_is_announced(world, monkeypatch):
     assert bounded(world, controller.run) == 0
 
     assert control_state(config)["completed"]
-    assert sorted(pushes) == sorted((MAIN_PUSH, "down", alert) for alert in controller.notifier.alerts)
+    # 只有主监控收到正常收场停心跳时的那一条 down。
+    assert len(pushes) == 1 and pushes[0][:2] == (MAIN_PUSH, "down") and pushes[0][2].startswith("这一遍走完了：")
 
 
 @pytest.mark.parametrize("trouble", ["fails", "hangs"])
 def test_an_info_monitor_that_fails_or_hangs_does_not_hold_up_the_controller(world, monkeypatch, trouble):
     released = threading.Event()
+    pushers = set()
 
     def behave(url):
         if url != INFO_PUSH:
             return
+        pushers.add(threading.current_thread())
         if trouble == "fails":
             raise OSError("connection refused")
         released.wait(60)
@@ -3757,6 +3764,154 @@ def test_an_info_monitor_that_fails_or_hangs_does_not_hold_up_the_controller(wor
         else:
             assert len(attempted) == 1 and attempted[0].startswith("抢到 G4")
         main = [(status, message) for url, status, message in pushes if url == MAIN_PUSH]
-        assert sorted(main) == sorted(("down", alert) for alert in controller.notifier.alerts)
+        assert len(main) == 1 and main[0][0] == "down" and main[0][1].startswith("这一遍走完了：")
     finally:
+        # 先放开挂住的推送、等播报线程推完剩下的退出，再撤掉替身。
         released.set()
+        for thread in pushers:
+            thread.join(30)
+
+
+def info_downs(pushes):
+    return [message for url, status, message in pushes if url == INFO_PUSH and status == "down"]
+
+
+def test_cancelling_a_queued_task_that_never_started_is_announced_once(world, monkeypatch):
+    """A1：A 在训练时撤掉排着、还没开始的 B：播报监控恰好收到 B 的一组 down/up（任务名、撤掉、模拟步、没起过训练、余额），
+    A 照常做完。"""
+    pushes = record_pushes(monkeypatch)
+    config = queue_config(world, **push_urls(world))
+    path = str(write_config(config))
+    submit_task(config, "a", "stream-a", target=5000)
+    submit_task(config, "b", "stream-b")
+    answers = []
+    soon(
+        lambda: controller_state(config)["session"]["phase"] == "training" and controller_state(config)["current"]["name"] == "a",
+        lambda: answers.append(colab_control.main(["cancel", "b", "--config", path])),
+    )
+
+    assert bounded(world, colab_control.Controller(config).run) == 0
+
+    assert answers == [0]
+    assert [(record["name"], record["outcome"]) for record in controller_state(config)["tasks"]] == [("a", "complete")]
+    info = [(status, message) for url, status, message in pushes if url == INFO_PUSH]
+    assert [status for status, _ in info] == ["down", "up"] * (len(info) // 2) and len(info) % 2 == 0
+    about_b = [message for message in info_downs(pushes) if message.startswith("任务 b ")]
+    assert len(about_b) == 1
+    (cancelled,) = about_b
+    assert cancelled.startswith("任务 b 撤掉：走到 ") and "模拟步" in cancelled and "没起过训练" in cancelled and "余额 100.0 单元" in cancelled
+    assert any(message.startswith("任务 a 走完") for message in info_downs(pushes))
+
+
+def test_a_probe_announces_the_simulation_steps_of_its_last_segment(world, monkeypatch, tmp_path):
+    """A2：以 probe_finished 收场、不写检查点的短跑，播报里的模拟步是它最后那个训练段记录的 simulation_steps，不是
+    检查点走到的 0。"""
+    pushes = record_pushes(monkeypatch)
+    trainer = tmp_path / "probe-trainer"
+    body = PROBE_TRAINER.replace("GAMES", "0").replace("INDEX", "True").replace('"simulation_steps": 0', '"simulation_steps": 4321')
+    trainer.write_text(body)
+    trainer.chmod(0o755)
+    install_trainer(monkeypatch, trainer)
+    config = world.config(**push_urls(world))
+
+    assert bounded(world, colab_control.Controller(config).run) == 0
+
+    assert control_state(config)["completed"]
+    assert segment_records(config)[-1]["simulation_steps"] == 4321
+    (done,) = [message for message in info_downs(pushes) if message.startswith(f"任务 {config.stream} ")]
+    assert done.startswith(f"任务 {config.stream} 走完：走到 4321 模拟步")
+
+
+def test_a_last_task_whose_final_index_does_not_check_out_after_the_release_is_announced_as_failed(world, monkeypatch):
+    """A3：release 下最后一件走完、放卡以后 Drive 上的最终索引核对没过：控制端照旧停下等作者；播报监控收到这件的一条
+    "出错"（任务名、出错、模拟步、余额、存档的问题），没有"走完"。"""
+
+    class LosesTheFinalIndex(colab_control.Drive):
+        def upload(self, source, relatives):
+            super().upload(source, [relative for relative in relatives if relative != "archive.json"])
+
+    monkeypatch.setattr(colab_control, "Drive", LosesTheFinalIndex)
+    pushes = record_pushes(monkeypatch)
+    config = world.config(**push_urls(world))
+
+    assert bounded(world, colab_control.Controller(config).run) == 0
+
+    state = control_state(config)
+    assert state["completed"] is None and "存档不完整" in state["halted"]["reason"]
+    about = [message for message in info_downs(pushes) if message.startswith(f"任务 {config.stream} ")]
+    assert len(about) == 1
+    (failed,) = about
+    assert failed.startswith(f"任务 {config.stream} 出错：走到 ") and "模拟步" in failed and "余额 100.0 单元" in failed and "存档不完整" in failed
+
+
+def test_announcements_left_by_cancel_are_all_pushed_before_close_returns(tmp_path, monkeypatch):
+    """C1：控制端之外留下的 4 条播报，播报线程一次取出之后才开始推；这时 close() 也要等它们各推完一组 down/up（顺序
+    不变）才返回，不能只等了第一条就走、剩下的丢掉。"""
+    pushes = []
+    threads = set()
+
+    def push(url, status, message, *, timeout=15):
+        threads.add(threading.current_thread())
+        pushes.append((status, message))
+
+    monkeypatch.setattr(colab_control, "kuma_push", push)
+    inbox = tmp_path / "announcements"
+    inbox.mkdir()
+    texts = [f"任务 t{number} 撤掉" for number in range(4)]
+    for number, text in enumerate(texts):
+        (inbox / f"{1000 + number}.txt").write_text(text)
+    broadcaster = colab_control.Broadcaster(INFO_PUSH, inbox)
+    broadcaster.gap = 0.05
+    broadcaster.timeout = 0.005
+    try:
+        broadcaster.watch()
+        wait_until(lambda: ("down", texts[0]) in pushes, timeout=10)
+
+        broadcaster.close()
+
+        assert pushes[: 2 * len(texts)] == [pair for text in texts for pair in (("down", text), ("up", "播报完"))]
+    finally:
+        for thread in threads:
+            thread.join(10)
+
+
+# 普通训练段以退出码 1 收场：计步对不上账，不写检查点；训练段记录里的累计步数比检查点走到的多。
+UNBOOKED_TRAINER = r'''#!/usr/bin/env python3
+import json, os, shutil, sys, time
+from pathlib import Path
+if sys.argv[1:3] == ["-m", "neowmind.retention"]:
+    sys.exit(0)
+a = sys.argv[3:]
+out = Path(a[a.index("--out") + 1]); stream = a[a.index("--stream") + 1]
+archive = Path(os.environ["NEOWMIND_ARCHIVE_DIR"]) / "runs" / stream
+number = len([path for path in out.glob("segment-*") if path.is_dir()]) + 1
+segment = out / f"segment-{number:04d}"
+segment.mkdir(parents=True)
+now = time.time()
+record = {"segment": number, "stream": stream, "result": "error", "detail": "计步对不上账，不写评测检查点", "simulation_steps": 2000, "started_at": now, "ended_at": now}
+(segment / "segment.json").write_text(json.dumps(record))
+(archive / segment.name).mkdir(parents=True, exist_ok=True)
+shutil.copy2(segment / "segment.json", archive / segment.name / "segment.json")
+sys.exit(1)
+'''
+
+
+def test_a_training_that_failed_without_a_checkpoint_announces_the_steps_its_checkpoints_reached(world, monkeypatch, tmp_path):
+    """C2：普通训练出错、没写检查点时，播报的模拟步仍是检查点走到的（1000），不是那个训练段记录里没记上账的 2000。"""
+    # 先照常走到 1000：镜像里留下 1000 步的检查点和索引。
+    first = world.config(train_arguments=("--target-steps", "1000"))
+    assert bounded(world, colab_control.Controller(first).run) == 0
+    assert control_state(first)["completed"] and colab_control.reached_steps(first.mirror) == 1000
+    trainer = tmp_path / "unbooked-trainer"
+    trainer.write_text(UNBOOKED_TRAINER)
+    trainer.chmod(0o755)
+    install_trainer(monkeypatch, trainer)
+    pushes = record_pushes(monkeypatch)
+    config = world.config(train_arguments=("--target-steps", "3000"), **push_urls(world))
+
+    assert bounded(world, colab_control.Controller(config).run) == 0
+
+    assert "退出码 1" in control_state(config)["halted"]["reason"]
+    assert segment_records(config)[-1]["simulation_steps"] == 2000
+    (failed,) = [message for message in info_downs(pushes) if message.startswith(f"任务 {config.stream} ")]
+    assert failed.startswith(f"任务 {config.stream} 出错：走到 1000 模拟步")
