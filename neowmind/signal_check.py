@@ -11,6 +11,7 @@ signal_check.pt，算两个调整方向在两半数据上的余弦、符号翻�
   余弦减 PPO 的余弦"；标准误 √((40 − 1)/40 · Σ(θ₋ₖ − θ̄)²)，95% 区间是全体的值加减 t(0.975, 39) 乘标准误。
 - 分法和翻转的随机数由下面两条公开的固定串派生：SHA-256(固定串) 的前 8 个字节按大端读成整数、右移一位，给一个 CPU
   上的 torch 生成器定起点。不掺流名，同一份数据只有一种算法。
+- 某种分法下一半的调整方向长度是 0 时（例如整局回报全部相等）余弦没有定义：报错，不给读数、不分流。
 
 用法：python -m neowmind.signal_check <signal_check.pt>，打出 JSON。
 """
@@ -83,8 +84,10 @@ def analyse(outcomes: torch.Tensor, directions: torch.Tensor, gradients: torch.T
     masks = split_masks(count)
     pair_cosine = mean_half_cosine(steps, masks)
     ppo_cosine = mean_half_cosine(gradients, masks)
+    _require_finite([pair_cosine, ppo_cosine])
     flips = flip_signs(count)
-    flipped = torch.tensor([mean_half_cosine(flip[:, None] * steps, masks) for flip in flips])
+    flipped = torch.tensor([mean_half_cosine(flip[:, None] * steps, masks) for flip in flips], dtype=torch.float64)
+    _require_finite(flipped.tolist())
     exceed = int((flipped >= pair_cosine).sum())
     p_value = (1 + exceed) / (len(flips) + 1)
     difference = pair_cosine - ppo_cosine
@@ -94,6 +97,7 @@ def analyse(outcomes: torch.Tensor, directions: torch.Tensor, gradients: torch.T
         keep[group] = False
         part = masks[:, keep]
         leave_out.append(mean_half_cosine(steps[keep], part) - mean_half_cosine(gradients[keep], part))
+    _require_finite(leave_out)
     centre = sum(leave_out) / len(leave_out)
     error = math.sqrt((len(leave_out) - 1) / len(leave_out) * sum((value - centre) ** 2 for value in leave_out))
     interval = (difference - T_975_39 * error, difference + T_975_39 * error)
@@ -110,6 +114,12 @@ def analyse(outcomes: torch.Tensor, directions: torch.Tensor, gradients: torch.T
         "difference_interval_95": list(interval),
         "branch": branch(p_value, interval[1]),
     }
+
+
+def _require_finite(values: list[float]) -> None:
+    """某种分法下一半的调整方向长度是 0 时（例如整局回报全部相等）余弦没有定义：不给读数，也不分流。"""
+    if not all(math.isfinite(value) for value in values):
+        raise ValueError("有一种分法下一半的调整方向长度是 0（例如整局回报全部相等），余弦算不出，不分流")
 
 
 def read(path: Path) -> dict[str, object]:
@@ -132,7 +142,12 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="信号检查：两半数据上的余弦、符号翻转检验、余弦之差的刀切区间和分流")
     parser.add_argument("path", type=Path, help="训练段目录里的 signal_check.pt")
     arguments = parser.parse_args(argv)
-    json.dump(read(arguments.path), sys.stdout, ensure_ascii=False, indent=1)
+    try:
+        result = read(arguments.path)
+    except ValueError as error:
+        print(f"信号检查：{error}", file=sys.stderr)
+        return 1
+    json.dump(result, sys.stdout, ensure_ascii=False, indent=1)
     print()
     return 0
 
