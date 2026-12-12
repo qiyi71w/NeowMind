@@ -1108,12 +1108,13 @@ class Connection:
         """给 rsync -e 的：走主连接，不另开。"""
         return shlex.join(self.client())
 
-    def open(self, within: float) -> bool:
-        """起主连接，within 秒内连不上算失败。"""
+    def open(self, within: float, force: bool = False) -> bool:
+        """起主连接，within 秒内连不上算失败。force 时 colab ssh 带 --force：先断掉运行时上已有的 SSH 会话再连。断线后
+        Colab 那边可能还当旧连接活着，按名字重连会被拒（HTTP 429，同一时刻只允许一条）；运行时上 setsid 起的训练命令不受影响。"""
         self.close()
         self.socket.parent.mkdir(parents=True, exist_ok=True)
         self.socket.unlink(missing_ok=True)
-        proxy = shlex.join([self.config.colab, "ssh", "--proxy-mode", "-s", self.session, "-i", str(self.config.identity)])
+        proxy = shlex.join([self.config.colab, "ssh", "--proxy-mode", *(["--force"] if force else []), "-s", self.session, "-i", str(self.config.identity)])
         command = [
             *self._base(),
             "-o", f"ProxyCommand={proxy}",
@@ -2527,11 +2528,12 @@ class Controller:
     def _connect(self, connection: Connection) -> bool:
         """连上运行时；确认会话在之后 reconnect_seconds 内一直连不上算失败。每次连之前先确认会话还在：colab CLI 列会话
         时会删掉本地记录里服务器上已经没有的会话，之后再按这个名字连，它会当成新会话另开一台。列不出会话时既不连也不算丢
-        （算丢会把还在跑的那台停掉），一直列不出时通知一次，接着试；列会话恢复后重新给满 reconnect_seconds。授权出错抛
-        AuthError。"""
+        （算丢会把还在跑的那台停掉），一直列不出时通知一次，接着试；列会话恢复后重新给满 reconnect_seconds。第一次没连上
+        之后都带 --force 连：只有控制端连这台运行时，挡着的只会是它自己断掉的那条旧连接。授权出错抛 AuthError。"""
         began = time.monotonic()
         deadline: float | None = None
         alerted = False
+        tries = 0
         while True:
             listed = self.colab.sessions()
             if listed is None:
@@ -2544,8 +2546,9 @@ class Controller:
             else:
                 if deadline is None:
                     deadline = time.monotonic() + self.config.reconnect_seconds
-                if connection.open(min(60.0, max(1.0, deadline - time.monotonic()))):
+                if connection.open(min(60.0, max(1.0, deadline - time.monotonic())), force=tries > 0):
                     return True
+                tries += 1
                 if time.monotonic() >= deadline:
                     return False
             time.sleep(5)

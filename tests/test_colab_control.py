@@ -161,6 +161,11 @@ if options.get("ControlMaster") == "yes":
     name = proxy[proxy.index("-s") + 1]
     if not alive(name) or (root / "ssh-down").exists():
         sys.exit(255)
+    # ssh-stale：Colab 那边还当断掉的旧连接活着，不带 --force 连都被拒（HTTP 429）；带 --force 先断掉旧的再连。
+    if (root / "ssh-stale").exists():
+        if "--force" not in proxy:
+            sys.exit(255)
+        (root / "ssh-stale").unlink()
     control.write_text(name)
     def end(*_):
         control.unlink(missing_ok=True)
@@ -1410,6 +1415,23 @@ def test_a_session_listing_that_fails_while_reconnecting_gives_the_full_reconnec
 
     assert colab_control.Controller(config).run() == 0
 
+    assert len(world.colab()["attempts"]) == 1
+    assert [entry["outcome"] for entry in control_state(config)["sessions"]] == ["complete"]
+
+
+def test_a_reconnect_refused_by_a_stale_connection_forces_its_way_back_onto_the_same_runtime(world):
+    config = world.config(train_arguments=("--target-steps", "3000"))
+
+    def drop_and_leave_a_stale_connection():
+        (world.root / "ssh-stale").touch()
+        for socket in (config.home / "ssh").glob("*.sock"):
+            socket.unlink()
+
+    when(lambda: (config.mirror / "segment-0001" / "segment.json").exists(), drop_and_leave_a_stale_connection)
+
+    assert colab_control.Controller(config).run() == 0
+
+    assert not (world.root / "ssh-stale").exists()
     assert len(world.colab()["attempts"]) == 1
     assert [entry["outcome"] for entry in control_state(config)["sessions"]] == ["complete"]
 
