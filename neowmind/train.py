@@ -46,6 +46,7 @@ from neowmind.candidate import (
     CandidateSettings,
 )
 from neowmind.checkpoint import (
+    KIND_EVALUATION,
     CheckpointError,
     CheckpointRefused,
     check_start,
@@ -57,8 +58,10 @@ from neowmind.checkpoint import (
 )
 from neowmind.evaluation import (
     EVALUATION_INTERVAL,
+    EXPLORATION_END,
     RECHECKS,
     RECORDS,
+    RUN_EXPLORATION,
     RUN_FINAL,
     RUN_FIXING,
     RUN_KINDS,
@@ -300,8 +303,8 @@ def plan_start(out: Path, settings: SamplerSettings, fork_from: Path | None) -> 
     first = read_record(out, segments[0]) if segments else None
     fork = fork_from is not None
     if fork:
-        if settings.formal:
-            raise CheckpointRefused("正式训练的每一遍都从零起，不从检查点分出")
+        if settings.formal and settings.run_kind != RUN_FINAL:
+            raise CheckpointRefused("探索阶段的每一遍都从零起，不从检查点分出；正式训练里只有最终那一遍接探索阶段挑出的那一遍")
         if list_checkpoints(checkpoints):
             raise CheckpointRefused("输出目录里已经有这条运行自己的检查点：接着训不带 --fork-from；另分一次要换一个输出目录")
         # 第一个训练段没有记录：旧的建目录办法下，分出来之后建好目录、还没写下记录就被杀了，里面什么都没有。
@@ -323,8 +326,16 @@ def plan_start(out: Path, settings: SamplerSettings, fork_from: Path | None) -> 
         return _Start(segment, interruptions=interruptions)
     check_start(saved, stream=settings.stream, method=settings.method, network_size=settings.network_size, device=settings.device, fork=fork)
     state, provenance = saved["state"], saved["identity"]["provenance"]
-    if settings.formal and provenance["forked_from"] is not None:
-        raise CheckpointRefused("正式训练的每一遍都从零起：这条运行是从检查点分出来的")
+    if fork and first is not None:
+        # 上一次分出来之后没写下第一份检查点就中断了：重新分出要接同一份来源，不然这条运行记下的来历和它的权重对不上。
+        before = first.get("started_from") or {}
+        now = {"stream": state["stream"], "sequence": provenance["sequence"], "kind": provenance["kind"], "simulation_steps": state["simulation_steps"]}
+        if {key: before.get(key) for key in now} != now:
+            raise CheckpointRefused(f"这条运行上一次是从 {before.get('stream')!r} 的第 {before.get('sequence')} 份检查点分出的：重新分出要带原来的那一份")
+    if fork and settings.formal:
+        check_final_source(saved, settings.method)
+    if settings.formal and provenance["forked_from"] is not None and not continues_exploration(provenance["forked_from"], settings.run_kind):
+        raise CheckpointRefused("正式训练里只有最终那一遍接探索阶段一遍的检查点：这条运行是从别的检查点分出来的")
     if not fork:
         check_run_kind(checkpoint_run_kind(saved["identity"]), settings.run_kind)
     if state["simulation_steps"] >= settings.target_steps:
@@ -356,6 +367,23 @@ def plan_start(out: Path, settings: SamplerSettings, fork_from: Path | None) -> 
 def _started_as_fork(record: dict | None) -> bool:
     """这个训练段是不是从别的运行的检查点分出来的。"""
     return bool(((record or {}).get("started_from") or {}).get("fork"))
+
+
+def check_final_source(saved: dict, method: str) -> None:
+    """最终那一遍从哪份检查点接着练（ADR 0021）：探索阶段一遍终点的评测检查点，那一遍自己是从零起的，组别相同。挑的是
+    哪一遍由成绩报告核对。对不上时抛 CheckpointRefused。"""
+    identity, state = saved["identity"], saved["state"]
+    if checkpoint_run_kind(identity) != RUN_EXPLORATION or identity["provenance"]["forked_from"] is not None:
+        raise CheckpointRefused("最终那一遍只接探索阶段一遍（从零起的）的检查点")
+    if identity["provenance"]["kind"] != KIND_EVALUATION or state["simulation_steps"] != EXPLORATION_END:
+        raise CheckpointRefused(f"最终那一遍接的是探索阶段那一遍终点（{EXPLORATION_END:,} 模拟步）的评测检查点，这份是 {state['simulation_steps']:,} 步的 {identity['provenance']['kind']}")
+    if identity["structure"]["method"] != method:
+        raise CheckpointRefused(f"最终那一遍的组别要和接来的那一遍相同：检查点记的是 {identity['structure']['method']!r}，当前配置是 {method!r}")
+
+
+def continues_exploration(forked_from: dict, run_kind: str) -> bool:
+    """这条运行是最终那一遍、接的是探索阶段一遍的检查点（检查点来历里的 forked_from）。"""
+    return run_kind == RUN_FINAL and forked_from.get("run_kind") == RUN_EXPLORATION
 
 
 def _interruption(out: Path, segment: int, saved: dict | None, source: Path | None) -> dict | None:
@@ -465,7 +493,7 @@ class RunDirectoryLock:
 def check_run_kind(written: str, requested: str) -> None:
     """接着一份检查点训或评：探索阶段的一遍和最终那一遍只接自己的检查点，试跑的检查点也接不成正式训练。"""
     if written != requested and (is_formal(written) or is_formal(requested)):
-        raise CheckpointRefused(f"检查点是运行类型 {written!r} 写的，这次是 {requested!r}：正式训练的一遍从零起，只接自己的检查点")
+        raise CheckpointRefused(f"检查点是运行类型 {written!r} 写的，这次是 {requested!r}：正式训练的一遍只接自己的检查点（最终那一遍第一次起时用 --fork-from 接探索阶段挑出的那一遍）")
 
 
 class _Processes:
@@ -1336,7 +1364,7 @@ def main(argv: list[str] | None = None) -> int:
         "final 最终那一遍。后两种是正式训练",
     )
     parser.add_argument(
-        "--fork-from", help="只给试跑：从另一条运行的这份检查点分出这一次运行，要用新的流名和还没有训练段、检查点的输出目录"
+        "--fork-from", help="试跑，和最终那一遍（接探索阶段挑出的那一遍终点的评测检查点）：从另一条运行的这份检查点分出这一次运行，要用新的流名和还没有训练段、检查点的输出目录"
     )
     parser.add_argument("--method", choices=METHODS, default=METHOD_CONTROL, help="组别：control 对照组；preferred 首选；alternative 备选")
     parser.add_argument("--perturbation", type=float, help="候选做法：扰动幅度 τ，nat")

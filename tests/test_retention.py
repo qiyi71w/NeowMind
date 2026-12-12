@@ -466,6 +466,19 @@ def test_a_note_with_urls_and_relative_paths_is_kept_as_written(tmp_path):
     assert json.loads((out / "run.json").read_text())["notes"][0]["text"] == note
 
 
+def test_correcting_the_reason_of_a_voided_run_keeps_the_time_it_was_first_voided(tmp_path):
+    out = tmp_path / "out"
+    finished_run(out)
+    annotate(out, void="数据损坏")
+    first = json.loads((out / "run.json").read_text())["void"]
+    # 成绩报告拿作废的时刻和最终那一遍开始的时刻比先后：改原因不能把它挪后。
+    (out / "annotations.json").write_text(json.dumps({"void": {"reason": "数据损坏", "at": "2026-12-01T00:00:00+00:00"}}))
+
+    annotate(out, void="宿主的缺陷，探索阶段也走过")
+
+    assert first["at"] and json.loads((out / "run.json").read_text())["void"] == {"reason": "宿主的缺陷，探索阶段也走过", "at": "2026-12-01T00:00:00+00:00"}
+
+
 def test_the_backup_keeps_the_first_milestone_after_every_24_hours_and_the_latest_checkpoint():
     index = {}
     for hour in range(1, 51):

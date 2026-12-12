@@ -17,10 +17,12 @@ import json
 import math
 import sys
 from dataclasses import dataclass, field
+from datetime import datetime
 from fractions import Fraction
 from pathlib import Path
 
 from neowmind.candidate import METHOD_ALTERNATIVE, METHOD_CONTROL, METHOD_PREFERRED
+from neowmind.checkpoint import KIND_EVALUATION, checkpoint_name
 from neowmind.evaluation import (
     ADMITTED_BY,
     ASCENSIONS,
@@ -227,6 +229,7 @@ class Run:
     has_void_field: bool
     latest: dict | None
     segments: list[dict]
+    forked_from: dict | None = None  # 最终那一遍接的是哪一遍的哪份检查点（说明 run.json 的 forked_from）；从零起是 None
     points: dict[int, Point] = field(default_factory=dict)
 
     @property
@@ -385,6 +388,7 @@ def load_runs(base: Path, labels: list[str]) -> list[Run]:
             has_void_field="void" in description,
             latest=description.get("latest_checkpoint"),
             segments=[record for number in segment_numbers(directory) if (record := read_record(directory, number)) is not None],
+            forked_from=description.get("forked_from"),
         )
         for entry in description.get("evaluation_checkpoints", []):
             point = _read_point(directory, run_kind, entry)
@@ -768,7 +772,7 @@ def exploration(runs: list[Run], trial: str | None) -> dict | None:
 
 def check_final_method(section: dict | None, final_runs: list[Run]) -> None:
     """最终那一遍的组别要照探索阶段的判定：判"有效"才带候选做法（用候选做法组的组别），否则用对照组的做法。清单里没有
-    探索阶段的遍时不核对。"""
+    探索阶段的遍时不核对；作废的那一遍不核对（探索阶段跟着重来时判定可能变了，它照它当时的判定起）。"""
     if section is None or not final_runs:
         return
     trial = section["candidate_trial"]
@@ -778,9 +782,109 @@ def check_final_method(section: dict | None, final_runs: list[Run]) -> None:
         expected = TRIAL_METHODS[trial] if section["judgment"]["carried_into_final_run"] else METHOD_CONTROL
     else:
         expected = METHOD_CONTROL
-    wrong = [f"{run.stream}（{run.method}）" for run in final_runs if run.method != expected]
+    wrong = [f"{run.stream}（{run.method}）" for run in final_runs if not run.void and run.method != expected]
     if wrong:
         raise ReportError(f"照探索阶段的判定，最终那一遍要用 {expected}，这几遍不是：{'、'.join(wrong)}")
+
+
+def _secondary(metric: str) -> str:
+    return METRIC_FLOOR if metric == METRIC_WIN_RATE else METRIC_WIN_RATE
+
+
+def final_source(section: dict | None, runs: list[Run]) -> tuple[Run, str, list[Run]] | None:
+    """照 ADR 0021 该接的那一遍：探索阶段带进最终那一遍的那一组（判"有效"是候选做法组，否则对照组）里没作废、跑完了的
+    各遍，主指标最高的一遍；并列比进阶 10 的另一个量，再并列取流名排在前面的。返回那一遍、主指标和那一组的各遍；
+    探索阶段还挑不出来时是 None。"""
+    if section is None:
+        return None
+    result = section["judgment"]
+    carried = result is not None and result["carried_into_final_run"]
+    group = GROUP_CANDIDATE if carried else GROUP_CONTROL
+    members = [run for run in runs if run.group == group and _finished(run)]
+    if len(members) < RUNS_PER_GROUP or (section["candidate_trial"] in TRIAL_METHODS and result is None):
+        return None
+    if result is not None:
+        metric = result["metric"]
+    else:
+        # 没跑候选做法组：只有对照组 3 遍，主指标按这 3 遍合并的胜率定（实验设计"主指标和判定"）。
+        total = Tally()
+        for run in members:
+            total.add(run.points[EXPLORATION_END].reading(EXPLORATION, PRIMARY_ASCENSION))
+        metric = METRIC_WIN_RATE if total.win_rate >= PRIMARY_WIN_RATE_LINE else METRIC_FLOOR
+    chosen = min(members, key=lambda run: (-_primary(run, metric), -_primary(run, _secondary(metric)), run.stream))
+    return chosen, metric, members
+
+
+def _void_time(void: dict) -> float | None:
+    """作废标记写下的时刻（retention annotate --void 记的 ISO 时刻），读不出时是 None。"""
+    try:
+        return datetime.fromisoformat(void["at"]).timestamp()
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def check_final_source(section: dict | None, runs: list[Run], final_runs: list[Run]) -> str | None:
+    """最终那一遍的起点合不合 ADR 0021，返回第 12 项的读数。第一遍接探索阶段一遍终点的评测检查点，清单里有探索阶段的遍
+    时那一遍要是照规则挑出的；作废之后最多重来 1 次，接同一份或者从零起。对不上时抛 ReportError。清单里没有最终那一遍
+    时返回说明；没有探索阶段的遍时照 forked_from 写读数，不核对挑的是哪一遍（同 check_final_method）；接的那一遍后来
+    作废了时不再按现在的读数核对挑选；带进去的那一组还不全、挑不出来时是 None（缺读数）。"""
+    if not final_runs:
+        return "这批成绩里没有最终那一遍"
+    if len(final_runs) > 2:
+        raise ReportError(f"最终那一遍有 {len(final_runs)} 遍：作废之后最多重来 1 次")
+    first, rerun = final_runs[0], (final_runs[1] if len(final_runs) == 2 else None)
+    if rerun is not None and not first.void:
+        raise ReportError(f"{first.name}没作废，不能另有{rerun.name}：最终那一遍只在作废之后重来")
+    forked = first.forked_from
+    if forked is None:
+        raise ReportError(f"{first.name}（流名 {first.stream}）是从零起的：照 ADR 0021，最终那一遍接探索阶段挑出的那一遍，只有作废之后重来的那一遍可以从零起")
+    sequence = forked.get("sequence")
+    name = checkpoint_name(sequence, KIND_EVALUATION) if isinstance(sequence, int) else None
+    origin = next((run for run in runs if run.group != GROUP_FINAL and run.stream == forked.get("stream")), None)
+    found = {key: forked.get(key) for key in ("run_kind", "kind", "simulation_steps")}
+    endpoint = None if origin is None or EXPLORATION_END not in origin.points else origin.points[EXPLORATION_END].checkpoint
+    if found != {"run_kind": RUN_EXPLORATION, "kind": KIND_EVALUATION, "simulation_steps": EXPLORATION_END} or name is None or (origin and name != endpoint):
+        raise ReportError(
+            f"{first.name}（流名 {first.stream}）接的是 {forked.get('stream')!r} 的第 {sequence} 份检查点（{forked.get('kind')}，"
+            f"{forked.get('simulation_steps')} 模拟步，运行类型 {forked.get('run_kind')!r}）：照 ADR 0021 要接探索阶段一遍终点的评测检查点"
+        )
+    starts = [f"{first.name}接自{origin.name if origin else '探索阶段'}（流名 {forked['stream']}）{_steps(EXPLORATION_END)}模拟步的评测检查点 {name}"]
+    if rerun is not None:
+        if rerun.forked_from is None:
+            starts.append(f"{rerun.name}从零起（作废之后从零重来）")
+        elif rerun.forked_from != forked:
+            raise ReportError(f"{rerun.name}（流名 {rerun.stream}）接的不是{first.name}接的那一份：作废之后重来，接同一份或者从零起")
+        else:
+            starts.append(f"{rerun.name}接同一份重来")
+    started = "；".join(starts)
+    if section is None:
+        return f"{started}。清单里没有探索阶段的遍，挑的是不是那一组主指标最高的一遍没有核对"
+    if origin is not None and origin.void:
+        # 接的那一遍后来作废了（缺陷探索阶段也走过）：当时的挑选没法照现在的读数重算；重来的那一遍要从零起。最终那一遍
+        # 开始之前就作废了的那一遍不能接。
+        started_at = first.segments[0].get("started_at") if first.segments else None
+        voided_at = _void_time(origin.void)
+        if not isinstance(started_at, (int, float)) or voided_at is None or voided_at <= started_at:
+            raise ReportError(f"{first.name}接的{origin.name}在最终那一遍开始之前就作废了（或者读不出两者的先后）：照 ADR 0021 要接没作废的那一遍")
+        if rerun is not None and rerun.forked_from is not None:
+            raise ReportError(f"{rerun.name}接的那一遍已经作废：作废之后重来要从零起")
+        return f"{started}。{origin.name}在那之后作废了，当时的挑选不再照现在的读数核对"
+    source = final_source(section, runs)
+    if source is None:
+        return None
+    chosen, metric, members = source
+    if chosen is not origin:
+        raise ReportError(
+            f"{first.name}（流名 {first.stream}）接的是 {forked.get('stream')!r}；照 ADR 0021 该接 {chosen.stream!r} 终点的评测检查点 {chosen.points[EXPLORATION_END].checkpoint}"
+        )
+    quantity = "胜率" if metric == METRIC_WIN_RATE else "平均到达层数"
+
+    def value(run: Run) -> str:
+        reading = _primary(run, metric)
+        return _percent(reading) if metric == METRIC_WIN_RATE else _number(reading, places=2)
+
+    readings = "、".join(f"{run.name}（流名 {run.stream}）{value(run)}" for run in members)
+    return f"{started}。挑选时那一组各遍探索池上进阶 10 的{quantity}：{readings}；挑的是最高的一遍（{chosen.name}）"
 
 
 # ---- 成绩旁的说明 ----
@@ -797,6 +901,7 @@ NOTE_TITLES = {
     9: "作废的遍",
     10: "可复现的范围",
     11: "训练局的进阶",
+    12: "最终那一遍的起点",
 }
 
 
@@ -885,7 +990,7 @@ def _lockstep_reading(paths: list[Path], runs: list[Run]) -> tuple[str | None, s
     return "；".join(_lockstep_text(by_commit[commit], names) for commit, names in users.items()), ""
 
 
-def notes(runs: list[Run], lockstep_records: list[Path], missing: list[str]) -> list[dict]:
+def notes(runs: list[Run], lockstep_records: list[Path], missing: list[str], final_start: str | None = None) -> list[dict]:
     """成绩旁的说明，每项带读数和来源。缺读数的项记进 missing（"项号:原因"）；一处缺了不拿别处的读数补。"""
     points = _reported_points(runs)
     readings: dict[int, str | None] = {}
@@ -966,6 +1071,8 @@ def notes(runs: list[Run], lockstep_records: list[Path], missing: list[str]) -> 
         "训练段的记录里读不出 low_ascension_step_share",
     )
 
+    need(12, final_start, "清单里探索阶段带进最终那一遍的那一组还不全，挑不出最终那一遍该接的那一遍")
+
     numerator, denominator = LOW_ASCENSION_SHARE
     texts = {
         1: "参照数字是对方作者自报的，来自别的游戏版本、别的种子集、别的引擎，和本项目的成绩不是同种子配对；名义区间按两个互不相关的样本算。",
@@ -979,6 +1086,7 @@ def notes(runs: list[Run], lockstep_records: list[Path], missing: list[str]) -> 
         9: "一遍只因程序缺陷或数据损坏作废，不因成绩作废；作废的遍数据保留，读数照列。",
         10: "逐局可复现只在同一种环境（同一把环境钥匙）里成立，换机器、换驱动或软件版本不保证。",
         11: f"训练局按事先定的比例打进阶 0：每个训练种子以 {numerator}/{denominator} 的机会打进阶 0，其余打进阶 10；成绩在进阶 10 上报告。",
+        12: "最终那一遍不从零练（作废之后从零重来的那一遍除外）：从探索阶段带进最终那一遍的那一组里，按事先写好的规则挑主指标最高的一遍，从它终点的评测检查点接着练，累计模拟步接着数。挑出的那一遍的成绩里有初始化和训练随机数正好走运的成分，接着练会带进后面的读数，所以和参照值的差可能偏向本项目一边，第一段最明显。这样做是为了得到尽量强的模型，是判断，没有对照。",
     }
     sources = {
         1: "评测协议\"成绩报告\"一节的参照值表",
@@ -992,6 +1100,7 @@ def notes(runs: list[Run], lockstep_records: list[Path], missing: list[str]) -> 
         9: "各遍的说明 run.json 的 void",
         10: "评测组结果的 qualification（放行它的通过记录的名字）",
         11: "各遍训练段的记录 segment.json 的 low_ascension_step_share（按 segment_steps 加权；被杀、没留下收场记录的训练段不算）",
+        12: "最终那一遍的说明 run.json 的 forked_from；探索阶段各遍终点探索池的评测组结果；ADR 0021",
     }
     return [{"item": item, "title": NOTE_TITLES[item], "text": texts[item], "reading": readings[item], "source": sources[item]} for item in NOTE_TITLES]
 
@@ -1014,6 +1123,7 @@ def build(manifest_path: Path) -> dict:
     final_runs = [run for run in runs if run.group == GROUP_FINAL]
     section = exploration(runs, manifest.get("candidate_trial"))
     check_final_method(section, final_runs)
+    final_start = check_final_source(section, runs, final_runs)
     report = {
         "format": REPORT_FORMAT,
         "results_table": results_table(runs, missing),
@@ -1023,7 +1133,7 @@ def build(manifest_path: Path) -> dict:
     records = manifest.get("lockstep_records") or []
     if not isinstance(records, list):
         raise ReportError("清单里的 lockstep_records 要是一串对拍通过记录的路径")
-    report["notes"] = notes(runs, [base / record for record in records], missing)
+    report["notes"] = notes(runs, [base / record for record in records], missing, final_start)
     if missing:
         items: dict[int, list[str]] = {}
         for entry in missing:

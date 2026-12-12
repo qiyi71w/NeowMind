@@ -45,7 +45,7 @@ from neowmind.checkpoint import (
     read_checkpoint,
     settings_changes,
 )
-from neowmind.evaluation import DEFAULT_GROUP_SIZE, RUN_TRIAL, is_formal
+from neowmind.evaluation import DEFAULT_GROUP_SIZE, RUN_TRIAL, checkpoint_run_kind, is_formal
 from neowmind.evaluation_pools import load_pools
 from neowmind.host_protocol import (
     EXIT_FRAME_CAPACITY,
@@ -361,6 +361,7 @@ class Sampler:
             if checkpoints.fork:
                 self._forked_from = {
                     "stream": saved["state"]["stream"],
+                    "run_kind": checkpoint_run_kind(saved["identity"]),
                     "sequence": provenance["sequence"],
                     "kind": provenance["kind"],
                     "simulation_steps": saved["state"]["simulation_steps"],

@@ -19,6 +19,7 @@ import torch
 
 from fake_host import make_fake_host
 from neowmind.checkpoint import list_checkpoints, read_checkpoint, write_checkpoint
+from neowmind.evaluation import EXPLORATION_END
 from neowmind.retention import ARCHIVE_VARIABLE, BACKUP_VARIABLE, LOCKSTEP_VARIABLE
 from neowmind.qualification import keep_round
 from neowmind.learner import learning_rate
@@ -445,7 +446,7 @@ def test_a_trial_forked_from_a_checkpoint_gets_a_new_stream_and_its_own_director
 
     assert done.returncode == 0, done.stderr
     result = record(out)
-    origin = {"stream": "test-stream", "sequence": 1, "kind": "resume", "simulation_steps": 1_500}
+    origin = {"stream": "test-stream", "run_kind": "trial", "sequence": 1, "kind": "resume", "simulation_steps": 1_500}
     assert result["forked_from"] == origin
     assert result["started_from"]["fork"] and result["started_from"]["checkpoint"] == source.name
     # 累计模拟步和累计训练时间接着用，训练种子的计数从 0 起、用新的流名。
@@ -524,7 +525,10 @@ def test_resuming_a_checkpoint_of_another_method_is_refused(stopped, fake_host):
     assert not (stopped / "segment-0002").exists()
 
 
-@pytest.mark.parametrize("extra, stream, reason", [((), "test-stream", "流名"), (("--run-kind", "final"), "fork-stream", "正式训练")])
+@pytest.mark.parametrize(
+    "extra, stream, reason",
+    [((), "test-stream", "流名"), (("--run-kind", "exploration"), "fork-stream", "探索阶段的每一遍都从零起"), (("--run-kind", "final"), "fork-stream", "最终那一遍只接探索阶段")],
+)
 def test_forking_is_refused_without_a_new_stream_or_in_formal_training(stopped, tmp_path, fake_host, extra, stream, reason):
     out = tmp_path / "fork"
 
@@ -532,6 +536,55 @@ def test_forking_is_refused_without_a_new_stream_or_in_formal_training(stopped, 
 
     assert done.returncode == 1 and reason in done.stderr
     assert list(out.iterdir()) == []
+
+
+def as_exploration_endpoint(checkpoint: dict) -> None:
+    """当作探索阶段一遍终点（4.3 亿模拟步）的评测检查点。"""
+    checkpoint["identity"]["structure"]["run_kind"] = "exploration"
+    checkpoint["identity"]["provenance"]["kind"] = "evaluation"
+    checkpoint["state"]["simulation_steps"] = EXPLORATION_END
+
+
+@pytest.mark.parametrize(
+    "change, reason",
+    [
+        (lambda checkpoint: checkpoint["state"].update(simulation_steps=400_000_000), "终点"),
+        (lambda checkpoint: checkpoint["identity"]["provenance"].update(kind="resume"), "终点"),
+        (lambda checkpoint: checkpoint["identity"]["structure"].update(method="alternative"), "组别"),
+        (lambda checkpoint: checkpoint["identity"]["structure"].update(run_kind="final"), "探索阶段"),
+    ],
+    ids=["not-the-endpoint", "not-an-evaluation-checkpoint", "another-method", "not-an-exploration-run"],
+)
+def test_the_final_run_only_continues_the_endpoint_of_an_exploration_run_with_its_method(stopped, tmp_path, fake_host, change, reason):
+    source = latest(stopped)[0]
+    doctor(source, lambda checkpoint: (as_exploration_endpoint(checkpoint), change(checkpoint)))
+    out = tmp_path / "final"
+
+    done = run(fake_host, out, EXPLORATION_END + 1_000, "--fork-from", str(source), "--run-kind", "final", stream="final-stream")
+
+    assert done.returncode == 1 and "拒绝启动" in done.stderr and reason in done.stderr, done.stderr
+    assert list(out.iterdir()) == []
+
+
+def test_the_final_run_continues_an_exploration_endpoint_and_goes_on_as_formal_training(tmp_path, published):
+    explored = tmp_path / "explored"
+    assert published.train(explored, 1_500).returncode == 0
+    source, _ = latest(explored)
+    doctor(source, as_exploration_endpoint)
+    out = tmp_path / "final"
+
+    done = published.train(out, EXPLORATION_END + 1_000, "--fork-from", str(source), stream="final-stream", run_kind="final")
+
+    assert done.returncode == 0, done.stderr
+    result = record(out)
+    origin = {"stream": "formal-stream", "run_kind": "exploration", "sequence": 1, "kind": "evaluation", "simulation_steps": EXPLORATION_END}
+    assert (result["formal"], result["run_kind"], result["forked_from"]) == (True, "final", origin)
+    # 累计模拟步接着数，训练种子换新流名从 0 起。
+    assert (result["simulation_steps"], result["segment_steps"], result["settings"]["sampler"]["start_seed_count"]) == (EXPLORATION_END + 1_000, 1_000, 0)
+    # 有了自己的检查点之后，下一个训练段照正式训练接着训，不再带 --fork-from。
+    again = published.train(out, EXPLORATION_END + 2_000, stream="final-stream", run_kind="final")
+    assert again.returncode == 0, again.stderr
+    assert record(out, 2)["simulation_steps"] == EXPLORATION_END + 2_000 and record(out, 2)["forked_from"] == origin
 
 
 def test_a_trial_goes_on_with_changed_settings_and_records_what_changed(stopped, fake_host):
@@ -705,6 +758,20 @@ def test_a_fork_killed_after_making_its_first_segment_directory_starts_again_fro
     result = record(out, 2)
     assert result["started_from"]["fork"] and result["started_from"]["checkpoint"] == source.name
     assert (result["simulation_steps"], result["segment_steps"]) == (3_000, 1_500)
+
+
+def test_a_fork_interrupted_before_its_first_checkpoint_does_not_start_again_from_another_source(stopped, tmp_path, fake_host):
+    source = latest(stopped)[0]
+    out = tmp_path / "fork"
+    # 上一次从另一份检查点分出，没写下第一份检查点就被杀：这条运行记下的来历是那一份。
+    (out / "segment-0001").mkdir(parents=True)
+    other = {"checkpoint": "checkpoint-000007-evaluation.pt", "fork": True, "stream": "other-stream", "sequence": 7, "kind": "evaluation", "simulation_steps": 1_200}
+    (out / "segment-0001" / "segment.json").write_text(json.dumps({"stream": "fork-stream", "started_from": other}))
+
+    done = run(fake_host, out, 3_000, "--fork-from", str(source), stream="fork-stream")
+
+    assert done.returncode == 1 and "原来的那一份" in done.stderr
+    assert not (out / "segment-0002").exists() and not checkpoints(out)
 
 
 def test_a_finished_segment_is_archived_and_backed_up_and_leaves_only_what_resuming_needs(tmp_path, fake_host):

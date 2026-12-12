@@ -257,7 +257,9 @@ def annotate(out: Path, *, purpose: str | None = None, void: str | None = None, 
     if purpose is not None:
         annotations["purpose"] = purpose
     if void is not None:
-        annotations["void"] = {"reason": void, "at": _now()}
+        # 改原因时作废的时刻照第一次的：成绩报告拿它和最终那一遍开始的时刻比先后（ADR 0021）。
+        earlier = annotations.get("void") or {}
+        annotations["void"] = {"reason": void, "at": earlier.get("at") or _now()}
     if note is not None:
         annotations.setdefault("notes", []).append({"text": note, "at": _now()})
     write_json(out / ANNOTATIONS_FILE, annotations)

@@ -148,7 +148,7 @@ flowchart LR
 | `policy`、`idle_alert_minutes`、`idle_release_minutes` | `release`、20、60 | 队列空了怎么办（见"任务队列"）；`hold` 时卡空着隔几分钟通知一次、空几分钟放卡。单流配置只能是 `release` |
 | `name`（任务描述） | | 任务名，在这个控制端里唯一（排着的、在做的、做过的都算），要能当一层目录的名字 |
 | `stream`、`commit`、`train_arguments` | | 写在任务描述里（单流配置写在配置里）：流名（要能当一层目录的名字，不能有方括号：rsync 会把它当通配符）；完整的 40 位 commit；训练命令的参数，要有 `--target-steps`（`--host`、`--out`、`--stream`、`--fork-from` 由控制端给；新投的任务里 `--lockstep-pass`、`--permutation-pass`、`--qualification-records`、`--qualification-checkpoint` 也由控制端给） |
-| `fork_from` | 不分出 | 写在任务描述里（单流配置写在配置里），相对它所在的目录：分出的试跑的来源，服务器上的一份检查点文件（可以是指向它的链接）。还没有自己的检查点时，控制端抢卡之前查它在不在，把它传到运行时上、带 `--fork-from` 起训练；有了自己的检查点就不再用它 |
+| `fork_from` | 不分出 | 写在任务描述里（单流配置写在配置里），相对它所在的目录：分出的试跑的来源，或者最终那一遍接的那一份（探索阶段挑出的那一遍终点的评测检查点，见 [`experiment-design.md`](experiment-design.md) 的"主指标和判定"），服务器上的一份检查点文件（可以是指向它的链接）。还没有自己的检查点时，控制端抢卡之前查它在不在，把它传到运行时上、带 `--fork-from` 起训练；有了自己的检查点就不再用它 |
 | `lockstep_pass`、`permutation_pass`、`qualification_checkpoint` | 不给 | 写在任务描述里（单流配置写在配置里），相对它所在的目录：正式训练的对拍重比通过记录、置换测试通过记录、资格检查点，服务器上的文件（可以是指向它的链接），内容要像（见上面"起训练命令之前……传上去"）。每次起训练之前传到运行时的 `/content/inputs/<任务名>/` 下，带 `--lockstep-pass`、`--permutation-pass`、`--qualification-checkpoint` 指向它们 |
 | `qualification_records` | 不给 | 同上：评测资格的记录目录，连同它下面各轮的子目录整个传上去（里面的链接换成它指向的那一份），带 `--qualification-records` 指向它；目录里只能有各轮子目录下以钥匙命名的通过记录 |
 | `home`、`drive`、`identity`、`push_url_file` | | 控制端的目录；rclone 的目标，每条流放在它下面的 `runs/<流名>/`，要写配好的 remote（`<remote>:<路径>`），不收带参数的连接串（它会写进运行时上的凭证）；给 `colab ssh` 的私钥；放通知地址的文件，不给就不推 |

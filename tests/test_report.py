@@ -72,11 +72,16 @@ def write_point(out: Path, name: str, kind: str, steps: int, readings: dict, *, 
                 written += 1
 
 
+# 最终那一遍默认接的是探索阶段一遍终点的评测检查点（ADR 0021）；清单里没有探索阶段的遍时报告不核对挑的是哪一遍。
+SOURCE = {"stream": "exploration-source", "run_kind": "exploration", "sequence": 1, "kind": "evaluation", "simulation_steps": EXPLORATION_END}
+
+
 def write_run(base: Path, stream: str, kind: str, method: str, points: dict[int, dict], *, void: str | None = None, options: dict | None = None,
-              host_commit: str = "c0ffee") -> str:
+              host_commit: str = "c0ffee", forked_from: dict | None | str = "default") -> str:
     """一遍训练的输出目录：说明、各评测点的组结果（options[累计模拟步] 是给 write_point 的另几项），和训练段的记录：
     同训练程序一样，每个训练段走到下一个评测点就收场。网络决策数照采样端的口径：没攒满的那一批里的行已经算在
-    network_decisions 里，停下时又算进 discarded_decisions。返回相对 base 的目录名。"""
+    network_decisions 里，停下时又算进 discarded_decisions。forked_from 是说明里的那一项，最终那一遍默认是 SOURCE、
+    别的是 None。返回相对 base 的目录名。"""
     out = base / stream
     out.mkdir()
     entries = []
@@ -97,6 +102,7 @@ def write_run(base: Path, stream: str, kind: str, method: str, points: dict[int,
     description = {
         "format": 1, "stream": stream, "formal": True, "run_kind": kind, "method": method,
         "void": None if void is None else {"reason": void, "at": "2027-01-01T00:00:00+00:00"},
+        "forked_from": (SOURCE if kind == "final" else None) if forked_from == "default" else forked_from,
         "latest_checkpoint": entries[-1] | {}, "evaluation_checkpoints": entries,
     }
     (out / "run.json").write_text(json.dumps(description), encoding="utf-8")
@@ -329,6 +335,112 @@ def test_a_candidate_run_is_refused_when_the_trial_did_not_run_the_candidate_gro
     assert "不跑候选做法组" in capsys.readouterr().err
 
 
+def source_of(stream: str) -> dict:
+    return SOURCE | {"stream": stream}
+
+
+@pytest.mark.parametrize(
+    ("candidate", "chosen"),
+    [((300, 360, 360), "candidate-2"), ((150, 360, 190), "control-3")],
+    ids=["effective-takes-the-candidate-group", "no-difference-takes-the-control-group"],
+)
+def test_the_final_run_continues_the_best_run_of_the_group_carried_into_it(tmp_path, candidate, chosen):
+    runs = []
+    for index, (ours, theirs) in enumerate(zip((200, 210, 220), candidate), start=1):
+        runs.append(exploration_run(tmp_path, f"control-{index}", "control", ours))
+        # 候选做法组的第 2、3 遍胜率并列时比平均到达层数：第 2 遍的没通关的局走得更远。
+        runs.append(exploration_run(tmp_path, f"candidate-{index}", "alternative", theirs, floor=12 if index == 2 else 10))
+    method = "alternative" if chosen.startswith("candidate") else "control"
+    runs.append(write_run(tmp_path, "final-1", "final", method, {FIVE: sealed(1200)}, forked_from=source_of(chosen)))
+
+    code, result, text = generate(tmp_path, runs, report.TRIAL_ALTERNATIVE)
+
+    assert code == 0
+    (note,) = [note for note in result["notes"] if note["item"] == 12]
+    assert f"接自{'候选做法组' if method == 'alternative' else '对照组'}第 {chosen[-1]} 遍（流名 {chosen}）" in note["reading"]
+    assert "checkpoint-000001-evaluation.pt" in note["reading"] and "挑的是最高的一遍" in note["reading"]
+    assert "最终那一遍不从零练" in text
+
+
+@pytest.mark.parametrize(
+    ("source", "message"),
+    [
+        (source_of("candidate-1"), "该接 'candidate-2'"),
+        (source_of("candidate-2") | {"simulation_steps": 400_000_000}, "要接探索阶段一遍终点的评测检查点"),
+        (None, "是从零起的"),
+    ],
+    ids=["not-the-best-run", "not-its-endpoint", "from-scratch"],
+)
+def test_a_final_run_that_does_not_continue_the_chosen_run_is_refused(tmp_path, capsys, source, message):
+    runs = []
+    for index in range(1, 4):
+        runs.append(exploration_run(tmp_path, f"control-{index}", "control", 200))
+        runs.append(exploration_run(tmp_path, f"candidate-{index}", "alternative", 250 + 50 * (index == 2)))
+    runs.append(write_run(tmp_path, "final-1", "final", "alternative", {FIVE: sealed(1200)}, forked_from=source))
+
+    code, result, _ = generate(tmp_path, runs, report.TRIAL_ALTERNATIVE)
+
+    assert (code, result) == (1, None)
+    assert message in capsys.readouterr().err
+
+
+def test_after_a_voided_final_run_the_rerun_may_start_from_scratch(tmp_path):
+    runs = []
+    for index in range(1, 4):
+        runs.append(exploration_run(tmp_path, f"control-{index}", "control", 200 + index))
+    runs.append(write_run(tmp_path, "final-1", "final", "control", {FIVE: sealed(800)}, void="宿主的缺陷，探索阶段也走过", forked_from=source_of("control-3")))
+    runs.append(write_run(tmp_path, "final-2", "final", "control", {FIVE: sealed(1200)}, forked_from=None))
+
+    code, result, _ = generate(tmp_path, runs, report.TRIAL_ALTERNATIVE_UNTRIED)
+
+    assert code == 0
+    (note,) = [note for note in result["notes"] if note["item"] == 12]
+    assert "最终那一遍第 1 遍接自对照组第 3 遍（流名 control-3）" in note["reading"]
+    assert "最终那一遍第 2 遍从零起（作废之后从零重来）" in note["reading"]
+
+
+@pytest.mark.parametrize(
+    ("finals", "message"),
+    [
+        (((None, "default"), (None, None)), "没作废，不能另有"),
+        ((("缺陷", "default"), (None, "default"), (None, "default")), "最多重来 1 次"),
+        ((("缺陷", "default"), (None, source_of("control-1"))), "接同一份或者从零起"),
+    ],
+    ids=["rerun-without-voiding", "a-third-attempt", "rerun-from-another-checkpoint"],
+)
+def test_a_final_run_is_rerun_at_most_once_and_only_from_the_same_checkpoint_or_from_scratch(tmp_path, capsys, finals, message):
+    runs = [exploration_run(tmp_path, f"control-{index}", "control", 200 + index) for index in range(1, 4)]
+    for index, (void, source) in enumerate(finals, start=1):
+        forked = source_of("control-3") if source == "default" else source
+        runs.append(write_run(tmp_path, f"final-{index}", "final", "control", {FIVE: sealed(1200)}, void=void, forked_from=forked))
+
+    code, result, _ = generate(tmp_path, runs, report.TRIAL_ALTERNATIVE_UNTRIED)
+
+    assert (code, result) == (1, None)
+    assert message in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(("started_at", "expected"), [(1_790_000_000.0, 0), (1_800_000_000.0, 1)], ids=["voided-afterwards", "voided-before-the-final-run"])
+def test_a_final_run_whose_source_is_voided_is_reported_only_when_the_source_was_voided_after_it_started(tmp_path, capsys, started_at, expected):
+    # 作废标记写在 2027-01-01（write_run），第一遍最终那一遍开始的时刻在它之前或之后。
+    runs = [exploration_run(tmp_path, f"control-{index}", "control", 200 + index) for index in (1, 2)]
+    runs.append(exploration_run(tmp_path, "control-3", "control", 203, void="宿主的缺陷，探索阶段也走过"))
+    runs.append(exploration_run(tmp_path, "control-3-rerun", "control", 150))
+    first = write_run(tmp_path, "final-1", "final", "control", {FIVE: sealed(800)}, void="宿主的缺陷，探索阶段也走过", forked_from=source_of("control-3"))
+    segment = tmp_path / first / "segment-0001" / "segment.json"
+    segment.write_text(json.dumps(json.loads(segment.read_text()) | {"started_at": started_at}))
+    runs += [first, write_run(tmp_path, "final-2", "final", "control", {FIVE: sealed(1200)}, forked_from=None)]
+
+    code, result, _ = generate(tmp_path, runs, report.TRIAL_ALTERNATIVE_UNTRIED)
+
+    assert code == expected
+    if expected == 0:
+        (note,) = [note for note in result["notes"] if note["item"] == 12]
+        assert "对照组第 3 遍在那之后作废了" in note["reading"] and "最终那一遍第 2 遍从零起" in note["reading"]
+    else:
+        assert "开始之前就作废了" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize(
     ("development", "stop"),
     [((30, 40, 35), True), ((40, 40, 40), False), ((40, 45, 40), False)],
@@ -359,7 +471,7 @@ def test_every_note_carries_its_reading_and_source(tmp_path):
     code, result, text = generate(tmp_path, [run])
     assert code == 0
     notes = {note["item"]: note for note in result["notes"]}
-    assert list(notes) == list(range(1, 12))
+    assert list(notes) == list(range(1, 13))
     for note in notes.values():
         assert note["reading"] and note["source"] and note["text"]
     assert "spire-mentor 在 10 亿决策处 49.45%（2,000 局）" in notes[1]["reading"]
@@ -380,7 +492,9 @@ def test_every_note_carries_its_reading_and_source(tmp_path):
     assert notes[9]["reading"] == "作废 0 遍"
     assert notes[10]["reading"] == "放行这些评测的通过记录：0123abcd.json"
     assert notes[11]["reading"] == "进阶 0 的局占的模拟步：最终那一遍第 1 遍 4.0%"
-    assert "11. **训练局的进阶**" in text
+    # 清单里没有探索阶段的遍：照说明里的 forked_from 写，不核对挑的是哪一遍。
+    assert notes[12]["reading"].startswith("最终那一遍第 1 遍接自探索阶段（流名 exploration-source）4.3 亿模拟步的评测检查点 checkpoint-000001-evaluation.pt")
+    assert "11. **训练局的进阶**" in text and "12. **最终那一遍的起点**" in text
 
 
 @pytest.mark.parametrize(
