@@ -135,7 +135,7 @@ from neowmind.sampler import (
     ledger_name,
     method_settings,
 )
-from neowmind.start_conditions import Launch, StartRefused, check_start_conditions
+from neowmind.start_conditions import Launch, StartRefused, Unmet, check_start_conditions, committed
 from neowmind.step_account import LedgerError, read_ledger
 
 REPOSITORY = Path(__file__).resolve().parents[1]
@@ -1099,6 +1099,16 @@ def check_formal_evaluation(run_kind: str, identity: dict, key: dict) -> None:
         raise EvaluationRefused(f"正式训练的评测检查点只照它记下的定数清单评：{changed}")
 
 
+def check_formal_source(environment: dict, host: Path) -> None:
+    """正式训练的评测检查点（训练命令补评的和单独评测的都算）只在启动条件第 1 条满足时评：评测局的对局记录要公开给别人
+    重走，重走拿这次启动的 commit 构建宿主，所以宿主要在这个 commit 上、工作区没有改动时构建，这个 commit 也要在
+    origin/main 的历史里。在准入之前查。"""
+    try:
+        committed(REPOSITORY, environment, host)
+    except Unmet as unmet:
+        raise EvaluationRefused(f"正式训练的评测检查点只在启动条件第 1 条满足时评：{unmet.detail}") from None
+
+
 def evaluate_checkpoint(
     arguments: argparse.Namespace, signals: StopSignals, out: Path, index: dict, name: str, *, again: bool = False
 ) -> tuple[int, dict | None]:
@@ -1122,10 +1132,13 @@ def evaluate_checkpoint(
         return session.run(), session.status
     identity = read_checkpoint(checkpoint)["identity"]
     formal = is_formal(entry["run_kind"])
+    environment = read_environment(arguments.device != "cpu")
     if formal:
         check_round_kept(out, first=False)
-    key = current_key(arguments, read_environment(arguments.device != "cpu"), identity["structure"]["network_size"])
+    key = current_key(arguments, environment, identity["structure"]["network_size"])
     check_formal_evaluation(entry["run_kind"], identity, key)
+    if formal:
+        check_formal_source(environment, Path(arguments.host))
     path, record = admit(arguments.qualification_records, arguments.qualification_checkpoint, key)
     # 正式训练先查这次的通过记录和这一遍是不是同一轮资格：轮次不对是要找作者的事，不让"别的钥匙已有组"的提示盖住它。
     if formal:

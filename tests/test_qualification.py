@@ -22,6 +22,7 @@ from pathlib import Path
 import pytest
 import torch
 
+from published import Published, commit, publish as publish_checkout, rekey
 from qualified import GROUP, HOSTS, INTERVAL, PROCESS, REPO_ROOT, Qualified, build, fake_game
 from neowmind import qualify as qualify_module
 from neowmind import report
@@ -43,8 +44,8 @@ def command(module: str, qualified: Qualified, *extra: str) -> list[str]:
     return [sys.executable, "-m", f"neowmind.{module}", "--host", str(qualified.host), *PROCESS, *extra]
 
 
-def run(arguments: list[str], qualified: Qualified, game: Path | None = None, **behaviour: object) -> subprocess.CompletedProcess:
-    return subprocess.run(arguments, cwd=REPO_ROOT, env=qualified.environment(game, **behaviour), timeout=600, capture_output=True, text=True)
+def run(arguments: list[str], qualified: Qualified, game: Path | None = None, cwd: Path = REPO_ROOT, **behaviour: object) -> subprocess.CompletedProcess:
+    return subprocess.run(arguments, cwd=cwd, env=qualified.environment(game, **behaviour), timeout=600, capture_output=True, text=True)
 
 
 def train(qualified: Qualified, out: Path, target: int, *extra: str, records: Path | None = None, game: Path | None = None) -> subprocess.CompletedProcess:
@@ -593,10 +594,10 @@ def packs(state: dict, directory: str) -> dict[str, list[str]]:
     return {relative[len(prefix) :]: entry["tars"] for relative, entry in state["packed"].items() if relative.startswith(prefix)}
 
 
-def stop_when(arguments: list[str], environment: dict, ready, logs: Path) -> None:
+def stop_when(arguments: list[str], environment: dict, ready, logs: Path, cwd: Path = REPO_ROOT) -> None:
     """起一条命令，ready() 成立时发停下的命令，等它照常停下（退出码 0）。"""
     with open(logs, "w") as log:
-        process = subprocess.Popen(arguments, cwd=REPO_ROOT, env=environment, stdout=log, stderr=log)
+        process = subprocess.Popen(arguments, cwd=cwd, env=environment, stdout=log, stderr=log)
         try:
             deadline = time.monotonic() + 600
             while not ready():
@@ -814,28 +815,57 @@ def final_points(qualified: Qualified, out: Path) -> list[str]:
     return names
 
 
-def test_a_formal_evaluation_let_through_by_another_round_is_refused_for_the_round_before_the_key(qualified, copied, tmp_path, monkeypatch):
+def formal_evaluation(checkout: Published, checkpoint: Path, *extra: str, records: Path | None = None, qualification_checkpoint: Path | None = None) -> list[str]:
+    """评正式训练的评测检查点的命令：在已公开的检出里起，宿主是在它的 commit 上构建的（启动条件第 1 条）。"""
+    return [
+        sys.executable, "-m", "neowmind.evaluate", "--host", str(checkout.host), *PROCESS,
+        "--qualification-records", str(records or checkout.records),
+        "--qualification-checkpoint", str(qualification_checkpoint or checkout.checkpoint), "--checkpoint", str(checkpoint), *extra,
+    ]  # fmt: skip
+
+
+@pytest.mark.parametrize("change", ["host", "unpushed"])
+def test_a_formal_evaluation_checkpoint_is_evaluated_only_with_a_host_built_clean_on_a_pushed_commit(qualified, copied, tmp_path, change):
+    _, middle, _ = final_points(qualified, copied)
+    directory = results(copied, middle)
+    before = files(directory)
+    checkout = publish_checkout(qualified, tmp_path / "published")
+    if change == "host":
+        # 宿主是在另一个 commit 上构建的：别人照评测记下的 commit 构建出来的宿主不是评这些局的那一个。
+        (checkout.host.parent / "build-source.txt").write_text(f"commit {'0' * 40}\ndirty false\n", encoding="utf-8")
+        reported = "宿主是在 commit"
+    else:
+        # 启动用的 commit 没推送：它不在成绩 release 的 tag 的历史里。宿主照它构建。
+        (checkout.checkout / "note.txt").write_text("local\n")
+        head = commit(checkout.checkout, push=False)
+        (checkout.host.parent / "build-source.txt").write_text(f"commit {head}\ndirty false\n", encoding="utf-8")
+        reported = "不在本机记下的 origin/main"
+
+    done = run(formal_evaluation(checkout, copied / "checkpoints" / middle, "--again"), qualified, cwd=checkout.checkout)
+
+    assert done.returncode == 1 and "启动条件第 1 条" in done.stderr and reported in done.stderr, done.stderr
+    assert files(directory) == before and not history(copied, middle)
+
+
+def test_a_formal_evaluation_let_through_by_another_round_is_refused_for_the_round_before_the_key(qualified, copied, tmp_path):
     seven, _, _ = final_points(qualified, copied)
     checkpoint, directory = copied / "checkpoints" / seven, results(copied, seven)
     (directory / "groups" / "development-a00-g0124.json").unlink()
     before = files(directory)
-    # 另一轮资格：另一份正常生成的资格检查点。两轮各在新的运行时镜像下做一次资格生成，这把新钥匙两轮都有通过记录。
+    # 已公开的检出：它的钥匙（commit 是检出的）和已评的组的不同。另一轮资格：另一份正常生成的资格检查点，这把钥匙在
+    # 两轮都有通过记录。
+    checkout = publish_checkout(qualified, tmp_path / "published")
     (tmp_path / "another-round").mkdir()
     other = build(tmp_path / "another-round")
     assert digest(other.checkpoint) != digest(qualified.checkpoint)
-    monkeypatch.setenv(IMAGE_VARIABLE, "release-colab_another-image")
-    wrong, right = tmp_path / "wrong-round", tmp_path / "right-round"
-    shutil.copytree(other.records, wrong)
-    shutil.copytree(qualified.records, right)
-    assert other.qualify(wrong, tmp_path / "wrong-work").returncode == 0
-    assert qualified.qualify(right, tmp_path / "right-work").returncode == 0
+    wrong = rekey(other.records, tmp_path / "wrong-round", json.loads(published(checkout.records).read_bytes())["key"])
 
     # 另一轮的记录：先指出轮次不同（退出码 5），不是"别的钥匙已有组"，结果不动。
-    done = run(command("evaluate", qualified, *other.qualification(wrong), "--checkpoint", str(checkpoint)), qualified)
+    done = run(formal_evaluation(checkout, checkpoint, records=wrong, qualification_checkpoint=other.checkpoint), qualified, cwd=checkout.checkout)
     assert done.returncode == 5 and "资格检查点" in done.stderr and "不同" in done.stderr and "--again" not in done.stderr, done.stderr
     assert files(directory) == before and not history(copied, seven)
-    # 这一轮在新钥匙下的记录：普通补评才因别的钥匙已有组拒绝，提示 --again。
-    done = evaluate(qualified, checkpoint, records=right)
+    # 这一轮在这把钥匙下的记录：普通补评才因别的钥匙已有组拒绝，提示 --again。
+    done = run(formal_evaluation(checkout, checkpoint), qualified, cwd=checkout.checkout)
     assert done.returncode == 1 and "另一把钥匙下准入的" in done.stderr and "--again" in done.stderr, done.stderr
     assert files(directory) == before and not history(copied, seven)
 
@@ -843,26 +873,32 @@ def test_a_formal_evaluation_let_through_by_another_round_is_refused_for_the_rou
 def test_a_recheck_does_not_skip_a_point_whose_again_stopped_before_its_first_group(qualified, copied, tmp_path):
     seven, middle, eight = final_points(qualified, copied)
     directory = results(copied, middle)
+    checkout = publish_checkout(qualified, tmp_path / "published")
+
+    def evaluate_formal(name: str, *extra: str) -> subprocess.CompletedProcess:
+        return run(formal_evaluation(checkout, copied / "checkpoints" / name, *extra), qualified, cwd=checkout.checkout)
+
     # 7.5 亿重评：先评封存池，评了几组、开发池还没开始就照常停下。
     stop_when(
-        [*command("evaluate", qualified, *qualified.qualification(), "--checkpoint", str(copied / "checkpoints" / middle)), "--again"],
+        formal_evaluation(checkout, copied / "checkpoints" / middle, "--again"),
         qualified.environment(),
         lambda: bool(history(copied, middle)) and len(list((directory / "groups").glob("sealed-*.json"))) >= 2,
         tmp_path / "again.log",
+        cwd=checkout.checkout,
     )
     assert not list((directory / "groups").glob("development-*.json")) and not (directory / "first-group").exists()
     before = files(results(copied, eight))
 
     # 8 亿重评：最近的 7.5 亿存下的第一组还缺着，复评停下，不和 7 亿比；8 亿原来的结果不动。
-    done = evaluate(qualified, copied / "checkpoints" / eight, "--again")
+    done = evaluate_formal(eight, "--again")
 
     assert done.returncode == 5 and "存下的第一组分数读不出" in done.stderr and seven not in done.stderr, done.stderr
     assert files(results(copied, eight)) == before and not history(copied, eight)
 
     # 7.5 亿接着评完之后，8 亿和它比。
-    finished = evaluate(qualified, copied / "checkpoints" / middle)
+    finished = evaluate_formal(middle)
     assert finished.returncode == 0, finished.stderr
-    done = evaluate(qualified, copied / "checkpoints" / eight, "--again")
+    done = evaluate_formal(eight, "--again")
     assert done.returncode == 0 and f"复评和上一个评测检查点 {middle} 存下的第一组逐位相同" in done.stderr, done.stderr
 
 

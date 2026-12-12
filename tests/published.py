@@ -166,15 +166,22 @@ def bind(qualified: Qualified, directory: Path, checkout: Path) -> Published:
         json.dumps({"check": "permutation", "passed": True, "source_commit": head, "source_dirty": False, "main_assembly_sha256": main, "decision_points": 100, "runs": []})
     )
     # 资格生成的那条通过记录改成这个 commit 的钥匙：别的各项（逐局的结果、第一组的分数、重走核对）照旧。
-    source = next(qualified.records.glob("*/*.json"))
-    record = json.loads(source.read_bytes())
-    record["key"] = {**record["key"], "commit": head, "commit_dirty": False}
-    record["key_name"] = key_name(record["key"])
-    record["digest"] = record_digest(record)
-    records = place / "records"
-    (records / source.parent.name).mkdir(parents=True)
-    (records / source.parent.name / f"{record['key_name']}.json").write_text(json.dumps(record))
+    key = json.loads(next(qualified.records.glob("*/*.json")).read_bytes())["key"]
+    records = rekey(qualified.records, place / "records", {**key, "commit": head, "commit_dirty": False})
     return Published(checkout, head, host, qualified.game, qualified.checkpoint, records, lockstep, permutation, directory / "archive", directory / "backup")
+
+
+def rekey(records: Path, destination: Path, key: dict) -> Path:
+    """把 records 里那一条通过记录改成钥匙 key 的（别的各项照旧，重算摘要），放进 destination 下同一轮的子目录，返回
+    destination。"""
+    source = next(records.glob("*/*.json"))
+    record = json.loads(source.read_bytes())
+    record["key"] = key
+    record["key_name"] = key_name(key)
+    record["digest"] = record_digest(record)
+    (destination / source.parent.name).mkdir(parents=True)
+    (destination / source.parent.name / f"{record['key_name']}.json").write_text(json.dumps(record))
+    return destination
 
 
 def publish(qualified: Qualified, directory: Path) -> Published:
