@@ -1,0 +1,1907 @@
+{
+  "runs_voided": 0,
+  "runs_without_steps": 0,
+  "window_steps": 1000000,
+  "windows": {
+    "350": {
+      "0": {
+        "act_one_elites": 198,
+        "act_one_finished": 139,
+        "act_one_no_elite": 14,
+        "final_boss": 55,
+        "floors": 5726,
+        "runs": 158,
+        "second_act": 139,
+        "step_limit_runs": 0,
+        "third_act": 75,
+        "victories": 11
+      },
+      "10": {
+        "act_one_elites": 2254,
+        "act_one_finished": 1482,
+        "act_one_no_elite": 198,
+        "final_boss": 11,
+        "floors": 64562,
+        "runs": 3022,
+        "second_act": 1482,
+        "step_limit_runs": 0,
+        "third_act": 218,
+        "victories": 1
+      },
+      "all": {
+        "act_one_elites": 2452,
+        "act_one_finished": 1621,
+        "act_one_no_elite": 212,
+        "final_boss": 66,
+        "floors": 70288,
+        "runs": 3180,
+        "second_act": 1621,
+        "step_limit_runs": 0,
+        "third_act": 293,
+        "victories": 12
+      }
+    },
+    "351": {
+      "0": {
+        "act_one_elites": 239,
+        "act_one_finished": 166,
+        "act_one_no_elite": 18,
+        "final_boss": 61,
+        "floors": 6731,
+        "runs": 187,
+        "second_act": 166,
+        "step_limit_runs": 0,
+        "third_act": 88,
+        "victories": 3
+      },
+      "10": {
+        "act_one_elites": 2284,
+        "act_one_finished": 1531,
+        "act_one_no_elite": 208,
+        "final_boss": 7,
+        "floors": 65249,
+        "runs": 3007,
+        "second_act": 1531,
+        "step_limit_runs": 0,
+        "third_act": 200,
+        "victories": 1
+      },
+      "all": {
+        "act_one_elites": 2523,
+        "act_one_finished": 1697,
+        "act_one_no_elite": 226,
+        "final_boss": 68,
+        "floors": 71980,
+        "runs": 3194,
+        "second_act": 1697,
+        "step_limit_runs": 0,
+        "third_act": 288,
+        "victories": 4
+      }
+    },
+    "352": {
+      "0": {
+        "act_one_elites": 184,
+        "act_one_finished": 129,
+        "act_one_no_elite": 14,
+        "final_boss": 32,
+        "floors": 5081,
+        "runs": 149,
+        "second_act": 129,
+        "step_limit_runs": 0,
+        "third_act": 56,
+        "victories": 8
+      },
+      "10": {
+        "act_one_elites": 2518,
+        "act_one_finished": 1601,
+        "act_one_no_elite": 177,
+        "final_boss": 7,
+        "floors": 68005,
+        "runs": 3036,
+        "second_act": 1601,
+        "step_limit_runs": 0,
+        "third_act": 261,
+        "victories": 0
+      },
+      "all": {
+        "act_one_elites": 2702,
+        "act_one_finished": 1730,
+        "act_one_no_elite": 191,
+        "final_boss": 39,
+        "floors": 73086,
+        "runs": 3185,
+        "second_act": 1730,
+        "step_limit_runs": 0,
+        "third_act": 317,
+        "victories": 8
+      }
+    },
+    "353": {
+      "0": {
+        "act_one_elites": 215,
+        "act_one_finished": 154,
+        "act_one_no_elite": 15,
+        "final_boss": 52,
+        "floors": 6200,
+        "runs": 173,
+        "second_act": 154,
+        "step_limit_runs": 0,
+        "third_act": 75,
+        "victories": 14
+      },
+      "10": {
+        "act_one_elites": 2413,
+        "act_one_finished": 1528,
+        "act_one_no_elite": 155,
+        "final_boss": 5,
+        "floors": 66577,
+        "runs": 3077,
+        "second_act": 1528,
+        "step_limit_runs": 0,
+        "third_act": 235,
+        "victories": 1
+      },
+      "all": {
+        "act_one_elites": 2628,
+        "act_one_finished": 1682,
+        "act_one_no_elite": 170,
+        "final_boss": 57,
+        "floors": 72777,
+        "runs": 3250,
+        "second_act": 1682,
+        "step_limit_runs": 0,
+        "third_act": 310,
+        "victories": 15
+      }
+    },
+    "354": {
+      "0": {
+        "act_one_elites": 186,
+        "act_one_finished": 142,
+        "act_one_no_elite": 22,
+        "final_boss": 52,
+        "floors": 5700,
+        "runs": 158,
+        "second_act": 142,
+        "step_limit_runs": 0,
+        "third_act": 74,
+        "victories": 7
+      },
+      "10": {
+        "act_one_elites": 2365,
+        "act_one_finished": 1544,
+        "act_one_no_elite": 187,
+        "final_boss": 13,
+        "floors": 67986,
+        "runs": 3188,
+        "second_act": 1544,
+        "step_limit_runs": 0,
+        "third_act": 239,
+        "victories": 0
+      },
+      "all": {
+        "act_one_elites": 2551,
+        "act_one_finished": 1686,
+        "act_one_no_elite": 209,
+        "final_boss": 65,
+        "floors": 73686,
+        "runs": 3346,
+        "second_act": 1686,
+        "step_limit_runs": 0,
+        "third_act": 313,
+        "victories": 7
+      }
+    },
+    "355": {
+      "0": {
+        "act_one_elites": 208,
+        "act_one_finished": 140,
+        "act_one_no_elite": 15,
+        "final_boss": 53,
+        "floors": 5732,
+        "runs": 156,
+        "second_act": 140,
+        "step_limit_runs": 0,
+        "third_act": 79,
+        "victories": 12
+      },
+      "10": {
+        "act_one_elites": 2362,
+        "act_one_finished": 1576,
+        "act_one_no_elite": 189,
+        "final_boss": 10,
+        "floors": 67396,
+        "runs": 3089,
+        "second_act": 1576,
+        "step_limit_runs": 0,
+        "third_act": 248,
+        "victories": 0
+      },
+      "all": {
+        "act_one_elites": 2570,
+        "act_one_finished": 1716,
+        "act_one_no_elite": 204,
+        "final_boss": 63,
+        "floors": 73128,
+        "runs": 3245,
+        "second_act": 1716,
+        "step_limit_runs": 0,
+        "third_act": 327,
+        "victories": 12
+      }
+    },
+    "356": {
+      "0": {
+        "act_one_elites": 201,
+        "act_one_finished": 145,
+        "act_one_no_elite": 20,
+        "final_boss": 46,
+        "floors": 5791,
+        "runs": 167,
+        "second_act": 145,
+        "step_limit_runs": 0,
+        "third_act": 70,
+        "victories": 9
+      },
+      "10": {
+        "act_one_elites": 2509,
+        "act_one_finished": 1671,
+        "act_one_no_elite": 204,
+        "final_boss": 9,
+        "floors": 68953,
+        "runs": 3045,
+        "second_act": 1671,
+        "step_limit_runs": 0,
+        "third_act": 278,
+        "victories": 0
+      },
+      "all": {
+        "act_one_elites": 2710,
+        "act_one_finished": 1816,
+        "act_one_no_elite": 224,
+        "final_boss": 55,
+        "floors": 74744,
+        "runs": 3212,
+        "second_act": 1816,
+        "step_limit_runs": 0,
+        "third_act": 348,
+        "victories": 9
+      }
+    },
+    "357": {
+      "0": {
+        "act_one_elites": 186,
+        "act_one_finished": 146,
+        "act_one_no_elite": 25,
+        "final_boss": 48,
+        "floors": 5799,
+        "runs": 156,
+        "second_act": 146,
+        "step_limit_runs": 0,
+        "third_act": 74,
+        "victories": 7
+      },
+      "10": {
+        "act_one_elites": 2397,
+        "act_one_finished": 1649,
+        "act_one_no_elite": 211,
+        "final_boss": 9,
+        "floors": 67950,
+        "runs": 2863,
+        "second_act": 1649,
+        "step_limit_runs": 0,
+        "third_act": 300,
+        "victories": 0
+      },
+      "all": {
+        "act_one_elites": 2583,
+        "act_one_finished": 1795,
+        "act_one_no_elite": 236,
+        "final_boss": 57,
+        "floors": 73749,
+        "runs": 3019,
+        "second_act": 1795,
+        "step_limit_runs": 0,
+        "third_act": 374,
+        "victories": 7
+      }
+    },
+    "358": {
+      "0": {
+        "act_one_elites": 193,
+        "act_one_finished": 128,
+        "act_one_no_elite": 9,
+        "final_boss": 41,
+        "floors": 4989,
+        "runs": 143,
+        "second_act": 128,
+        "step_limit_runs": 0,
+        "third_act": 55,
+        "victories": 13
+      },
+      "10": {
+        "act_one_elites": 2488,
+        "act_one_finished": 1616,
+        "act_one_no_elite": 195,
+        "final_boss": 13,
+        "floors": 68273,
+        "runs": 2995,
+        "second_act": 1616,
+        "step_limit_runs": 0,
+        "third_act": 289,
+        "victories": 1
+      },
+      "all": {
+        "act_one_elites": 2681,
+        "act_one_finished": 1744,
+        "act_one_no_elite": 204,
+        "final_boss": 54,
+        "floors": 73262,
+        "runs": 3138,
+        "second_act": 1744,
+        "step_limit_runs": 0,
+        "third_act": 344,
+        "victories": 14
+      }
+    },
+    "359": {
+      "0": {
+        "act_one_elites": 196,
+        "act_one_finished": 135,
+        "act_one_no_elite": 18,
+        "final_boss": 54,
+        "floors": 5641,
+        "runs": 160,
+        "second_act": 135,
+        "step_limit_runs": 0,
+        "third_act": 72,
+        "victories": 18
+      },
+      "10": {
+        "act_one_elites": 2617,
+        "act_one_finished": 1579,
+        "act_one_no_elite": 150,
+        "final_boss": 15,
+        "floors": 68041,
+        "runs": 3052,
+        "second_act": 1579,
+        "step_limit_runs": 0,
+        "third_act": 271,
+        "victories": 0
+      },
+      "all": {
+        "act_one_elites": 2813,
+        "act_one_finished": 1714,
+        "act_one_no_elite": 168,
+        "final_boss": 69,
+        "floors": 73682,
+        "runs": 3212,
+        "second_act": 1714,
+        "step_limit_runs": 0,
+        "third_act": 343,
+        "victories": 18
+      }
+    },
+    "360": {
+      "0": {
+        "act_one_elites": 240,
+        "act_one_finished": 153,
+        "act_one_no_elite": 16,
+        "final_boss": 59,
+        "floors": 6222,
+        "runs": 165,
+        "second_act": 153,
+        "step_limit_runs": 0,
+        "third_act": 88,
+        "victories": 20
+      },
+      "10": {
+        "act_one_elites": 2460,
+        "act_one_finished": 1574,
+        "act_one_no_elite": 185,
+        "final_boss": 6,
+        "floors": 67223,
+        "runs": 3105,
+        "second_act": 1574,
+        "step_limit_runs": 0,
+        "third_act": 242,
+        "victories": 0
+      },
+      "all": {
+        "act_one_elites": 2700,
+        "act_one_finished": 1727,
+        "act_one_no_elite": 201,
+        "final_boss": 65,
+        "floors": 73445,
+        "runs": 3270,
+        "second_act": 1727,
+        "step_limit_runs": 0,
+        "third_act": 330,
+        "victories": 20
+      }
+    },
+    "361": {
+      "0": {
+        "act_one_elites": 222,
+        "act_one_finished": 144,
+        "act_one_no_elite": 12,
+        "final_boss": 56,
+        "floors": 5826,
+        "runs": 155,
+        "second_act": 144,
+        "step_limit_runs": 0,
+        "third_act": 80,
+        "victories": 12
+      },
+      "10": {
+        "act_one_elites": 2541,
+        "act_one_finished": 1580,
+        "act_one_no_elite": 143,
+        "final_boss": 10,
+        "floors": 68224,
+        "runs": 3067,
+        "second_act": 1580,
+        "step_limit_runs": 0,
+        "third_act": 285,
+        "victories": 0
+      },
+      "all": {
+        "act_one_elites": 2763,
+        "act_one_finished": 1724,
+        "act_one_no_elite": 155,
+        "final_boss": 66,
+        "floors": 74050,
+        "runs": 3222,
+        "second_act": 1724,
+        "step_limit_runs": 0,
+        "third_act": 365,
+        "victories": 12
+      }
+    },
+    "362": {
+      "0": {
+        "act_one_elites": 214,
+        "act_one_finished": 142,
+        "act_one_no_elite": 17,
+        "final_boss": 61,
+        "floors": 5861,
+        "runs": 162,
+        "second_act": 142,
+        "step_limit_runs": 0,
+        "third_act": 78,
+        "victories": 18
+      },
+      "10": {
+        "act_one_elites": 2366,
+        "act_one_finished": 1583,
+        "act_one_no_elite": 202,
+        "final_boss": 8,
+        "floors": 68288,
+        "runs": 3029,
+        "second_act": 1583,
+        "step_limit_runs": 0,
+        "third_act": 288,
+        "victories": 0
+      },
+      "all": {
+        "act_one_elites": 2580,
+        "act_one_finished": 1725,
+        "act_one_no_elite": 219,
+        "final_boss": 69,
+        "floors": 74149,
+        "runs": 3191,
+        "second_act": 1725,
+        "step_limit_runs": 0,
+        "third_act": 366,
+        "victories": 18
+      }
+    },
+    "363": {
+      "0": {
+        "act_one_elites": 230,
+        "act_one_finished": 139,
+        "act_one_no_elite": 11,
+        "final_boss": 62,
+        "floors": 6026,
+        "runs": 157,
+        "second_act": 139,
+        "step_limit_runs": 0,
+        "third_act": 97,
+        "victories": 7
+      },
+      "10": {
+        "act_one_elites": 2459,
+        "act_one_finished": 1568,
+        "act_one_no_elite": 171,
+        "final_boss": 7,
+        "floors": 67750,
+        "runs": 3035,
+        "second_act": 1568,
+        "step_limit_runs": 0,
+        "third_act": 283,
+        "victories": 0
+      },
+      "all": {
+        "act_one_elites": 2689,
+        "act_one_finished": 1707,
+        "act_one_no_elite": 182,
+        "final_boss": 69,
+        "floors": 73776,
+        "runs": 3192,
+        "second_act": 1707,
+        "step_limit_runs": 0,
+        "third_act": 380,
+        "victories": 7
+      }
+    },
+    "364": {
+      "0": {
+        "act_one_elites": 202,
+        "act_one_finished": 141,
+        "act_one_no_elite": 18,
+        "final_boss": 46,
+        "floors": 6007,
+        "runs": 168,
+        "second_act": 141,
+        "step_limit_runs": 0,
+        "third_act": 85,
+        "victories": 8
+      },
+      "10": {
+        "act_one_elites": 2471,
+        "act_one_finished": 1630,
+        "act_one_no_elite": 206,
+        "final_boss": 7,
+        "floors": 67958,
+        "runs": 3017,
+        "second_act": 1630,
+        "step_limit_runs": 0,
+        "third_act": 264,
+        "victories": 1
+      },
+      "all": {
+        "act_one_elites": 2673,
+        "act_one_finished": 1771,
+        "act_one_no_elite": 224,
+        "final_boss": 53,
+        "floors": 73965,
+        "runs": 3185,
+        "second_act": 1771,
+        "step_limit_runs": 0,
+        "third_act": 349,
+        "victories": 9
+      }
+    },
+    "365": {
+      "0": {
+        "act_one_elites": 222,
+        "act_one_finished": 149,
+        "act_one_no_elite": 16,
+        "final_boss": 61,
+        "floors": 6440,
+        "runs": 182,
+        "second_act": 149,
+        "step_limit_runs": 0,
+        "third_act": 96,
+        "victories": 15
+      },
+      "10": {
+        "act_one_elites": 2438,
+        "act_one_finished": 1596,
+        "act_one_no_elite": 187,
+        "final_boss": 1,
+        "floors": 67314,
+        "runs": 2998,
+        "second_act": 1596,
+        "step_limit_runs": 0,
+        "third_act": 274,
+        "victories": 0
+      },
+      "all": {
+        "act_one_elites": 2660,
+        "act_one_finished": 1745,
+        "act_one_no_elite": 203,
+        "final_boss": 62,
+        "floors": 73754,
+        "runs": 3180,
+        "second_act": 1745,
+        "step_limit_runs": 0,
+        "third_act": 370,
+        "victories": 15
+      }
+    },
+    "366": {
+      "0": {
+        "act_one_elites": 214,
+        "act_one_finished": 137,
+        "act_one_no_elite": 9,
+        "final_boss": 54,
+        "floors": 5948,
+        "runs": 162,
+        "second_act": 137,
+        "step_limit_runs": 0,
+        "third_act": 88,
+        "victories": 3
+      },
+      "10": {
+        "act_one_elites": 2605,
+        "act_one_finished": 1657,
+        "act_one_no_elite": 187,
+        "final_boss": 3,
+        "floors": 68556,
+        "runs": 2876,
+        "second_act": 1657,
+        "step_limit_runs": 0,
+        "third_act": 353,
+        "victories": 0
+      },
+      "all": {
+        "act_one_elites": 2819,
+        "act_one_finished": 1794,
+        "act_one_no_elite": 196,
+        "final_boss": 57,
+        "floors": 74504,
+        "runs": 3038,
+        "second_act": 1794,
+        "step_limit_runs": 0,
+        "third_act": 441,
+        "victories": 3
+      }
+    },
+    "367": {
+      "0": {
+        "act_one_elites": 170,
+        "act_one_finished": 117,
+        "act_one_no_elite": 10,
+        "final_boss": 46,
+        "floors": 4894,
+        "runs": 136,
+        "second_act": 117,
+        "step_limit_runs": 0,
+        "third_act": 70,
+        "victories": 10
+      },
+      "10": {
+        "act_one_elites": 2550,
+        "act_one_finished": 1656,
+        "act_one_no_elite": 191,
+        "final_boss": 7,
+        "floors": 69243,
+        "runs": 2997,
+        "second_act": 1656,
+        "step_limit_runs": 0,
+        "third_act": 329,
+        "victories": 0
+      },
+      "all": {
+        "act_one_elites": 2720,
+        "act_one_finished": 1773,
+        "act_one_no_elite": 201,
+        "final_boss": 53,
+        "floors": 74137,
+        "runs": 3133,
+        "second_act": 1773,
+        "step_limit_runs": 0,
+        "third_act": 399,
+        "victories": 10
+      }
+    },
+    "368": {
+      "0": {
+        "act_one_elites": 176,
+        "act_one_finished": 125,
+        "act_one_no_elite": 20,
+        "final_boss": 45,
+        "floors": 5227,
+        "runs": 145,
+        "second_act": 125,
+        "step_limit_runs": 0,
+        "third_act": 75,
+        "victories": 8
+      },
+      "10": {
+        "act_one_elites": 2540,
+        "act_one_finished": 1647,
+        "act_one_no_elite": 179,
+        "final_boss": 7,
+        "floors": 68789,
+        "runs": 3007,
+        "second_act": 1647,
+        "step_limit_runs": 0,
+        "third_act": 291,
+        "victories": 0
+      },
+      "all": {
+        "act_one_elites": 2716,
+        "act_one_finished": 1772,
+        "act_one_no_elite": 199,
+        "final_boss": 52,
+        "floors": 74016,
+        "runs": 3152,
+        "second_act": 1772,
+        "step_limit_runs": 0,
+        "third_act": 366,
+        "victories": 8
+      }
+    },
+    "369": {
+      "0": {
+        "act_one_elites": 191,
+        "act_one_finished": 141,
+        "act_one_no_elite": 20,
+        "final_boss": 48,
+        "floors": 6021,
+        "runs": 166,
+        "second_act": 141,
+        "step_limit_runs": 0,
+        "third_act": 89,
+        "victories": 7
+      },
+      "10": {
+        "act_one_elites": 2388,
+        "act_one_finished": 1633,
+        "act_one_no_elite": 237,
+        "final_boss": 4,
+        "floors": 67552,
+        "runs": 3034,
+        "second_act": 1633,
+        "step_limit_runs": 0,
+        "third_act": 268,
+        "victories": 0
+      },
+      "all": {
+        "act_one_elites": 2579,
+        "act_one_finished": 1774,
+        "act_one_no_elite": 257,
+        "final_boss": 52,
+        "floors": 73573,
+        "runs": 3200,
+        "second_act": 1774,
+        "step_limit_runs": 0,
+        "third_act": 357,
+        "victories": 7
+      }
+    },
+    "370": {
+      "0": {
+        "act_one_elites": 200,
+        "act_one_finished": 147,
+        "act_one_no_elite": 16,
+        "final_boss": 57,
+        "floors": 6219,
+        "runs": 167,
+        "second_act": 147,
+        "step_limit_runs": 0,
+        "third_act": 93,
+        "victories": 10
+      },
+      "10": {
+        "act_one_elites": 2456,
+        "act_one_finished": 1599,
+        "act_one_no_elite": 183,
+        "final_boss": 1,
+        "floors": 66538,
+        "runs": 2899,
+        "second_act": 1599,
+        "step_limit_runs": 0,
+        "third_act": 305,
+        "victories": 0
+      },
+      "all": {
+        "act_one_elites": 2656,
+        "act_one_finished": 1746,
+        "act_one_no_elite": 199,
+        "final_boss": 58,
+        "floors": 72757,
+        "runs": 3066,
+        "second_act": 1746,
+        "step_limit_runs": 0,
+        "third_act": 398,
+        "victories": 10
+      }
+    },
+    "371": {
+      "0": {
+        "act_one_elites": 187,
+        "act_one_finished": 136,
+        "act_one_no_elite": 20,
+        "final_boss": 49,
+        "floors": 5791,
+        "runs": 156,
+        "second_act": 136,
+        "step_limit_runs": 0,
+        "third_act": 86,
+        "victories": 2
+      },
+      "10": {
+        "act_one_elites": 2671,
+        "act_one_finished": 1633,
+        "act_one_no_elite": 140,
+        "final_boss": 3,
+        "floors": 66679,
+        "runs": 2818,
+        "second_act": 1633,
+        "step_limit_runs": 0,
+        "third_act": 304,
+        "victories": 0
+      },
+      "all": {
+        "act_one_elites": 2858,
+        "act_one_finished": 1769,
+        "act_one_no_elite": 160,
+        "final_boss": 52,
+        "floors": 72470,
+        "runs": 2974,
+        "second_act": 1769,
+        "step_limit_runs": 0,
+        "third_act": 390,
+        "victories": 2
+      }
+    },
+    "372": {
+      "0": {
+        "act_one_elites": 205,
+        "act_one_finished": 132,
+        "act_one_no_elite": 9,
+        "final_boss": 53,
+        "floors": 5699,
+        "runs": 154,
+        "second_act": 132,
+        "step_limit_runs": 0,
+        "third_act": 88,
+        "victories": 8
+      },
+      "10": {
+        "act_one_elites": 2675,
+        "act_one_finished": 1575,
+        "act_one_no_elite": 125,
+        "final_boss": 9,
+        "floors": 66201,
+        "runs": 2745,
+        "second_act": 1575,
+        "step_limit_runs": 0,
+        "third_act": 363,
+        "victories": 0
+      },
+      "all": {
+        "act_one_elites": 2880,
+        "act_one_finished": 1707,
+        "act_one_no_elite": 134,
+        "final_boss": 62,
+        "floors": 71900,
+        "runs": 2899,
+        "second_act": 1707,
+        "step_limit_runs": 0,
+        "third_act": 451,
+        "victories": 8
+      }
+    },
+    "373": {
+      "0": {
+        "act_one_elites": 203,
+        "act_one_finished": 131,
+        "act_one_no_elite": 9,
+        "final_boss": 61,
+        "floors": 5530,
+        "runs": 143,
+        "second_act": 131,
+        "step_limit_runs": 0,
+        "third_act": 86,
+        "victories": 10
+      },
+      "10": {
+        "act_one_elites": 2527,
+        "act_one_finished": 1581,
+        "act_one_no_elite": 174,
+        "final_boss": 8,
+        "floors": 66185,
+        "runs": 2763,
+        "second_act": 1581,
+        "step_limit_runs": 0,
+        "third_act": 347,
+        "victories": 0
+      },
+      "all": {
+        "act_one_elites": 2730,
+        "act_one_finished": 1712,
+        "act_one_no_elite": 183,
+        "final_boss": 69,
+        "floors": 71715,
+        "runs": 2906,
+        "second_act": 1712,
+        "step_limit_runs": 0,
+        "third_act": 433,
+        "victories": 10
+      }
+    },
+    "374": {
+      "0": {
+        "act_one_elites": 192,
+        "act_one_finished": 130,
+        "act_one_no_elite": 12,
+        "final_boss": 62,
+        "floors": 5601,
+        "runs": 142,
+        "second_act": 130,
+        "step_limit_runs": 0,
+        "third_act": 95,
+        "victories": 11
+      },
+      "10": {
+        "act_one_elites": 2711,
+        "act_one_finished": 1583,
+        "act_one_no_elite": 131,
+        "final_boss": 5,
+        "floors": 65950,
+        "runs": 2742,
+        "second_act": 1583,
+        "step_limit_runs": 0,
+        "third_act": 369,
+        "victories": 0
+      },
+      "all": {
+        "act_one_elites": 2903,
+        "act_one_finished": 1713,
+        "act_one_no_elite": 143,
+        "final_boss": 67,
+        "floors": 71551,
+        "runs": 2884,
+        "second_act": 1713,
+        "step_limit_runs": 0,
+        "third_act": 464,
+        "victories": 11
+      }
+    },
+    "375": {
+      "0": {
+        "act_one_elites": 193,
+        "act_one_finished": 129,
+        "act_one_no_elite": 14,
+        "final_boss": 59,
+        "floors": 5477,
+        "runs": 143,
+        "second_act": 129,
+        "step_limit_runs": 0,
+        "third_act": 84,
+        "victories": 20
+      },
+      "10": {
+        "act_one_elites": 2839,
+        "act_one_finished": 1621,
+        "act_one_no_elite": 108,
+        "final_boss": 19,
+        "floors": 66312,
+        "runs": 2691,
+        "second_act": 1621,
+        "step_limit_runs": 0,
+        "third_act": 385,
+        "victories": 0
+      },
+      "all": {
+        "act_one_elites": 3032,
+        "act_one_finished": 1750,
+        "act_one_no_elite": 122,
+        "final_boss": 78,
+        "floors": 71789,
+        "runs": 2834,
+        "second_act": 1750,
+        "step_limit_runs": 0,
+        "third_act": 469,
+        "victories": 20
+      }
+    },
+    "376": {
+      "0": {
+        "act_one_elites": 196,
+        "act_one_finished": 135,
+        "act_one_no_elite": 22,
+        "final_boss": 51,
+        "floors": 5643,
+        "runs": 147,
+        "second_act": 135,
+        "step_limit_runs": 0,
+        "third_act": 86,
+        "victories": 6
+      },
+      "10": {
+        "act_one_elites": 2665,
+        "act_one_finished": 1532,
+        "act_one_no_elite": 118,
+        "final_boss": 17,
+        "floors": 65841,
+        "runs": 2771,
+        "second_act": 1532,
+        "step_limit_runs": 0,
+        "third_act": 338,
+        "victories": 0
+      },
+      "all": {
+        "act_one_elites": 2861,
+        "act_one_finished": 1667,
+        "act_one_no_elite": 140,
+        "final_boss": 68,
+        "floors": 71484,
+        "runs": 2918,
+        "second_act": 1667,
+        "step_limit_runs": 0,
+        "third_act": 424,
+        "victories": 6
+      }
+    },
+    "377": {
+      "0": {
+        "act_one_elites": 204,
+        "act_one_finished": 133,
+        "act_one_no_elite": 14,
+        "final_boss": 52,
+        "floors": 5559,
+        "runs": 147,
+        "second_act": 133,
+        "step_limit_runs": 0,
+        "third_act": 81,
+        "victories": 13
+      },
+      "10": {
+        "act_one_elites": 2600,
+        "act_one_finished": 1522,
+        "act_one_no_elite": 125,
+        "final_boss": 8,
+        "floors": 65096,
+        "runs": 2791,
+        "second_act": 1522,
+        "step_limit_runs": 0,
+        "third_act": 298,
+        "victories": 0
+      },
+      "all": {
+        "act_one_elites": 2804,
+        "act_one_finished": 1655,
+        "act_one_no_elite": 139,
+        "final_boss": 60,
+        "floors": 70655,
+        "runs": 2938,
+        "second_act": 1655,
+        "step_limit_runs": 0,
+        "third_act": 379,
+        "victories": 13
+      }
+    },
+    "378": {
+      "0": {
+        "act_one_elites": 139,
+        "act_one_finished": 99,
+        "act_one_no_elite": 14,
+        "final_boss": 39,
+        "floors": 4134,
+        "runs": 114,
+        "second_act": 99,
+        "step_limit_runs": 0,
+        "third_act": 60,
+        "victories": 6
+      },
+      "10": {
+        "act_one_elites": 2524,
+        "act_one_finished": 1576,
+        "act_one_no_elite": 150,
+        "final_boss": 6,
+        "floors": 66625,
+        "runs": 2841,
+        "second_act": 1576,
+        "step_limit_runs": 0,
+        "third_act": 304,
+        "victories": 0
+      },
+      "all": {
+        "act_one_elites": 2663,
+        "act_one_finished": 1675,
+        "act_one_no_elite": 164,
+        "final_boss": 45,
+        "floors": 70759,
+        "runs": 2955,
+        "second_act": 1675,
+        "step_limit_runs": 0,
+        "third_act": 364,
+        "victories": 6
+      }
+    },
+    "379": {
+      "0": {
+        "act_one_elites": 183,
+        "act_one_finished": 126,
+        "act_one_no_elite": 13,
+        "final_boss": 48,
+        "floors": 5357,
+        "runs": 149,
+        "second_act": 126,
+        "step_limit_runs": 0,
+        "third_act": 72,
+        "victories": 10
+      },
+      "10": {
+        "act_one_elites": 2572,
+        "act_one_finished": 1583,
+        "act_one_no_elite": 154,
+        "final_boss": 8,
+        "floors": 66613,
+        "runs": 2820,
+        "second_act": 1583,
+        "step_limit_runs": 0,
+        "third_act": 318,
+        "victories": 0
+      },
+      "all": {
+        "act_one_elites": 2755,
+        "act_one_finished": 1709,
+        "act_one_no_elite": 167,
+        "final_boss": 56,
+        "floors": 71970,
+        "runs": 2969,
+        "second_act": 1709,
+        "step_limit_runs": 0,
+        "third_act": 390,
+        "victories": 10
+      }
+    },
+    "380": {
+      "0": {
+        "act_one_elites": 214,
+        "act_one_finished": 149,
+        "act_one_no_elite": 21,
+        "final_boss": 56,
+        "floors": 6085,
+        "runs": 167,
+        "second_act": 149,
+        "step_limit_runs": 0,
+        "third_act": 84,
+        "victories": 10
+      },
+      "10": {
+        "act_one_elites": 2315,
+        "act_one_finished": 1498,
+        "act_one_no_elite": 172,
+        "final_boss": 6,
+        "floors": 63988,
+        "runs": 2801,
+        "second_act": 1498,
+        "step_limit_runs": 0,
+        "third_act": 267,
+        "victories": 0
+      },
+      "all": {
+        "act_one_elites": 2529,
+        "act_one_finished": 1647,
+        "act_one_no_elite": 193,
+        "final_boss": 62,
+        "floors": 70073,
+        "runs": 2968,
+        "second_act": 1647,
+        "step_limit_runs": 0,
+        "third_act": 351,
+        "victories": 10
+      }
+    },
+    "381": {
+      "0": {
+        "act_one_elites": 218,
+        "act_one_finished": 141,
+        "act_one_no_elite": 13,
+        "final_boss": 53,
+        "floors": 5754,
+        "runs": 158,
+        "second_act": 141,
+        "step_limit_runs": 0,
+        "third_act": 77,
+        "victories": 8
+      },
+      "10": {
+        "act_one_elites": 2379,
+        "act_one_finished": 1498,
+        "act_one_no_elite": 158,
+        "final_boss": 10,
+        "floors": 64290,
+        "runs": 2845,
+        "second_act": 1498,
+        "step_limit_runs": 0,
+        "third_act": 258,
+        "victories": 0
+      },
+      "all": {
+        "act_one_elites": 2597,
+        "act_one_finished": 1639,
+        "act_one_no_elite": 171,
+        "final_boss": 63,
+        "floors": 70044,
+        "runs": 3003,
+        "second_act": 1639,
+        "step_limit_runs": 0,
+        "third_act": 335,
+        "victories": 8
+      }
+    },
+    "382": {
+      "0": {
+        "act_one_elites": 166,
+        "act_one_finished": 111,
+        "act_one_no_elite": 9,
+        "final_boss": 40,
+        "floors": 4559,
+        "runs": 119,
+        "second_act": 111,
+        "step_limit_runs": 0,
+        "third_act": 66,
+        "victories": 6
+      },
+      "10": {
+        "act_one_elites": 2493,
+        "act_one_finished": 1579,
+        "act_one_no_elite": 169,
+        "final_boss": 4,
+        "floors": 65888,
+        "runs": 2888,
+        "second_act": 1579,
+        "step_limit_runs": 0,
+        "third_act": 270,
+        "victories": 0
+      },
+      "all": {
+        "act_one_elites": 2659,
+        "act_one_finished": 1690,
+        "act_one_no_elite": 178,
+        "final_boss": 44,
+        "floors": 70447,
+        "runs": 3007,
+        "second_act": 1690,
+        "step_limit_runs": 0,
+        "third_act": 336,
+        "victories": 6
+      }
+    },
+    "383": {
+      "0": {
+        "act_one_elites": 244,
+        "act_one_finished": 150,
+        "act_one_no_elite": 14,
+        "final_boss": 56,
+        "floors": 6219,
+        "runs": 167,
+        "second_act": 150,
+        "step_limit_runs": 0,
+        "third_act": 92,
+        "victories": 8
+      },
+      "10": {
+        "act_one_elites": 2547,
+        "act_one_finished": 1492,
+        "act_one_no_elite": 125,
+        "final_boss": 2,
+        "floors": 64264,
+        "runs": 2847,
+        "second_act": 1492,
+        "step_limit_runs": 0,
+        "third_act": 279,
+        "victories": 0
+      },
+      "all": {
+        "act_one_elites": 2791,
+        "act_one_finished": 1642,
+        "act_one_no_elite": 139,
+        "final_boss": 58,
+        "floors": 70483,
+        "runs": 3014,
+        "second_act": 1642,
+        "step_limit_runs": 0,
+        "third_act": 371,
+        "victories": 8
+      }
+    },
+    "384": {
+      "0": {
+        "act_one_elites": 229,
+        "act_one_finished": 151,
+        "act_one_no_elite": 9,
+        "final_boss": 59,
+        "floors": 6220,
+        "runs": 165,
+        "second_act": 151,
+        "step_limit_runs": 0,
+        "third_act": 90,
+        "victories": 5
+      },
+      "10": {
+        "act_one_elites": 2570,
+        "act_one_finished": 1555,
+        "act_one_no_elite": 144,
+        "final_boss": 3,
+        "floors": 65069,
+        "runs": 2896,
+        "second_act": 1555,
+        "step_limit_runs": 0,
+        "third_act": 241,
+        "victories": 0
+      },
+      "all": {
+        "act_one_elites": 2799,
+        "act_one_finished": 1706,
+        "act_one_no_elite": 153,
+        "final_boss": 62,
+        "floors": 71289,
+        "runs": 3061,
+        "second_act": 1706,
+        "step_limit_runs": 0,
+        "third_act": 331,
+        "victories": 5
+      }
+    },
+    "385": {
+      "0": {
+        "act_one_elites": 180,
+        "act_one_finished": 127,
+        "act_one_no_elite": 12,
+        "final_boss": 39,
+        "floors": 5226,
+        "runs": 140,
+        "second_act": 127,
+        "step_limit_runs": 0,
+        "third_act": 78,
+        "victories": 12
+      },
+      "10": {
+        "act_one_elites": 2627,
+        "act_one_finished": 1615,
+        "act_one_no_elite": 140,
+        "final_boss": 3,
+        "floors": 66603,
+        "runs": 2886,
+        "second_act": 1615,
+        "step_limit_runs": 0,
+        "third_act": 296,
+        "victories": 0
+      },
+      "all": {
+        "act_one_elites": 2807,
+        "act_one_finished": 1742,
+        "act_one_no_elite": 152,
+        "final_boss": 42,
+        "floors": 71829,
+        "runs": 3026,
+        "second_act": 1742,
+        "step_limit_runs": 0,
+        "third_act": 374,
+        "victories": 12
+      }
+    },
+    "386": {
+      "0": {
+        "act_one_elites": 202,
+        "act_one_finished": 132,
+        "act_one_no_elite": 11,
+        "final_boss": 64,
+        "floors": 5802,
+        "runs": 150,
+        "second_act": 132,
+        "step_limit_runs": 0,
+        "third_act": 93,
+        "victories": 13
+      },
+      "10": {
+        "act_one_elites": 2439,
+        "act_one_finished": 1519,
+        "act_one_no_elite": 146,
+        "final_boss": 9,
+        "floors": 67187,
+        "runs": 3065,
+        "second_act": 1519,
+        "step_limit_runs": 0,
+        "third_act": 270,
+        "victories": 0
+      },
+      "all": {
+        "act_one_elites": 2641,
+        "act_one_finished": 1651,
+        "act_one_no_elite": 157,
+        "final_boss": 73,
+        "floors": 72989,
+        "runs": 3215,
+        "second_act": 1651,
+        "step_limit_runs": 0,
+        "third_act": 363,
+        "victories": 13
+      }
+    },
+    "387": {
+      "0": {
+        "act_one_elites": 192,
+        "act_one_finished": 131,
+        "act_one_no_elite": 10,
+        "final_boss": 61,
+        "floors": 5589,
+        "runs": 151,
+        "second_act": 131,
+        "step_limit_runs": 1,
+        "third_act": 80,
+        "victories": 13
+      },
+      "10": {
+        "act_one_elites": 2362,
+        "act_one_finished": 1530,
+        "act_one_no_elite": 170,
+        "final_boss": 9,
+        "floors": 66884,
+        "runs": 3068,
+        "second_act": 1530,
+        "step_limit_runs": 0,
+        "third_act": 258,
+        "victories": 0
+      },
+      "all": {
+        "act_one_elites": 2554,
+        "act_one_finished": 1661,
+        "act_one_no_elite": 180,
+        "final_boss": 70,
+        "floors": 72473,
+        "runs": 3219,
+        "second_act": 1661,
+        "step_limit_runs": 1,
+        "third_act": 338,
+        "victories": 13
+      }
+    },
+    "388": {
+      "0": {
+        "act_one_elites": 214,
+        "act_one_finished": 140,
+        "act_one_no_elite": 13,
+        "final_boss": 62,
+        "floors": 5921,
+        "runs": 157,
+        "second_act": 140,
+        "step_limit_runs": 0,
+        "third_act": 85,
+        "victories": 11
+      },
+      "10": {
+        "act_one_elites": 2513,
+        "act_one_finished": 1498,
+        "act_one_no_elite": 140,
+        "final_boss": 17,
+        "floors": 65952,
+        "runs": 2994,
+        "second_act": 1498,
+        "step_limit_runs": 0,
+        "third_act": 286,
+        "victories": 0
+      },
+      "all": {
+        "act_one_elites": 2727,
+        "act_one_finished": 1638,
+        "act_one_no_elite": 153,
+        "final_boss": 79,
+        "floors": 71873,
+        "runs": 3151,
+        "second_act": 1638,
+        "step_limit_runs": 0,
+        "third_act": 371,
+        "victories": 11
+      }
+    },
+    "389": {
+      "0": {
+        "act_one_elites": 199,
+        "act_one_finished": 133,
+        "act_one_no_elite": 9,
+        "final_boss": 64,
+        "floors": 5759,
+        "runs": 151,
+        "second_act": 133,
+        "step_limit_runs": 0,
+        "third_act": 93,
+        "victories": 12
+      },
+      "10": {
+        "act_one_elites": 2564,
+        "act_one_finished": 1589,
+        "act_one_no_elite": 152,
+        "final_boss": 11,
+        "floors": 65381,
+        "runs": 2802,
+        "second_act": 1589,
+        "step_limit_runs": 0,
+        "third_act": 296,
+        "victories": 0
+      },
+      "all": {
+        "act_one_elites": 2763,
+        "act_one_finished": 1722,
+        "act_one_no_elite": 161,
+        "final_boss": 75,
+        "floors": 71140,
+        "runs": 2953,
+        "second_act": 1722,
+        "step_limit_runs": 0,
+        "third_act": 389,
+        "victories": 12
+      }
+    },
+    "390": {
+      "0": {
+        "act_one_elites": 198,
+        "act_one_finished": 139,
+        "act_one_no_elite": 14,
+        "final_boss": 59,
+        "floors": 5702,
+        "runs": 150,
+        "second_act": 139,
+        "step_limit_runs": 0,
+        "third_act": 84,
+        "victories": 15
+      },
+      "10": {
+        "act_one_elites": 2509,
+        "act_one_finished": 1556,
+        "act_one_no_elite": 162,
+        "final_boss": 13,
+        "floors": 66404,
+        "runs": 3009,
+        "second_act": 1556,
+        "step_limit_runs": 0,
+        "third_act": 276,
+        "victories": 1
+      },
+      "all": {
+        "act_one_elites": 2707,
+        "act_one_finished": 1695,
+        "act_one_no_elite": 176,
+        "final_boss": 72,
+        "floors": 72106,
+        "runs": 3159,
+        "second_act": 1695,
+        "step_limit_runs": 0,
+        "third_act": 360,
+        "victories": 16
+      }
+    },
+    "391": {
+      "0": {
+        "act_one_elites": 205,
+        "act_one_finished": 140,
+        "act_one_no_elite": 17,
+        "final_boss": 68,
+        "floors": 6062,
+        "runs": 157,
+        "second_act": 140,
+        "step_limit_runs": 0,
+        "third_act": 97,
+        "victories": 16
+      },
+      "10": {
+        "act_one_elites": 2534,
+        "act_one_finished": 1556,
+        "act_one_no_elite": 148,
+        "final_boss": 10,
+        "floors": 66217,
+        "runs": 2886,
+        "second_act": 1556,
+        "step_limit_runs": 0,
+        "third_act": 298,
+        "victories": 0
+      },
+      "all": {
+        "act_one_elites": 2739,
+        "act_one_finished": 1696,
+        "act_one_no_elite": 165,
+        "final_boss": 78,
+        "floors": 72279,
+        "runs": 3043,
+        "second_act": 1696,
+        "step_limit_runs": 0,
+        "third_act": 395,
+        "victories": 16
+      }
+    },
+    "392": {
+      "0": {
+        "act_one_elites": 217,
+        "act_one_finished": 154,
+        "act_one_no_elite": 22,
+        "final_boss": 62,
+        "floors": 6363,
+        "runs": 164,
+        "second_act": 154,
+        "step_limit_runs": 0,
+        "third_act": 94,
+        "victories": 11
+      },
+      "10": {
+        "act_one_elites": 2547,
+        "act_one_finished": 1568,
+        "act_one_no_elite": 126,
+        "final_boss": 8,
+        "floors": 65742,
+        "runs": 2949,
+        "second_act": 1568,
+        "step_limit_runs": 0,
+        "third_act": 229,
+        "victories": 0
+      },
+      "all": {
+        "act_one_elites": 2764,
+        "act_one_finished": 1722,
+        "act_one_no_elite": 148,
+        "final_boss": 70,
+        "floors": 72105,
+        "runs": 3113,
+        "second_act": 1722,
+        "step_limit_runs": 0,
+        "third_act": 323,
+        "victories": 11
+      }
+    },
+    "393": {
+      "0": {
+        "act_one_elites": 213,
+        "act_one_finished": 138,
+        "act_one_no_elite": 8,
+        "final_boss": 53,
+        "floors": 5669,
+        "runs": 149,
+        "second_act": 138,
+        "step_limit_runs": 0,
+        "third_act": 80,
+        "victories": 7
+      },
+      "10": {
+        "act_one_elites": 2545,
+        "act_one_finished": 1595,
+        "act_one_no_elite": 154,
+        "final_boss": 6,
+        "floors": 66832,
+        "runs": 2954,
+        "second_act": 1595,
+        "step_limit_runs": 0,
+        "third_act": 266,
+        "victories": 0
+      },
+      "all": {
+        "act_one_elites": 2758,
+        "act_one_finished": 1733,
+        "act_one_no_elite": 162,
+        "final_boss": 59,
+        "floors": 72501,
+        "runs": 3103,
+        "second_act": 1733,
+        "step_limit_runs": 0,
+        "third_act": 346,
+        "victories": 7
+      }
+    },
+    "394": {
+      "0": {
+        "act_one_elites": 226,
+        "act_one_finished": 152,
+        "act_one_no_elite": 16,
+        "final_boss": 67,
+        "floors": 6430,
+        "runs": 168,
+        "second_act": 152,
+        "step_limit_runs": 0,
+        "third_act": 97,
+        "victories": 15
+      },
+      "10": {
+        "act_one_elites": 2533,
+        "act_one_finished": 1562,
+        "act_one_no_elite": 163,
+        "final_boss": 7,
+        "floors": 65946,
+        "runs": 2846,
+        "second_act": 1562,
+        "step_limit_runs": 0,
+        "third_act": 297,
+        "victories": 0
+      },
+      "all": {
+        "act_one_elites": 2759,
+        "act_one_finished": 1714,
+        "act_one_no_elite": 179,
+        "final_boss": 74,
+        "floors": 72376,
+        "runs": 3014,
+        "second_act": 1714,
+        "step_limit_runs": 0,
+        "third_act": 394,
+        "victories": 15
+      }
+    },
+    "395": {
+      "0": {
+        "act_one_elites": 201,
+        "act_one_finished": 141,
+        "act_one_no_elite": 14,
+        "final_boss": 51,
+        "floors": 5867,
+        "runs": 158,
+        "second_act": 141,
+        "step_limit_runs": 0,
+        "third_act": 80,
+        "victories": 10
+      },
+      "10": {
+        "act_one_elites": 2587,
+        "act_one_finished": 1581,
+        "act_one_no_elite": 134,
+        "final_boss": 14,
+        "floors": 67047,
+        "runs": 2902,
+        "second_act": 1581,
+        "step_limit_runs": 0,
+        "third_act": 298,
+        "victories": 0
+      },
+      "all": {
+        "act_one_elites": 2788,
+        "act_one_finished": 1722,
+        "act_one_no_elite": 148,
+        "final_boss": 65,
+        "floors": 72914,
+        "runs": 3060,
+        "second_act": 1722,
+        "step_limit_runs": 0,
+        "third_act": 378,
+        "victories": 10
+      }
+    },
+    "396": {
+      "0": {
+        "act_one_elites": 202,
+        "act_one_finished": 132,
+        "act_one_no_elite": 10,
+        "final_boss": 60,
+        "floors": 5700,
+        "runs": 149,
+        "second_act": 132,
+        "step_limit_runs": 0,
+        "third_act": 94,
+        "victories": 4
+      },
+      "10": {
+        "act_one_elites": 2718,
+        "act_one_finished": 1626,
+        "act_one_no_elite": 133,
+        "final_boss": 12,
+        "floors": 67849,
+        "runs": 2846,
+        "second_act": 1626,
+        "step_limit_runs": 0,
+        "third_act": 349,
+        "victories": 0
+      },
+      "all": {
+        "act_one_elites": 2920,
+        "act_one_finished": 1758,
+        "act_one_no_elite": 143,
+        "final_boss": 72,
+        "floors": 73549,
+        "runs": 2995,
+        "second_act": 1758,
+        "step_limit_runs": 0,
+        "third_act": 443,
+        "victories": 4
+      }
+    },
+    "397": {
+      "0": {
+        "act_one_elites": 189,
+        "act_one_finished": 137,
+        "act_one_no_elite": 19,
+        "final_boss": 61,
+        "floors": 5849,
+        "runs": 148,
+        "second_act": 137,
+        "step_limit_runs": 0,
+        "third_act": 97,
+        "victories": 12
+      },
+      "10": {
+        "act_one_elites": 2654,
+        "act_one_finished": 1557,
+        "act_one_no_elite": 122,
+        "final_boss": 9,
+        "floors": 66660,
+        "runs": 2798,
+        "second_act": 1557,
+        "step_limit_runs": 0,
+        "third_act": 367,
+        "victories": 0
+      },
+      "all": {
+        "act_one_elites": 2843,
+        "act_one_finished": 1694,
+        "act_one_no_elite": 141,
+        "final_boss": 70,
+        "floors": 72509,
+        "runs": 2946,
+        "second_act": 1694,
+        "step_limit_runs": 0,
+        "third_act": 464,
+        "victories": 12
+      }
+    },
+    "398": {
+      "0": {
+        "act_one_elites": 185,
+        "act_one_finished": 126,
+        "act_one_no_elite": 14,
+        "final_boss": 53,
+        "floors": 5227,
+        "runs": 140,
+        "second_act": 126,
+        "step_limit_runs": 0,
+        "third_act": 79,
+        "victories": 11
+      },
+      "10": {
+        "act_one_elites": 2682,
+        "act_one_finished": 1531,
+        "act_one_no_elite": 108,
+        "final_boss": 21,
+        "floors": 66588,
+        "runs": 2850,
+        "second_act": 1531,
+        "step_limit_runs": 0,
+        "third_act": 353,
+        "victories": 2
+      },
+      "all": {
+        "act_one_elites": 2867,
+        "act_one_finished": 1657,
+        "act_one_no_elite": 122,
+        "final_boss": 74,
+        "floors": 71815,
+        "runs": 2990,
+        "second_act": 1657,
+        "step_limit_runs": 0,
+        "third_act": 432,
+        "victories": 13
+      }
+    },
+    "399": {
+      "0": {
+        "act_one_elites": 207,
+        "act_one_finished": 141,
+        "act_one_no_elite": 13,
+        "final_boss": 61,
+        "floors": 5911,
+        "runs": 154,
+        "second_act": 141,
+        "step_limit_runs": 0,
+        "third_act": 94,
+        "victories": 7
+      },
+      "10": {
+        "act_one_elites": 2705,
+        "act_one_finished": 1542,
+        "act_one_no_elite": 121,
+        "final_boss": 11,
+        "floors": 67054,
+        "runs": 2930,
+        "second_act": 1542,
+        "step_limit_runs": 1,
+        "third_act": 340,
+        "victories": 1
+      },
+      "all": {
+        "act_one_elites": 2912,
+        "act_one_finished": 1683,
+        "act_one_no_elite": 134,
+        "final_boss": 72,
+        "floors": 72965,
+        "runs": 3084,
+        "second_act": 1683,
+        "step_limit_runs": 1,
+        "third_act": 434,
+        "victories": 8
+      }
+    }
+  }
+}

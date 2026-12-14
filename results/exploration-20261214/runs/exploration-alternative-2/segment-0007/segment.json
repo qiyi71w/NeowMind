@@ -1,0 +1,240 @@
+{
+  "attention_count_max": 87,
+  "batches_learned": 1252,
+  "candidate": {
+    "pairs_finished": 0,
+    "pairs_tied": 0,
+    "pairs_voided": 0,
+    "pairs_without_preference": 0,
+    "preference_scale": 0.3278275430202484,
+    "probe": null
+  },
+  "checkpoint_pause_share": 0.0008840773871011557,
+  "checkpoints_written": 12,
+  "combat_changes_without_facts": 0,
+  "commit": "9f550b1d4d3527092d8a3ae7cacf470200ba387b",
+  "commit_dirty": false,
+  "detail": null,
+  "discarded_decisions": 18750,
+  "ended_at": 1797179408.141836,
+  "evaluation_point": true,
+  "fallback_forwards": 0,
+  "forked_from": null,
+  "formal": true,
+  "forwards": 1603409,
+  "hardware": {
+    "cpu": "AMD EPYC 9B45",
+    "gpus": [
+      "NVIDIA RTX PRO 6000 Blackwell Server Edition"
+    ]
+  },
+  "host": {
+    "candidate_limit": 176,
+    "content_table_sha256": "a7fde57079db4632a3bd91e6ee88ab8b29916a9ecf32d708e4b28cffb7d22de1",
+    "entity_limit": 192,
+    "format_version": 7,
+    "game_version": "v0.111.1",
+    "language": "zhs",
+    "main_assembly_sha256": "3fb1fa1bf0249087b706a5d0f062a60579e2f5b08df4ee477ddd6f2607f654d5",
+    "profile_manifest_sha256": "070e8b5e0245666961fa3192f594da84b0d928400fddb817871183fe4ee4252c",
+    "profile_name": "full-unlock-v0.111.1-r1",
+    "profile_progress_sha256": "31359b4b9084ec0107bbef11c4c57f01451a6c4bab2244022842e84241fc7d44",
+    "steam_build_id": "26655341",
+    "vocabulary_sha256": "32c2cb3b590103823350b1bc6493a0d5776b0c039e668e69184be9b902463302"
+  },
+  "host_build": {
+    "commit": "9f550b1d4d3527092d8a3ae7cacf470200ba387b",
+    "digest": "d476e7b80911876051b60c6c2d33ec1f7bf6363347da4df93e76eba5b0b48ea9",
+    "directory": "host-builds/d476e7b809118760",
+    "dirty": false
+  },
+  "host_crashes": 0,
+  "host_exit_codes": {},
+  "host_launches": 80,
+  "host_wait_share": 0.00035779198878730463,
+  "hosts": 80,
+  "last_checkpoint": "checkpoint-000081-evaluation.pt",
+  "learner": {
+    "approximate_kl": 0.010096616840314347,
+    "clipped_before_first_step": 0.13078722481529553,
+    "clipped_step_share": 0.0005491214057507987,
+    "entropy_in_combat": 0.8299306214046174,
+    "entropy_out_of_combat": 0.7307242351218154,
+    "expanded_share": 0.07055444686938399,
+    "gradient_norm_max": 2.5266828536987305,
+    "gradient_norm_mean": 0.21720925430520274,
+    "learning_rate": 0.00018521658154673856,
+    "loss_scale": 256543.0798722045,
+    "preference_flip_share": 0.12066676648863303,
+    "preference_length": 37.200157965641736,
+    "preference_scale": 0.4598234042810937,
+    "skipped_steps": 15,
+    "value_losses": [
+      0.0037563951419534,
+      0.017700280753907543,
+      0.004743209724911837,
+      0.35437712730310217,
+      0.2640169882141173,
+      0.02260101065128899,
+      0.011459690069752974,
+      0.0055871694553316165
+    ]
+  },
+  "learner_busy_share": 0.8912218640755908,
+  "low_ascension_step_share": 0.08362782,
+  "machine": {
+    "max": {
+      "cpu_mhz": 4134.294020833334,
+      "gpu_power_w": 300.16,
+      "gpu_temperature_c": 53.0,
+      "gpu_utilization_percent": 99.0
+    },
+    "mean": {
+      "cpu_mhz": 3997.296300138052,
+      "gpu_power_w": 268.47024096385553,
+      "gpu_temperature_c": 49.67319277108434,
+      "gpu_utilization_percent": 81.38102409638554
+    },
+    "samples": 664
+  },
+  "network_decisions": 41044207,
+  "outstanding_quota": 0,
+  "qualification": "3e0653354d152c4ec272101b278c53e25c5a29bcd495544a1e245399b4bee6f1.json",
+  "requests_per_forward": 25.607678390229818,
+  "result": "target_reached",
+  "run_kind": "exploration",
+  "runs_by_end": {
+    "death": 163454,
+    "victory": 275
+  },
+  "runs_discarded_by_crash": 0,
+  "runs_finished": 163729,
+  "seconds": 6629.855031386003,
+  "segment": 7,
+  "segment_steps": 50000000,
+  "settings": {
+    "candidate": {
+      "pair_weight": null,
+      "pair_weight_rescale_at": null,
+      "pair_weight_target_ratio": null,
+      "perturbation": 1.0,
+      "probe": null,
+      "probe_perturbations": [],
+      "probe_seeds": null
+    },
+    "learner": {
+      "adam_betas": [
+        0.9,
+        0.999
+      ],
+      "adam_epsilon": 1e-08,
+      "average_decay": 0.9997,
+      "batch_decisions": 32768,
+      "clip_range": 0.2,
+      "decay_steps": 200000000,
+      "entropy_in_combat": 0.01,
+      "entropy_out_of_combat": 0.03,
+      "gradient_clip": 1.0,
+      "lambda_in_combat": 0.95,
+      "lambda_out_of_combat": 0.95,
+      "learning_rate": 0.0003,
+      "passes": 2,
+      "sparse_report_every": 100,
+      "steps_per_pass": 16,
+      "value_coefficient": 0.5,
+      "warmup_steps": 2000000,
+      "weight_decay": 0.01
+    },
+    "sampler": {
+      "character": "CHARACTER.IRONCLAD",
+      "checkpoint_interval": 600.0,
+      "checkpoint_write_pause": 0.0,
+      "common_length": 88,
+      "compiled": true,
+      "device": "cuda",
+      "evaluation_point": true,
+      "fp16": true,
+      "gather_wait": 0.0002,
+      "group_size": 20,
+      "host_timeout": 120.0,
+      "hosts": 80,
+      "learner_delay": 0.0,
+      "method": "alternative",
+      "milestone_interval": 3600.0,
+      "network_size": "256x6",
+      "quota_chunk": 16,
+      "run_kind": "exploration",
+      "segment": 7,
+      "start_seed_count": 1101327,
+      "start_steps": 300000000,
+      "start_training_seconds": 38909.745881875,
+      "step_limit": 10000,
+      "stream": "exploration-alternative-2",
+      "target_steps": 350000000
+    }
+  },
+  "settings_changed": {},
+  "simulation_steps": 350000000,
+  "skipped_training_seed_indexes": [],
+  "skipped_training_seeds": 0,
+  "slot_wait_share": 0.0,
+  "slot_waits": 0,
+  "software": {
+    "gpu_driver": "580.82.07",
+    "torch": "2.15.0+cu132",
+    "triton": "3.9.0"
+  },
+  "start_conditions": [
+    {
+      "condition": 1,
+      "detail": "commit 9f550b1d4d3527092d8a3ae7cacf470200ba387b，工作区没有改动，在本机记下的 origin/main（9f550b1d4d3527092d8a3ae7cacf470200ba387b）的历史里；宿主在这个 commit 上构建，构建时工作区没有改动"
+    },
+    {
+      "condition": 2,
+      "detail": "commit 9f550b1d4d3527092d8a3ae7cacf470200ba387b 里的 docs/evaluation-protocol.md、docs/training-design.md、docs/experiment-design.md、evaluation/seeds/development.txt、evaluation/seeds/exploration.txt、evaluation/seeds/sealed.txt、docs/fixing-list.json 都已推送到 main；定数清单各数都已定成数字"
+    },
+    {
+      "condition": 3,
+      "detail": "通过记录 lockstep-pass.json：commit 9f550b1d4d3527092d8a3ae7cacf470200ba387b，主程序集 3fb1fa1bf0249087b706a5d0f062a60579e2f5b08df4ee477ddd6f2607f654d5，5 份记录开局时都是固定档案，硬下限达到"
+    },
+    {
+      "condition": 4,
+      "detail": "通过记录 permutation-pass.json：commit 9f550b1d4d3527092d8a3ae7cacf470200ba387b，主程序集 3fb1fa1bf0249087b706a5d0f062a60579e2f5b08df4ee477ddd6f2607f654d5，31649 个决策点"
+    },
+    {
+      "condition": 5,
+      "detail": "通过记录 3e0653354d152c4ec272101b278c53e25c5a29bcd495544a1e245399b4bee6f1.json：资格检查点 SHA-256 ba7704aa9e8738d1543b13186fda525d8b126414c605bc1917d80e1e8ace8940，双跑检查 1000 局相同，重走核对 20 局相同"
+    },
+    {
+      "condition": 6,
+      "detail": "定数清单各数和组别 alternative 的取法各数与公开的一样；和检查点 checkpoint-000069-evaluation.pt 里记下的一样"
+    },
+    {
+      "condition": 7,
+      "detail": "按训练速率 7832.9 模拟步/秒、网络档位 256x6 估累计模拟步 300000000 到 430000000：这个会话还剩 10.8 小时，存档 17.9 GiB、训练目录 27.6 GiB，放得下"
+    },
+    {
+      "condition": 8,
+      "detail": "服务器在这个会话起训练命令之前认定 Drive 上的 neowmind-drive:NeowMind/runs/exploration-alternative-2 是这一遍的，往那里试写、删掉都成了；存档由服务器从存档目录拉走转存"
+    }
+  ],
+  "started_at": 1797172766.5355363,
+  "started_from": {
+    "checkpoint": "checkpoint-000069-evaluation.pt",
+    "fork": false,
+    "kind": "evaluation",
+    "sequence": 69,
+    "simulation_steps": 300000000,
+    "stream": "exploration-alternative-2",
+    "training_seconds": 38909.745881875,
+    "training_seed_count": 1101327
+  },
+  "step_limit_runs": 0,
+  "steps_per_second": 7541.643031906123,
+  "stop_reason": null,
+  "stop_seconds": 1.6250942839978961,
+  "stream": "exploration-alternative-2",
+  "target_steps": 350000000,
+  "training_seconds": 45539.600913261005,
+  "training_seed_count": 1265136
+}

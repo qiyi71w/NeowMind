@@ -1,0 +1,82 @@
+{
+  "complete": true,
+  "evaluation_steps": 2233340,
+  "group_size": 20,
+  "pools": {
+    "development": {
+      "ascension_0": {
+        "attention_count_max": 79,
+        "evaluation_steps": 277766,
+        "final_boss_share": 0.4,
+        "groups": 25,
+        "groups_done": 25,
+        "host_crashes": 0,
+        "mean_total_floor": 39.29,
+        "runs": 500,
+        "second_act_share": 0.934,
+        "seconds": 114.57527995109558,
+        "seeds": 500,
+        "step_limit_runs": 0,
+        "third_act_share": 0.6,
+        "victories": 46,
+        "win_rate": 0.092
+      },
+      "ascension_10": {
+        "attention_count_max": 79,
+        "evaluation_steps": 169003,
+        "final_boss_share": 0.0,
+        "groups": 25,
+        "groups_done": 25,
+        "host_crashes": 0,
+        "mean_total_floor": 25.096,
+        "runs": 500,
+        "second_act_share": 0.632,
+        "seconds": 90.76430010795593,
+        "seeds": 500,
+        "step_limit_runs": 0,
+        "third_act_share": 0.126,
+        "victories": 0,
+        "win_rate": 0.0
+      }
+    },
+    "exploration": {
+      "ascension_0": {
+        "attention_count_max": 85,
+        "evaluation_steps": 1111939,
+        "final_boss_share": 0.4445,
+        "groups": 100,
+        "groups_done": 100,
+        "host_crashes": 0,
+        "mean_total_floor": 39.432,
+        "runs": 2000,
+        "second_act_share": 0.927,
+        "seconds": 440.1703951358795,
+        "seeds": 2000,
+        "step_limit_runs": 0,
+        "third_act_share": 0.604,
+        "victories": 206,
+        "win_rate": 0.103
+      },
+      "ascension_10": {
+        "attention_count_max": 85,
+        "evaluation_steps": 674632,
+        "final_boss_share": 0.006,
+        "groups": 100,
+        "groups_done": 100,
+        "host_crashes": 0,
+        "mean_total_floor": 25.1315,
+        "runs": 2000,
+        "second_act_share": 0.6325,
+        "seconds": 329.5348279476166,
+        "seeds": 2000,
+        "step_limit_runs": 0,
+        "third_act_share": 0.124,
+        "victories": 0,
+        "win_rate": 0.0
+      }
+    }
+  },
+  "run_kind": "exploration",
+  "seconds": 938.5596699714661,
+  "simulation_steps": 430000000
+}

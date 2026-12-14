@@ -1,0 +1,46 @@
+{
+  "complete": true,
+  "evaluation_steps": 401234,
+  "group_size": 20,
+  "pools": {
+    "development": {
+      "ascension_0": {
+        "attention_count_max": 79,
+        "evaluation_steps": 254055,
+        "final_boss_share": 0.24,
+        "groups": 25,
+        "groups_done": 25,
+        "host_crashes": 0,
+        "mean_total_floor": 35.796,
+        "runs": 500,
+        "second_act_share": 0.932,
+        "seconds": 101.9644045829773,
+        "seeds": 500,
+        "step_limit_runs": 0,
+        "third_act_share": 0.388,
+        "victories": 12,
+        "win_rate": 0.024
+      },
+      "ascension_10": {
+        "attention_count_max": 79,
+        "evaluation_steps": 147179,
+        "final_boss_share": 0.002,
+        "groups": 25,
+        "groups_done": 25,
+        "host_crashes": 0,
+        "mean_total_floor": 21.768,
+        "runs": 500,
+        "second_act_share": 0.512,
+        "seconds": 76.3532166481018,
+        "seeds": 500,
+        "step_limit_runs": 0,
+        "third_act_share": 0.036,
+        "victories": 0,
+        "win_rate": 0.0
+      }
+    }
+  },
+  "run_kind": "exploration",
+  "seconds": 171.44158720970154,
+  "simulation_steps": 200000000
+}

@@ -1,0 +1,125 @@
+{
+  "commit": "9f550b1d4d3527092d8a3ae7cacf470200ba387b",
+  "commit_dirty": false,
+  "detail": null,
+  "formal": true,
+  "hardware": {
+    "cpu": "AMD EPYC 9B45",
+    "gpus": [
+      "NVIDIA RTX PRO 6000 Blackwell Server Edition"
+    ]
+  },
+  "host_build": {
+    "commit": "9f550b1d4d3527092d8a3ae7cacf470200ba387b",
+    "digest": "d476e7b80911876051b60c6c2d33ec1f7bf6363347da4df93e76eba5b0b48ea9",
+    "directory": "host-builds/d476e7b809118760",
+    "dirty": false
+  },
+  "qualification": "3e0653354d152c4ec272101b278c53e25c5a29bcd495544a1e245399b4bee6f1.json",
+  "result": null,
+  "run_kind": "exploration",
+  "segment": 1,
+  "settings": {
+    "candidate": {
+      "pair_weight": null,
+      "pair_weight_rescale_at": null,
+      "pair_weight_target_ratio": null,
+      "perturbation": null,
+      "probe": null,
+      "probe_perturbations": [],
+      "probe_seeds": null
+    },
+    "learner": {
+      "adam_betas": [
+        0.9,
+        0.999
+      ],
+      "adam_epsilon": 1e-08,
+      "average_decay": 0.9997,
+      "batch_decisions": 32768,
+      "clip_range": 0.2,
+      "decay_steps": 200000000,
+      "entropy_in_combat": 0.01,
+      "entropy_out_of_combat": 0.03,
+      "gradient_clip": 1.0,
+      "lambda_in_combat": 0.95,
+      "lambda_out_of_combat": 0.95,
+      "learning_rate": 0.0003,
+      "passes": 2,
+      "sparse_report_every": 100,
+      "steps_per_pass": 16,
+      "value_coefficient": 0.5,
+      "warmup_steps": 2000000,
+      "weight_decay": 0.01
+    },
+    "sampler": {
+      "character": "CHARACTER.IRONCLAD",
+      "checkpoint_interval": 600.0,
+      "checkpoint_write_pause": 0.0,
+      "common_length": 88,
+      "compiled": true,
+      "device": "cuda",
+      "evaluation_point": true,
+      "fp16": true,
+      "gather_wait": 0.0002,
+      "group_size": 20,
+      "host_timeout": 120.0,
+      "hosts": 80,
+      "learner_delay": 0.0,
+      "method": "control",
+      "milestone_interval": 3600.0,
+      "network_size": "256x6",
+      "quota_chunk": 16,
+      "run_kind": "exploration",
+      "segment": 1,
+      "start_seed_count": 0,
+      "start_steps": 0,
+      "start_training_seconds": 0.0,
+      "step_limit": 10000,
+      "stream": "exploration-control-1",
+      "target_steps": 50000000
+    }
+  },
+  "software": {
+    "gpu_driver": "580.82.07",
+    "torch": "2.15.0+cu132",
+    "triton": "3.9.0"
+  },
+  "start_conditions": [
+    {
+      "condition": 1,
+      "detail": "commit 9f550b1d4d3527092d8a3ae7cacf470200ba387b，工作区没有改动，在本机记下的 origin/main（9f550b1d4d3527092d8a3ae7cacf470200ba387b）的历史里；宿主在这个 commit 上构建，构建时工作区没有改动"
+    },
+    {
+      "condition": 2,
+      "detail": "commit 9f550b1d4d3527092d8a3ae7cacf470200ba387b 里的 docs/evaluation-protocol.md、docs/training-design.md、docs/experiment-design.md、evaluation/seeds/development.txt、evaluation/seeds/exploration.txt、evaluation/seeds/sealed.txt、docs/fixing-list.json 都已推送到 main；定数清单各数都已定成数字"
+    },
+    {
+      "condition": 3,
+      "detail": "通过记录 lockstep-pass.json：commit 9f550b1d4d3527092d8a3ae7cacf470200ba387b，主程序集 3fb1fa1bf0249087b706a5d0f062a60579e2f5b08df4ee477ddd6f2607f654d5，5 份记录开局时都是固定档案，硬下限达到"
+    },
+    {
+      "condition": 4,
+      "detail": "通过记录 permutation-pass.json：commit 9f550b1d4d3527092d8a3ae7cacf470200ba387b，主程序集 3fb1fa1bf0249087b706a5d0f062a60579e2f5b08df4ee477ddd6f2607f654d5，31649 个决策点"
+    },
+    {
+      "condition": 5,
+      "detail": "通过记录 3e0653354d152c4ec272101b278c53e25c5a29bcd495544a1e245399b4bee6f1.json：资格检查点 SHA-256 ba7704aa9e8738d1543b13186fda525d8b126414c605bc1917d80e1e8ace8940，双跑检查 1000 局相同，重走核对 20 局相同"
+    },
+    {
+      "condition": 6,
+      "detail": "定数清单各数和组别 control 的取法各数与公开的一样；从零起，没有检查点要比"
+    },
+    {
+      "condition": 7,
+      "detail": "按训练速率 7832.9 模拟步/秒、网络档位 256x6 估累计模拟步 0 到 430000000：这个会话还剩 23.0 小时，存档 44.4 GiB、训练目录 42.4 GiB，放得下"
+    },
+    {
+      "condition": 8,
+      "detail": "服务器在这个会话起训练命令之前认定 Drive 上的 neowmind-drive:NeowMind/runs/exploration-control-1 是这一遍的，往那里试写、删掉都成了；存档由服务器从存档目录拉走转存"
+    }
+  ],
+  "started_at": 1797063799.8344593,
+  "started_from": null,
+  "stream": "exploration-control-1"
+}

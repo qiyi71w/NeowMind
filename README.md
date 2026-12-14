@@ -10,6 +10,8 @@ NeowMind 为《Slay the Spire 2》自研强化学习智能体：一个不带界�
 
 正式训练在 Colab 的运行时上跑，由一台常开的服务器管：抢运行时、按 commit 取代码、起训练或从检查点接着训，每 10 分钟把检查点和存档拉回服务器、转存到 Google Drive，会话快到时长上限时按正常停下的方式换一台接着训；运行时上不放任何凭据。见 [`docs/colab-runs.md`](docs/colab-runs.md)。
 
+探索阶段的 6 遍正式训练已经跑完：对照组和候选做法组各 3 遍，每遍 4.3 亿模拟步。成绩报告见 [`results/exploration-20261214/report.md`](results/exploration-20261214/report.md)，各遍的说明、评测的每局结果和曲线数字在同一目录下。6 遍合并的进阶 10 胜率是 0.025%，低于 5%，所以主指标换成探索池上进阶 10 的平均到达层数。候选做法（备选）在这个指标上和对照组没量出差别。对照组 3 遍在开发池上的进阶 10 胜率平均低于 8%，查过没有发现程序缺陷，作者决定就此报告，不跑最终那一遍。各遍终点被评测的权重和评测局的对局记录放在 release `results-exploration-20261214`。
+
 ## 与 Mega Crit 的关系
 
 本项目与 Mega Crit 没有关联，也没有得到 Mega Crit 的认可或背书。《Slay the Spire 2》是 Mega Crit 的作品。

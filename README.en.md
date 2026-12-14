@@ -10,6 +10,8 @@ The training program can now run training end to end: one command starts the con
 
 Formal training runs on Colab runtimes and is managed from an always-on server: it grabs a runtime, fetches the code at a given commit, starts training or resumes it from a checkpoint, pulls checkpoints and the archive back to the server every 10 minutes and copies them to Google Drive, and moves to a fresh runtime with a normal stop before a session reaches its time limit. No credentials are placed on the runtime. See [`docs/colab-runs.md`](docs/colab-runs.md) (in Chinese).
 
+The six formal training runs of the exploration phase are done: three for the control group and three for the candidate group, 430 million simulation steps each. The results report is [`results/exploration-20261214/report.md`](results/exploration-20261214/report.md) (in Chinese); the run descriptions, per-run evaluation results and curve numbers are in the same directory. The combined ascension 10 win rate of the six runs is 0.025%, below 5%, so the primary metric becomes the mean floor reached at ascension 10 on the exploration pool. On that metric the candidate method (the alternative form) showed no measurable difference from the control group. The three control runs averaged below 8% in ascension 10 win rate on the development pool; no program defect was found, and the author decided to report at this point without running the final run. The evaluated weights at each run's endpoint and the game records of the evaluation runs are in the release `results-exploration-20261214`.
+
 ## Relationship to Mega Crit
 
 This project is not affiliated with Mega Crit and is not approved or endorsed by Mega Crit. *Slay the Spire 2* is a work of Mega Crit.

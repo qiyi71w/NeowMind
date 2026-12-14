@@ -1,0 +1,75 @@
+{
+  "checkpoint": "checkpoint-000057-evaluation.pt",
+  "commit": "9f550b1d4d3527092d8a3ae7cacf470200ba387b",
+  "commit_dirty": false,
+  "detail": null,
+  "ended_at": 1797165897.1920373,
+  "evaluation_steps": 420903,
+  "forwards": 29291,
+  "groups": null,
+  "groups_done": 50,
+  "groups_left": 0,
+  "groups_owed_at_start": 50,
+  "hardware": {
+    "cpu": "AMD EPYC 9B45",
+    "gpus": [
+      "NVIDIA RTX PRO 6000 Blackwell Server Edition"
+    ]
+  },
+  "host": {
+    "candidate_limit": 176,
+    "content_table_sha256": "a7fde57079db4632a3bd91e6ee88ab8b29916a9ecf32d708e4b28cffb7d22de1",
+    "entity_limit": 192,
+    "format_version": 7,
+    "game_version": "v0.111.1",
+    "language": "zhs",
+    "main_assembly_sha256": "3fb1fa1bf0249087b706a5d0f062a60579e2f5b08df4ee477ddd6f2607f654d5",
+    "profile_manifest_sha256": "070e8b5e0245666961fa3192f594da84b0d928400fddb817871183fe4ee4252c",
+    "profile_name": "full-unlock-v0.111.1-r1",
+    "profile_progress_sha256": "31359b4b9084ec0107bbef11c4c57f01451a6c4bab2244022842e84241fc7d44",
+    "steam_build_id": "26655341",
+    "vocabulary_sha256": "32c2cb3b590103823350b1bc6493a0d5776b0c039e668e69184be9b902463302"
+  },
+  "host_exit_codes": {},
+  "host_exits": 0,
+  "host_launches": 80,
+  "hosts": 80,
+  "machine": {
+    "max": {
+      "cpu_mhz": 4128.7948750000005,
+      "gpu_power_w": 151.94,
+      "gpu_temperature_c": 38.0,
+      "gpu_utilization_percent": 41.0
+    },
+    "mean": {
+      "cpu_mhz": 3691.4216710526302,
+      "gpu_power_w": 139.05052631578945,
+      "gpu_temperature_c": 36.26315789473684,
+      "gpu_utilization_percent": 35.526315789473685
+    },
+    "samples": 19
+  },
+  "qualification": "3e0653354d152c4ec272101b278c53e25c5a29bcd495544a1e245399b4bee6f1.json",
+  "result": "completed",
+  "run_kind": "exploration",
+  "seconds": 187.43506082999374,
+  "session": 1,
+  "settings": {
+    "action_choice": "sampled",
+    "candidate_limit": 176,
+    "character": "CHARACTER.IRONCLAD",
+    "device": "cuda",
+    "entity_limit": 192,
+    "fp16": true,
+    "group_size": 20,
+    "step_limit": 10000
+  },
+  "simulation_steps": 250000000,
+  "software": {
+    "gpu_driver": "580.82.07",
+    "torch": "2.15.0+cu132",
+    "triton": "3.9.0"
+  },
+  "started_at": 1797165707.6434705,
+  "stop_reason": null
+}
