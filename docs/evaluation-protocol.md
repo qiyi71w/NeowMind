@@ -94,6 +94,7 @@ uv run python -m neowmind.report --manifest <清单.json> --out <目录>
 | `runs` | 要报告的各遍训练的输出目录（或它们的完整存档），按先后排。同一组里的第几遍按这里的先后数，作废的遍也列 |
 | `candidate_trial` | 候选做法的试跑走到了哪里，有探索阶段的遍时要给：`preferred`（首选进了 3 对 3）、`alternative`（换了备选，备选进了 3 对 3）、`alternative_untried`（信号检查两次的符号翻转检验都没过）、`alternative_trial_failed`（换了备选，备选的接续试跑和降一档重跑都没过） |
 | `lockstep_records` | 对拍重比的通过记录（`neowmind.lockstep_all` 写的），一串。每一遍各训练段记下的宿主构建的 commit，都要有一份在那个 commit 上重比通过的记录 |
+| `control_line_choice` | 探索阶段跑完之后对照组 3 遍的平均仍低于 8% 时要给，别的时候不收：作者选的 `final_run`（照跑最终那一遍）或 `report_now`（就此报告），写进 8% 线那一句。是 `report_now` 时清单里不能有最终那一遍 |
 
 各遍属于哪一组、作废没有，都从它自己的说明 `run.json` 里读：运行类型 `exploration` 加组别 `control` 是对照组，`preferred` 或 `alternative` 是候选做法组，运行类型 `final` 是最终那一遍；作废看 `void`（`neowmind.retention annotate --void` 写的）。只报告正式训练，试跑的遍拒绝。清单里同时有探索阶段的遍和最终那一遍时，最终那一遍的组别要照探索阶段的判定（判"有效"才用候选做法组的组别，否则用 `control`），它接的要是照上面的挑法挑出的那一遍终点的评测检查点（说明里的 `forked_from`），从零起的只能是作废之后从零重来的那一遍，对不上就拒绝生成。生成写下 `report.json` 和 `report.md` 两份：前者给程序读，键名是英文 `snake_case`（两个进阶写成 `ascension_10`、`ascension_0`），对照组叫 `control`、候选做法组叫 `candidate`、最终那一遍叫 `final_run`、参照曲线叫 `reference_curve`；后者是要公开的中文文字。英文的 README 里这几样叫 control group、candidate group、final run、reference curve。生成不了（清单和各遍对不上，评测的组结果读不出，或下面的说明缺读数）时什么都不写，以退出码 1 结束并说明缺的是哪一项、在哪一遍哪一点。
 
@@ -137,7 +138,7 @@ uv run python -m neowmind.report --manifest <清单.json> --out <目录>
 
 ### 探索阶段的判定
 
-主指标、3 遍对 3 遍的判定和对照组的 8% 线照 [`experiment-design.md`](experiment-design.md) 的"主指标和判定"一节。报告写判定用的是哪个主指标、6 遍各自的读数、结论那句话，两组平均的差和它的区间（只作说明）；作废的各遍连同读数另列，不进判定。报告另写探索池被几遍训练读过（终点开过评的遍）、其中几遍已作废；作废的遍读过、没作废的遍也读过时写明探索池被重读过。
+主指标、3 遍对 3 遍的判定和对照组的 8% 线照 [`experiment-design.md`](experiment-design.md) 的"主指标和判定"一节。报告写判定用的是哪个主指标、6 遍各自的读数、结论那句话，两组平均的差和它的区间（只作说明）；作废的各遍连同读数另列，不进判定。探索阶段跑完之后对照组的平均仍低于 8% 时，8% 线那一句写明作者在"照跑最终那一遍"和"就此报告"里选了哪条（清单的 `control_line_choice`）。报告另写探索池被几遍训练读过（终点开过评的遍）、其中几遍已作废；作废的遍读过、没作废的遍也读过时写明探索池被重读过。
 
 ### 成绩旁的说明
 

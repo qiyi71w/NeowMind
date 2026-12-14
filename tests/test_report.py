@@ -125,10 +125,12 @@ def lockstep_record(base: Path, commit: str = "c0ffee", **changes) -> str:
 
 
 def generate(base: Path, runs: list[str], trial: str | None = None, *, lockstep: tuple[str, ...] | None = ("c0ffee",),
-             records: list[str] | None = None) -> tuple[int, dict | None, str | None]:
+             records: list[str] | None = None, choice: str | None = None) -> tuple[int, dict | None, str | None]:
     manifest = {"runs": runs}
     if trial is not None:
         manifest["candidate_trial"] = trial
+    if choice is not None:
+        manifest["control_line_choice"] = choice
     if records is not None:
         manifest["lockstep_records"] = records
     elif lockstep:
@@ -448,12 +450,53 @@ def test_a_final_run_whose_source_is_voided_is_reported_only_when_the_source_was
 )
 def test_the_control_group_line_at_8_percent_on_the_development_pool(tmp_path, development, stop):
     runs = [exploration_run(tmp_path, f"control-{index}", "control", 200, development=wins) for index, wins in enumerate(development, start=1)]
-    code, result, text = generate(tmp_path, runs, report.TRIAL_ALTERNATIVE_FAILED)
+    code, result, text = generate(tmp_path, runs, report.TRIAL_ALTERNATIVE_FAILED, choice=report.CHOICE_REPORT_NOW if stop else None)
     assert code == 0
     line = result["exploration"]["control_line"]
     assert (line["runs"], line["stop_to_look_for_defects"]) == (3, stop)
     assert line["mean"] == pytest.approx(sum(development) / 3 / 500)
     assert ("停下查程序缺陷" in text) is stop
+
+
+def six_runs_below_the_line(base: Path) -> list[str]:
+    """对照组 3 遍开发池平均 6%，没量出差别（最终那一遍接对照组第 3 遍）。"""
+    runs = []
+    for index, (ours, theirs) in enumerate(zip((200, 210, 220), (150, 360, 190)), start=1):
+        runs.append(exploration_run(base, f"control-{index}", "control", ours, development=30))
+        runs.append(exploration_run(base, f"candidate-{index}", "alternative", theirs))
+    return runs
+
+
+@pytest.mark.parametrize(("choice", "words"), [("report_now", "就此报告"), ("final_run", "照跑最终那一遍")])
+def test_after_the_exploration_phase_below_the_line_the_report_says_which_way_the_author_chose(tmp_path, choice, words):
+    code, result, text = generate(tmp_path, six_runs_below_the_line(tmp_path), report.TRIAL_ALTERNATIVE, choice=choice)
+    assert code == 0
+    line = result["exploration"]["control_line"]
+    assert line["choice"] == choice
+    assert f"探索阶段跑完之后仍低于 8%，作者选了\"{words}\"" in line["statement"]
+    assert line["statement"] in text
+
+
+def test_after_the_exploration_phase_below_the_line_the_report_refuses_without_the_choice(tmp_path, capsys):
+    code, result, _ = generate(tmp_path, six_runs_below_the_line(tmp_path), report.TRIAL_ALTERNATIVE)
+    assert (code, result) == (1, None)
+    assert "control_line_choice" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(("development", "controls"), [(30, 1), (40, 3)], ids=["phase-not-finished", "not-below-the-line"])
+def test_the_choice_is_refused_when_the_rule_does_not_call_for_it(tmp_path, capsys, development, controls):
+    runs = [exploration_run(tmp_path, f"control-{index}", "control", 200, development=development) for index in range(1, controls + 1)]
+    code, result, _ = generate(tmp_path, runs, report.TRIAL_ALTERNATIVE_FAILED, choice=report.CHOICE_REPORT_NOW)
+    assert (code, result) == (1, None)
+    assert "control_line_choice 只在探索阶段跑完之后" in capsys.readouterr().err
+
+
+def test_reporting_now_refuses_a_manifest_that_lists_a_final_run(tmp_path, capsys):
+    runs = six_runs_below_the_line(tmp_path)
+    runs.append(write_run(tmp_path, "final-1", "final", "control", {FIVE: sealed(1200)}, forked_from=source_of("control-3")))
+    code, result, _ = generate(tmp_path, runs, report.TRIAL_ALTERNATIVE, choice=report.CHOICE_REPORT_NOW)
+    assert (code, result) == (1, None)
+    assert "清单里却有最终那一遍" in capsys.readouterr().err
 
 
 def test_the_line_is_read_after_the_first_control_run_and_there_is_no_judgment_yet(tmp_path):

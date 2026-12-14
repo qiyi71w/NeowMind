@@ -79,8 +79,12 @@ VERDICT_EFFECTIVE, VERDICT_WORSE, VERDICT_NO_DIFFERENCE = "effective", "worse", 
 VERDICT_WORDS = {VERDICT_EFFECTIVE: "有效", VERDICT_WORSE: "更差", VERDICT_NO_DIFFERENCE: "没量出差别"}
 RUNS_PER_GROUP = 3
 
-# 对照组的 8% 线：已跑完各遍对照组终点的开发池前 500 个种子、进阶 10 胜率的平均低于它，停下查程序缺陷。
+# 对照组的 8% 线：已跑完各遍对照组终点的开发池前 500 个种子、进阶 10 胜率的平均低于它，停下查程序缺陷。没查到缺陷、
+# 探索阶段跑完之后仍低于它时，作者在两条路里选一条，清单的 control_line_choice 给出，写进报告。
 CONTROL_LINE = Fraction(8, 100)
+CHOICE_FINAL_RUN = "final_run"
+CHOICE_REPORT_NOW = "report_now"
+CONTROL_LINE_CHOICES = {CHOICE_FINAL_RUN: "照跑最终那一遍", CHOICE_REPORT_NOW: "就此报告"}
 
 # 训练段正常走到目标或停下时，收场记录里一定有走的模拟步、网络决策数和进阶 0 的步数占比；缺了就是读数缺了。别的收场
 # 记下了就照算（意外中断的训练段在最后一份检查点之后走的作废了，但走过的步和做过的网络决策照样是实测的比），被杀没留下
@@ -710,10 +714,12 @@ def control_line(control: list[Run]) -> dict | None:
     }
 
 
-def exploration(runs: list[Run], trial: str | None) -> dict | None:
+def exploration(runs: list[Run], trial: str | None, choice: str | None = None) -> dict | None:
     control = [run for run in runs if run.group == GROUP_CONTROL]
     candidate = [run for run in runs if run.group == GROUP_CANDIDATE]
     if not control and not candidate:
+        if choice is not None:
+            raise ReportError("清单里没有探索阶段的遍，不该给 control_line_choice")
         return None
     if trial not in TRIAL_OUTCOMES:
         raise ReportError(f"清单里有探索阶段的遍，candidate_trial 要是 {', '.join(TRIAL_OUTCOMES)} 之一，现在是 {trial!r}")
@@ -749,6 +755,8 @@ def exploration(runs: list[Run], trial: str | None) -> dict | None:
         },
         "control_line": control_line(control),
     }
+    finished = len(valid[GROUP_CONTROL]) == RUNS_PER_GROUP and (trial in TRIAL_NOT_ADOPTED or len(valid[GROUP_CANDIDATE]) == RUNS_PER_GROUP)
+    record_choice(section["control_line"], finished, choice)
     if trial in TRIAL_NOT_ADOPTED:
         section["statement"] = TRIAL_NOT_ADOPTED[trial]
         section["note"] = "没跑候选做法组：只有对照组的遍，不产出 3 遍对 3 遍的判定，最终那一遍不带候选做法"
@@ -768,6 +776,25 @@ def exploration(runs: list[Run], trial: str | None) -> dict | None:
             "这个结论只说到达层数，不说、也不暗示胜率提高"
         )
     return section
+
+
+def record_choice(line: dict | None, finished: bool, choice: str | None) -> None:
+    """探索阶段跑完之后对照组的平均仍低于 8% 时，作者在"照跑最终那一遍"和"就此报告"里选的那条写进 8% 线那一句；
+    这时清单里非给不可，别的时候不收。"""
+    required = finished and line is not None and line["stop_to_look_for_defects"]
+    if not required:
+        if choice is not None:
+            raise ReportError("control_line_choice 只在探索阶段跑完之后对照组的平均仍低于 8% 时给，这批成绩不是这样")
+        if line is not None:
+            line["choice"] = None
+        return
+    if choice not in CONTROL_LINE_CHOICES:
+        raise ReportError(
+            "探索阶段跑完之后对照组的平均仍低于 8%：清单里的 control_line_choice 要写作者选了哪条，"
+            f"{'、'.join(f'{key}（{words}）' for key, words in CONTROL_LINE_CHOICES.items())}，现在是 {choice!r}"
+        )
+    line["choice"] = choice
+    line["statement"] += f"；探索阶段跑完之后仍低于 8%，作者选了\"{CONTROL_LINE_CHOICES[choice]}\""
 
 
 def check_final_method(section: dict | None, final_runs: list[Run]) -> None:
@@ -1121,7 +1148,9 @@ def build(manifest_path: Path) -> dict:
     runs = load_runs(base, labels)
     missing: list[str] = []
     final_runs = [run for run in runs if run.group == GROUP_FINAL]
-    section = exploration(runs, manifest.get("candidate_trial"))
+    section = exploration(runs, manifest.get("candidate_trial"), manifest.get("control_line_choice"))
+    if final_runs and section is not None and section["control_line"] is not None and section["control_line"]["choice"] == CHOICE_REPORT_NOW:
+        raise ReportError("清单的 control_line_choice 是 report_now（就此报告），清单里却有最终那一遍")
     check_final_method(section, final_runs)
     final_start = check_final_source(section, runs, final_runs)
     report = {
